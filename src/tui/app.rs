@@ -1514,7 +1514,10 @@ impl App {
                 self.finalize_active_snapshot(false);
                 self.cancel_requested_at = None;
                 self.harness.send(HarnessCommand::Connect);
-                self.set_toast("Reconnecting to ACP harness...", ToastKind::Info);
+                self.set_toast(
+                    format!("Reconnecting {}...", self.harness.provider.display_name),
+                    ToastKind::Info,
+                );
             }
             KeyCode::PageUp => {
                 if self.chat_auto_scroll {
@@ -1890,8 +1893,8 @@ impl App {
     }
 
     fn toggle_or_focus_chat_drawer(&mut self) {
-        if self.chat_open && self.focus != FocusPane::Chat {
-            // If already open in background, focus it instead of unexpectedly closing it
+        if self.chat_open && !self.pending_permissions.is_empty() && self.focus != FocusPane::Chat {
+            // Focus the drawer first if an approval prompt is waiting so the user sees it.
             self.focus = FocusPane::Chat;
             return;
         }
@@ -2168,6 +2171,17 @@ mod tests {
         app.switch_provider("agy", None, false).unwrap();
         assert_eq!(app.harness.generation, initial_gen);
         assert_eq!(app.chat_messages.len(), 1);
+
+        // Opening AI drawer with `a`, leaving with `Esc`, then pressing `a` again must close it
+        assert!(!app.chat_open);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(app.chat_open);
+        assert_eq!(app.focus, FocusPane::Chat);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.chat_open);
+        assert_eq!(app.focus, FocusPane::Preview);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(!app.chat_open);
 
         app.quit();
     }

@@ -1811,9 +1811,17 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("PgUp/Dn", "scroll"),
         ]
     } else if app.focus == FocusPane::Chat && app.chat_open {
+        let esc_label = if matches!(
+            app.harness_status,
+            HarnessStatus::Thinking | HarnessStatus::Connecting
+        ) {
+            "cancel"
+        } else {
+            "back"
+        };
         vec![
             ("Enter", "send"),
-            ("Esc", "cancel"),
+            ("Esc", esc_label),
             ("^P", "provider"),
             ("^R", "reset"),
             ("F5", "reconnect"),
