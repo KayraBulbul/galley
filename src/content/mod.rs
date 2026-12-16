@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
-use chrono::Local;
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use toml_edit::{Array, DocumentMut, Item, Value as TomlValue};
 
@@ -760,20 +761,117 @@ pub fn save_edited_post(
     Ok(serialized)
 }
 
-/// Move a deleted post to `<repo_root>/.galley/trash/<timestamp>-<slug>-<seq>.<ext>`.
-pub fn trash_post(repo_root: &Path, post_path: &Path, slug: &str) -> Result<PathBuf> {
-    let trash_dir = repo_root.join(".galley").join("trash");
+const MAX_TRASH_PREVIEW_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TrashMeta {
+    original_rel_path: Option<String>,
+    slug: String,
+    title: String,
+    trashed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashedPost {
+    pub trash_path: PathBuf,
+    pub meta_path: PathBuf,
+    pub slug: String,
+    pub title: String,
+    pub trashed_at: String,
+    pub original_rel_path: Option<PathBuf>,
+    pub size_bytes: u64,
+    pub preview_body: String,
+    sort_key: String,
+}
+
+fn trash_dir_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(".galley").join("trash")
+}
+
+fn is_safe_rel_path(path: &Path) -> bool {
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
+
+fn sidecar_meta_path(trash_file: &Path) -> PathBuf {
+    trash_file.with_extension("meta.json")
+}
+
+/// Move a deleted post to `<repo_root>/.galley/trash/<timestamp>-<slug>-<seq>.<ext>`
+/// and store a `.meta.json` sidecar with its original relative path and title for restoration.
+pub fn trash_post(
+    repo_root: &Path,
+    content_dir: &Path,
+    post_path: &Path,
+    slug: &str,
+    title: &str,
+) -> Result<PathBuf> {
+    let trash_dir = trash_dir_path(repo_root);
     fs::create_dir_all(&trash_dir)
         .with_context(|| format!("Failed to create trash dir {}", trash_dir.display()))?;
 
-    let stamp = Local::now().format("%Y%m%d-%H%M%S-%3f");
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let safe_slug = slug.replace(['/', '\\'], "_");
+    let now = Local::now();
+    let stamp = now.format("%Y%m%d-%H%M%S-%3f");
+    let trashed_at = now.format("%Y-%m-%d %H:%M").to_string();
+    let safe_slug: String = slug
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string();
+    let safe_slug = if safe_slug.is_empty() {
+        "post".to_string()
+    } else {
+        safe_slug
+    };
     let ext = post_path
         .extension()
         .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or("md");
-    let dest = trash_dir.join(format!("{stamp}-{safe_slug}-{seq}.{ext}"));
+
+    let canon_content = fs::canonicalize(content_dir).unwrap_or_else(|_| content_dir.to_path_buf());
+    let canon_post = fs::canonicalize(post_path).unwrap_or_else(|_| post_path.to_path_buf());
+    let original_rel_path = canon_post
+        .strip_prefix(&canon_content)
+        .ok()
+        .or_else(|| post_path.strip_prefix(content_dir).ok())
+        .filter(|p| is_safe_rel_path(p))
+        .map(|p| {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        });
+
+    let mut dest = PathBuf::new();
+    let mut meta_dest = PathBuf::new();
+    for _ in 0..10_000 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = trash_dir.join(format!("{stamp}-{safe_slug}-{seq}.{ext}"));
+        let candidate_meta = sidecar_meta_path(&candidate);
+        if !candidate.exists() && !candidate_meta.exists() {
+            dest = candidate;
+            meta_dest = candidate_meta;
+            break;
+        }
+    }
+    if dest.as_os_str().is_empty() {
+        bail!("Could not allocate a unique filename inside {}", trash_dir.display());
+    }
 
     if fs::rename(post_path, &dest).is_err() {
         fs::copy(post_path, &dest)
@@ -781,7 +879,358 @@ pub fn trash_post(repo_root: &Path, post_path: &Path, slug: &str) -> Result<Path
         fs::remove_file(post_path)
             .with_context(|| format!("Failed to remove {}", post_path.display()))?;
     }
+
+    let meta = TrashMeta {
+        original_rel_path,
+        slug: slug.to_string(),
+        title: if title.trim().is_empty() {
+            slug.to_string()
+        } else {
+            title.to_string()
+        },
+        trashed_at,
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&meta) {
+        let _ = write_file_atomic(&meta_dest, &json);
+    }
+
     Ok(dest)
+}
+
+/// List all trashed posts inside `<repo_root>/.galley/trash/`, sorted newest first.
+pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec<TrashedPost>> {
+    let trash_dir = trash_dir_path(repo_root);
+    if !trash_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
+    for entry in fs::read_dir(&trash_dir)
+        .with_context(|| format!("Failed to read {}", trash_dir.display()))?
+    {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !sym_meta.file_type().is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || fname.ends_with(".meta.json") {
+            continue;
+        }
+
+        let meta_path = sidecar_meta_path(&path);
+        let sidecar = fs::symlink_metadata(&meta_path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .and_then(|_| fs::read_to_string(&meta_path).ok())
+            .and_then(|raw| serde_json::from_str::<TrashMeta>(&raw).ok());
+
+        let preview_body = read_capped_preview(&path, MAX_TRASH_PREVIEW_BYTES);
+        let size_bytes = sym_meta.len();
+        let (fallback_ts, fallback_slug) = parse_trash_filename(fname, sym_meta.modified().ok());
+
+        let (slug, title, trashed_at, original_rel_path) = match sidecar {
+            Some(m) => {
+                let rel = m
+                    .original_rel_path
+                    .map(PathBuf::from)
+                    .filter(|p| is_safe_rel_path(p));
+                (m.slug, m.title, m.trashed_at, rel)
+            }
+            None => {
+                let parsed = parse_post_str(
+                    fallback_slug.clone(),
+                    path.clone(),
+                    &preview_body,
+                    sym_meta.modified().ok(),
+                    config,
+                );
+                let title = parsed.title();
+                (fallback_slug, title, fallback_ts, None)
+            }
+        };
+
+        let sort_key = fname.to_string();
+        items.push(TrashedPost {
+            trash_path: path,
+            meta_path,
+            slug,
+            title,
+            trashed_at,
+            original_rel_path,
+            size_bytes,
+            preview_body,
+            sort_key,
+        });
+    }
+
+    items.sort_by(|a, b| b.sort_key.cmp(&a.sort_key));
+    Ok(items)
+}
+
+/// Restore a trashed post back to `content_dir` without ever overwriting an existing file.
+pub fn restore_trashed_post(
+    repo_root: &Path,
+    content_dir: &Path,
+    item: &TrashedPost,
+) -> Result<PathBuf> {
+    let trash_file = validate_trash_entry_path(repo_root, &item.trash_path)?;
+    fs::create_dir_all(content_dir)
+        .with_context(|| format!("Failed to create content dir {}", content_dir.display()))?;
+    let canon_content = fs::canonicalize(content_dir)
+        .with_context(|| format!("Failed to resolve content dir {}", content_dir.display()))?;
+
+    let desired_rel = match &item.original_rel_path {
+        Some(rel) if is_safe_rel_path(rel) => rel.clone(),
+        _ => {
+            let ext = trash_file
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or("md");
+            let safe = slugify(&item.slug);
+            let stem = if safe.is_empty() { "restored" } else { &safe };
+            PathBuf::from(format!("{stem}.{ext}"))
+        }
+    };
+
+    for attempt in 0..10_000usize {
+        let rel_candidate = candidate_restore_rel_path(&desired_rel, attempt);
+        let candidate = content_dir.join(&rel_candidate);
+        let parent = candidate
+            .parent()
+            .context("Restore target missing parent directory")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+        let canon_parent = fs::canonicalize(parent)
+            .with_context(|| format!("Failed to resolve directory {}", parent.display()))?;
+        if !canon_parent.starts_with(&canon_content) {
+            bail!("Refusing to restore outside the configured content directory.");
+        }
+
+        // Prefer atomic hard-link + unlink so we never overwrite a file that already exists.
+        match fs::hard_link(&trash_file, &candidate) {
+            Ok(()) => {
+                fs::remove_file(&trash_file).with_context(|| {
+                    format!("Restored file, but failed to clean up {}", trash_file.display())
+                })?;
+                remove_trash_sidecar_if_valid(repo_root, &item.meta_path);
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Fallback for cross-device / filesystems without hard-link support using create_new.
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(mut dst) => {
+                        let mut src = File::open(&trash_file).with_context(|| {
+                            format!("Failed to open trashed file {}", trash_file.display())
+                        })?;
+                        if let Err(copy_err) = std::io::copy(&mut src, &mut dst)
+                            .and_then(|_| dst.sync_all())
+                        {
+                            drop(dst);
+                            let _ = fs::remove_file(&candidate);
+                            return Err(copy_err).with_context(|| {
+                                format!("Failed to write restored file {}", candidate.display())
+                            });
+                        }
+                        drop(dst);
+                        fs::remove_file(&trash_file).with_context(|| {
+                            format!("Restored file, but failed to clean up {}", trash_file.display())
+                        })?;
+                        remove_trash_sidecar_if_valid(repo_root, &item.meta_path);
+                        return Ok(candidate);
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("Failed to restore post to {}", candidate.display())
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    bail!("Could not find a free filename to restore '{}'.", item.slug)
+}
+
+/// Permanently remove a single trashed post and its sidecar metadata from `.galley/trash/`.
+pub fn permanently_delete_trashed(repo_root: &Path, item: &TrashedPost) -> Result<()> {
+    let trash_file = validate_trash_entry_path(repo_root, &item.trash_path)?;
+    fs::remove_file(&trash_file)
+        .with_context(|| format!("Failed to delete {}", trash_file.display()))?;
+    remove_trash_sidecar_if_valid(repo_root, &item.meta_path);
+    Ok(())
+}
+
+/// Permanently remove every regular file inside `<repo_root>/.galley/trash/`.
+pub fn empty_trash(repo_root: &Path) -> Result<usize> {
+    let trash_dir = trash_dir_path(repo_root);
+    if !trash_dir.is_dir() {
+        return Ok(0);
+    }
+
+    let mut deleted_posts = 0usize;
+    for entry in fs::read_dir(&trash_dir)
+        .with_context(|| format!("Failed to read {}", trash_dir.display()))?
+    {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Never follow symlinks or recurse into subdirectories.
+        if !sym_meta.file_type().is_file() {
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        fs::remove_file(&path).with_context(|| format!("Failed to delete {}", path.display()))?;
+        if !fname.starts_with('.') && !fname.ends_with(".meta.json") {
+            deleted_posts += 1;
+        }
+    }
+    Ok(deleted_posts)
+}
+
+fn validate_trash_entry_path(repo_root: &Path, entry_path: &Path) -> Result<PathBuf> {
+    let trash_dir = trash_dir_path(repo_root);
+    let canon_trash = fs::canonicalize(&trash_dir)
+        .with_context(|| format!("Trash directory {} does not exist", trash_dir.display()))?;
+    let sym_meta = fs::symlink_metadata(entry_path)
+        .with_context(|| format!("Trashed file {} not found", entry_path.display()))?;
+    if !sym_meta.file_type().is_file() {
+        bail!("Refusing to operate on non-regular trash entry.");
+    }
+    let parent = entry_path
+        .parent()
+        .context("Trash entry missing parent directory")?;
+    let canon_parent = fs::canonicalize(parent)
+        .with_context(|| format!("Failed to resolve parent of {}", entry_path.display()))?;
+    if canon_parent != canon_trash {
+        bail!("Refusing to operate outside .galley/trash.");
+    }
+    let fname = entry_path
+        .file_name()
+        .context("Trash entry missing filename")?;
+    Ok(canon_trash.join(fname))
+}
+
+fn remove_trash_sidecar_if_valid(repo_root: &Path, meta_path: &Path) {
+    if let Ok(valid) = validate_trash_entry_path(repo_root, meta_path) {
+        let _ = fs::remove_file(valid);
+    }
+}
+
+fn candidate_restore_rel_path(desired_rel: &Path, attempt: usize) -> PathBuf {
+    if attempt == 0 {
+        return desired_rel.to_path_buf();
+    }
+    let suffix = if attempt == 1 {
+        "-restored".to_string()
+    } else {
+        format!("-restored-{attempt}")
+    };
+    let stem = desired_rel
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("post");
+    let ext = desired_rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("md");
+
+    // Preserve page-bundle shape (`slug/index.md` -> `slug-restored/index.md`).
+    if stem.eq_ignore_ascii_case("index")
+        && let Some(parent) = desired_rel.parent()
+        && let Some(dir_name) = parent.file_name().and_then(|n| n.to_str())
+        && !dir_name.is_empty()
+    {
+        let new_dir = match parent.parent() {
+            Some(grand) if !grand.as_os_str().is_empty() => {
+                grand.join(format!("{dir_name}{suffix}"))
+            }
+            _ => PathBuf::from(format!("{dir_name}{suffix}")),
+        };
+        return new_dir.join(format!("{stem}.{ext}"));
+    }
+
+    let new_name = format!("{stem}{suffix}.{ext}");
+    match desired_rel.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(new_name),
+        _ => PathBuf::from(new_name),
+    }
+}
+
+fn read_capped_preview(path: &Path, max_bytes: u64) -> String {
+    let Ok(file) = File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(max_bytes + 1).read_to_end(&mut buf);
+    let truncated = buf.len() as u64 > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("\n\n...(preview truncated at 64 KiB)...");
+    }
+    text
+}
+
+fn parse_trash_filename(fname: &str, mtime: Option<SystemTime>) -> (String, String) {
+    let stem = Path::new(fname)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fname);
+    // Pattern: YYYYMMDD-HHMMSS-mmm-<slug>-<seq>
+    let parts: Vec<&str> = stem.splitn(4, '-').collect();
+    if parts.len() == 4
+        && parts[0].len() == 8
+        && parts[0].chars().all(|c| c.is_ascii_digit())
+        && parts[1].len() == 6
+        && parts[1].chars().all(|c| c.is_ascii_digit())
+        && parts[2].len() == 3
+        && parts[2].chars().all(|c| c.is_ascii_digit())
+    {
+        let ts = format!(
+            "{}-{}-{} {}:{}",
+            &parts[0][0..4],
+            &parts[0][4..6],
+            &parts[0][6..8],
+            &parts[1][0..2],
+            &parts[1][2..4]
+        );
+        let slug_part = match parts[3].rsplit_once('-') {
+            Some((prefix, seq)) if !prefix.is_empty() && seq.chars().all(|c| c.is_ascii_digit()) => {
+                prefix
+            }
+            _ => parts[3],
+        };
+        return (ts, slug_part.to_string());
+    }
+
+    let ts = mtime
+        .map(|t| {
+            let dt: DateTime<Local> = t.into();
+            dt.format("%Y-%m-%d %H:%M").to_string()
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    (ts, stem.to_string())
 }
 
 pub fn render_template(config: &GalleyConfig, title: &str, slug: &str, date: &str) -> String {
@@ -1215,5 +1664,86 @@ mod tests {
         assert!(lines.iter().any(|l| l.tag == DiffTag::HunkHeader));
         assert!(lines.iter().any(|l| l.tag == DiffTag::Delete && l.content == "world"));
         assert!(lines.iter().any(|l| l.tag == DiffTag::Insert && l.content == "galley"));
+    }
+
+    #[test]
+    fn trash_list_restore_collision_and_permanent_delete_work_safely() {
+        let base = std::env::temp_dir().join(format!(
+            "galley-trash-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let content_dir = base.join("posts");
+        let nested_dir = content_dir.join("2026");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let cfg = detect_config(&base);
+
+        // 1. Trash a nested post and verify metadata sidecar + listing
+        let post_path = nested_dir.join("hello.md");
+        let body = "---\ntitle: Hello Trash\ndate: 2026-12-16\n---\n\nOriginal body.\n";
+        fs::write(&post_path, body).unwrap();
+        trash_post(&base, &content_dir, &post_path, "2026/hello", "Hello Trash").unwrap();
+        assert!(!post_path.exists());
+
+        // 2. Also drop a legacy trash file without a `.meta.json` sidecar
+        let legacy = base
+            .join(".galley/trash")
+            .join("20260101-093000-000-old-note-0.md");
+        fs::write(&legacy, "---\ntitle: Old Note\n---\n\nLegacy content.\n").unwrap();
+
+        let listed = list_trashed_posts(&base, &cfg).unwrap();
+        assert_eq!(listed.len(), 2);
+        let newest = &listed[0];
+        assert_eq!(newest.title, "Hello Trash");
+        assert_eq!(
+            newest.original_rel_path.as_deref(),
+            Some(Path::new("2026/hello.md"))
+        );
+        let legacy_item = &listed[1];
+        assert_eq!(legacy_item.slug, "old-note");
+        assert_eq!(legacy_item.title, "Old Note");
+        assert_eq!(legacy_item.trashed_at, "2026-01-01 09:30");
+
+        // 3. Put a new file at 2026/hello.md before restoring -> must NOT overwrite it!
+        fs::write(&post_path, "Do not overwrite me").unwrap();
+        let restored = restore_trashed_post(&base, &content_dir, newest).unwrap();
+        assert_eq!(restored, nested_dir.join("hello-restored.md"));
+        assert_eq!(fs::read_to_string(&post_path).unwrap(), "Do not overwrite me");
+        assert_eq!(fs::read_to_string(&restored).unwrap(), body);
+        assert!(!newest.trash_path.exists());
+        assert!(!newest.meta_path.exists());
+
+        // 4. Permanently delete the remaining legacy item
+        permanently_delete_trashed(&base, legacy_item).unwrap();
+        assert!(list_trashed_posts(&base, &cfg).unwrap().is_empty());
+
+        // 5. Empty trash removes multiple files cleanly
+        let p1 = content_dir.join("a.md");
+        let p2 = content_dir.join("b.md");
+        fs::write(&p1, "a").unwrap();
+        fs::write(&p2, "b").unwrap();
+        trash_post(&base, &content_dir, &p1, "a", "A").unwrap();
+        trash_post(&base, &content_dir, &p2, "b", "B").unwrap();
+        assert_eq!(empty_trash(&base).unwrap(), 2);
+        assert!(list_trashed_posts(&base, &cfg).unwrap().is_empty());
+
+        // 6. Path traversal outside .galley/trash must be rejected
+        let escape_item = TrashedPost {
+            trash_path: post_path.clone(),
+            meta_path: base.join(".galley/trash/none.meta.json"),
+            slug: "evil".into(),
+            title: "Evil".into(),
+            trashed_at: String::new(),
+            original_rel_path: None,
+            size_bytes: 0,
+            preview_body: String::new(),
+            sort_key: String::new(),
+        };
+        assert!(permanently_delete_trashed(&base, &escape_item).is_err());
+        assert!(post_path.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

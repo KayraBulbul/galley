@@ -2737,16 +2737,22 @@ impl App {
     }
 
     fn confirm_delete_post(&mut self, path: &Path, slug: &str) {
-        match trash_post(&self.project.root, path, slug) {
-            Ok(dest) => {
+        let title = self
+            .posts
+            .iter()
+            .find(|p| p.path == path)
+            .map(|p| p.title())
+            .unwrap_or_else(|| slug.to_string());
+        let content_dir = self.project.content_path();
+        match trash_post(&self.project.root, &content_dir, path, slug, &title) {
+            Ok(_) => {
                 self.snapshots.remove(path);
                 self.reload_posts(None);
                 self.preview_scroll = 0;
-                let rel = dest
-                    .strip_prefix(&self.project.root)
-                    .unwrap_or(&dest)
-                    .display();
-                self.set_toast(format!("Moved {slug} to {rel}"), ToastKind::Info);
+                self.set_toast(
+                    format!("Moved '{slug}' to trash (press T to view or restore)"),
+                    ToastKind::Info,
+                );
             }
             Err(err) => self.set_toast(err.to_string(), ToastKind::Error),
         }
