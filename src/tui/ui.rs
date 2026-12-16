@@ -16,7 +16,7 @@ use crate::tui::app::{App, ChatRole, FocusPane, Modal, ProviderPickerState, Toas
 use crate::tui::form::FormMode;
 use crate::tui::markdown::render_markdown;
 
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER: &[&str] = &["◐", "◓", "◑", "◒"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
