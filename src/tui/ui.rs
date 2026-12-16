@@ -15,7 +15,8 @@ use crate::harness::HarnessStatus;
 use crate::preview::PreviewStatus;
 use crate::theme::{self, Mocha};
 use crate::tui::app::{
-    App, ChatRole, FocusPane, GitPublishState, Modal, ProviderPickerState, ToastKind,
+    App, ChatRole, FocusPane, GitPublishState, Modal, ProviderPickerState, ToastKind, TrashConfirm,
+    TrashModalState,
 };
 use crate::tui::form::FormMode;
 use crate::tui::markdown::render_markdown;
@@ -72,6 +73,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Modal::ServerLogs { scroll, follow } => draw_logs_modal(frame, app, scroll, follow, area),
         Modal::ProviderPicker(picker) => draw_provider_picker_modal(frame, app, &picker, area),
         Modal::GitPublish(git_state) => draw_git_publish_modal(frame, app, &git_state, area),
+        Modal::Trash(trash_state) => draw_trash_modal(frame, app, &trash_state, area),
         Modal::Help { scroll } => draw_help_modal(frame, app, scroll, area),
     }
 }
@@ -2160,6 +2162,308 @@ fn draw_git_publish_modal(
     frame.render_widget(Paragraph::new(footer), chunks[3]);
 }
 
+fn draw_trash_modal(
+    frame: &mut Frame,
+    app: &App,
+    state: &TrashModalState,
+    area: Rect,
+) {
+    let popup = centered_rect(82, 82, area);
+    frame.render_widget(Clear, popup);
+
+    let title = if state.items.is_empty() {
+        " Trash (empty) ".to_string()
+    } else {
+        format!(" Trash ({}) ", state.items.len())
+    };
+
+    let block = Block::default()
+        .title(Span::styled(title, theme::title_focused()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_focused())
+        .style(Style::default().bg(Mocha::MANTLE).fg(Mocha::TEXT));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let notice_text: Option<String> = match state.confirm {
+        TrashConfirm::DeleteOne => {
+            let target = state
+                .items
+                .get(state.selected)
+                .map(|i| sanitize_single_line(&i.title))
+                .unwrap_or_else(|| "selected item".to_string());
+            let title_budget = (inner.width as usize).saturating_sub(12).max(16);
+            Some(format!(
+                " Permanently delete '{}'? Cannot be undone.",
+                truncate_ellipsis(&target, title_budget)
+            ))
+        }
+        TrashConfirm::EmptyAll => {
+            let count = state.items.len();
+            let plural = if count == 1 { "" } else { "s" };
+            Some(format!(
+                " Permanently delete all {count} trashed post{plural}? Cannot be undone."
+            ))
+        }
+        TrashConfirm::None => state
+            .error
+            .as_ref()
+            .map(|err| format!(" {}", sanitize_single_line(err))),
+    };
+
+    let notice_h: u16 = match &notice_text {
+        Some(text) => Paragraph::new(text.as_str())
+            .wrap(Wrap { trim: true })
+            .line_count(inner.width.max(1))
+            .clamp(1, 4)
+            .min(inner.height.saturating_sub(3).max(1) as usize) as u16,
+        None => 0,
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(2),           // List (+ preview)
+            Constraint::Length(notice_h), // Confirmation / error bar
+            Constraint::Length(1),        // Footer
+        ])
+        .split(inner);
+
+    if state.items.is_empty() {
+        app.max_trash_preview_scroll.set(0);
+        let empty = Paragraph::new(
+            "Trash is empty.\n\nDeleted posts are moved to .galley/trash/ so you can preview, restore, or permanently delete them here.",
+        )
+        .style(theme::muted())
+        .wrap(Wrap { trim: true });
+        frame.render_widget(empty, chunks[0]);
+    } else {
+        // Side-by-side preview starting at 56 inner cols (works on 80x24!); stacked preview on narrower tall panes.
+        let side_by_side = chunks[0].width >= 56;
+        let stacked_preview = !side_by_side && chunks[0].height >= 8;
+        let (list_area, preview_area, preview_border) = if side_by_side {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+                .split(chunks[0]);
+            (cols[0], Some(cols[1]), Borders::LEFT)
+        } else if stacked_preview {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .split(chunks[0]);
+            (split[0], Some(split[1]), Borders::TOP)
+        } else {
+            (chunks[0], None, Borders::NONE)
+        };
+
+        let list_w = list_area.width as usize;
+        let mut rows: Vec<Line<'static>> = Vec::with_capacity(state.items.len() * 2);
+        for (idx, item) in state.items.iter().enumerate() {
+            let is_selected = idx == state.selected;
+            let row_bg = if is_selected {
+                Mocha::SURFACE1
+            } else {
+                Mocha::MANTLE
+            };
+            let marker = if is_selected { "▎" } else { " " };
+            let title_style = if is_selected {
+                Style::default()
+                    .fg(Mocha::TEXT)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Mocha::SUBTEXT1).bg(row_bg)
+            };
+            let title_fit = truncate_ellipsis(
+                &sanitize_single_line(&item.title),
+                list_w.saturating_sub(2),
+            );
+            let meta_raw = format!("{} · {}", item.trashed_at, format_size(item.size_bytes));
+            let meta_fit = truncate_ellipsis(&meta_raw, list_w.saturating_sub(2));
+            rows.push(Line::from(vec![
+                Span::styled(
+                    marker,
+                    Style::default()
+                        .fg(Mocha::MAUVE)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {title_fit}"), title_style),
+            ]));
+            rows.push(Line::from(vec![
+                Span::styled("  ", Style::default().bg(row_bg)),
+                Span::styled(meta_fit, Style::default().fg(Mocha::OVERLAY1).bg(row_bg)),
+            ]));
+        }
+
+        let visible_items = (list_area.height as usize / 2).max(1);
+        let item_scroll = if state.selected >= visible_items {
+            ((state.selected + 1 - visible_items) * 2) as u16
+        } else {
+            0
+        };
+        frame.render_widget(
+            Paragraph::new(Text::from(rows)).scroll((item_scroll, 0)),
+            list_area,
+        );
+
+        if let Some(prev_area) = preview_area
+            && let Some(item) = state.items.get(state.selected)
+        {
+            let ext = item
+                .trash_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("md");
+            let orig_label = item
+                .original_rel_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("{}.{ext}", item.slug));
+            let mut prev_block = Block::default()
+                .title(Span::styled(
+                    format!(
+                        " {} ",
+                        truncate_ellipsis(
+                            &sanitize_single_line(&orig_label),
+                            prev_area.width.saturating_sub(4) as usize
+                        )
+                    ),
+                    theme::subtext(),
+                ))
+                .borders(preview_border)
+                .border_style(theme::border_unfocused())
+                .style(Style::default().bg(Mocha::MANTLE));
+            if preview_border == Borders::LEFT {
+                prev_block = prev_block.padding(ratatui::widgets::Padding::left(1));
+            }
+            let prev_inner = prev_block.inner(prev_area);
+            frame.render_widget(prev_block, prev_area);
+
+            let body_lines: Vec<Line<'static>> = state
+                .preview_text
+                .lines()
+                .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(Mocha::TEXT))))
+                .collect();
+            let para = Paragraph::new(Text::from(body_lines)).wrap(Wrap { trim: false });
+            let total = para.line_count(prev_inner.width.max(1));
+            let max_scroll = total
+                .saturating_sub(prev_inner.height as usize)
+                .min(u16::MAX as usize) as u16;
+            app.max_trash_preview_scroll.set(max_scroll);
+            let clamped = state.preview_scroll.min(max_scroll);
+            frame.render_widget(para.scroll((clamped, 0)), prev_inner);
+        } else {
+            app.max_trash_preview_scroll.set(0);
+        }
+    }
+
+    if let Some(text) = notice_text
+        && notice_h > 0
+    {
+        frame.render_widget(
+            Paragraph::new(text)
+                .style(theme::error_style())
+                .wrap(Wrap { trim: true }),
+            chunks[1],
+        );
+    }
+
+    let w = chunks[2].width;
+    let footer = if state.confirm != TrashConfirm::None {
+        if w >= 38 {
+            let action = if state.confirm == TrashConfirm::EmptyAll {
+                " Empty trash  "
+            } else {
+                " Delete forever  "
+            };
+            Line::from(vec![
+                Span::styled(" y ", theme::pill(Mocha::RED)),
+                Span::styled(action, theme::error_style()),
+                Span::styled(" n / Esc ", theme::key_hint()),
+                Span::styled(" Cancel", theme::subtext()),
+            ])
+        } else {
+            let action = if state.confirm == TrashConfirm::EmptyAll {
+                " Empty "
+            } else {
+                " Del "
+            };
+            Line::from(vec![
+                Span::styled("y", theme::pill(Mocha::RED)),
+                Span::styled(action, theme::error_style()),
+                Span::styled("n/Esc", theme::key_hint()),
+                Span::styled(" Cancel", theme::subtext()),
+            ])
+        }
+    } else if state.items.is_empty() {
+        Line::from(vec![
+            Span::styled(" Esc ", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    } else if w >= 87 {
+        Line::from(vec![
+            Span::styled(" Enter/r ", theme::key_hint()),
+            Span::styled(" Restore  ", theme::subtext()),
+            Span::styled(" d ", theme::key_hint()),
+            Span::styled(" Delete forever  ", theme::subtext()),
+            Span::styled(" X ", theme::key_hint()),
+            Span::styled(" Empty trash  ", theme::subtext()),
+            Span::styled(" PgUp/Dn ", theme::key_hint()),
+            Span::styled(" Preview  ", theme::subtext()),
+            Span::styled(" Esc ", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    } else if w >= 62 {
+        Line::from(vec![
+            Span::styled(" Enter/r ", theme::key_hint()),
+            Span::styled(" Restore  ", theme::subtext()),
+            Span::styled(" d ", theme::key_hint()),
+            Span::styled(" Delete forever  ", theme::subtext()),
+            Span::styled(" X ", theme::key_hint()),
+            Span::styled(" Empty  ", theme::subtext()),
+            Span::styled(" Esc ", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    } else if w >= 42 {
+        Line::from(vec![
+            Span::styled("r", theme::key_hint()),
+            Span::styled(" Restore ", theme::subtext()),
+            Span::styled("d", theme::key_hint()),
+            Span::styled(" Del ", theme::subtext()),
+            Span::styled("X", theme::key_hint()),
+            Span::styled(" Empty ", theme::subtext()),
+            Span::styled("Esc", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("r", theme::key_hint()),
+            Span::styled(" Rest ", theme::subtext()),
+            Span::styled("d", theme::key_hint()),
+            Span::styled(" Del ", theme::subtext()),
+            Span::styled("X", theme::key_hint()),
+            Span::styled(" All ", theme::subtext()),
+            Span::styled("Esc", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[2]);
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     let popup = centered_rect(74, 82, area);
     frame.render_widget(Clear, popup);
@@ -2181,6 +2485,7 @@ fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         ("e / Enter", "Open selected post in $EDITOR (Neovim/etc.)"),
         ("r", "Toggle Rendered Markdown / Raw Markdown"),
         ("d", "Move selected post to .galley/trash/"),
+        ("T", "Open Trash manager (preview, restore, delete forever)"),
         ("R", "Reload posts from disk"),
         ("", ""),
         ("Browser Preview & Git", ""),
@@ -2333,6 +2638,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("/", "find"),
             ("o", "web"),
             ("c", "git"),
+            ("T", "trash"),
             ("a", "AI"),
             ("?", "help"),
             ("q", "quit"),
@@ -2351,27 +2657,55 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         (area, None)
     };
 
-    // Pack hints cleanly until width budget is reached (always reserving `?` and `q` if possible)
+    // Pack hints cleanly until width budget is reached, reserving `? help` and `q quit` in normal mode.
     let budget = left_area.width as usize;
+    let reserve_tail = app.inline_editor.is_none()
+        && !(app.focus == FocusPane::Chat && app.chat_open)
+        && hints.len() >= 2;
+    let (head_hints, tail_hints) = if reserve_tail {
+        let tail_w: usize = hints[hints.len() - 2..]
+            .iter()
+            .map(|(k, l)| k.width() + 2 + l.width() + 2)
+            .sum();
+        if budget >= tail_w + 10 {
+            (&hints[..hints.len() - 2], &hints[hints.len() - 2..])
+        } else {
+            (&hints[..], &hints[..0])
+        }
+    } else {
+        (&hints[..], &hints[..0])
+    };
+    let tail_w: usize = tail_hints
+        .iter()
+        .map(|(k, l)| k.width() + 2 + l.width() + 2)
+        .sum();
+    let head_budget = budget.saturating_sub(tail_w);
+
     let mut left_spans = Vec::new();
     let mut used = 0usize;
-    for (k, label) in hints {
-        let piece_w = k.width() + 2 + label.width() + 2;
-        if used + piece_w > budget {
-            break;
-        }
-        left_spans.push(Span::styled(
+    let push_hint = |spans: &mut Vec<Span<'static>>, k: &str, label: &str| {
+        spans.push(Span::styled(
             format!(" {k} "),
             Style::default()
                 .fg(Mocha::CRUST)
                 .bg(Mocha::SURFACE2)
                 .add_modifier(Modifier::BOLD),
         ));
-        left_spans.push(Span::styled(
+        spans.push(Span::styled(
             format!(" {label} "),
             Style::default().fg(Mocha::SUBTEXT0),
         ));
+    };
+    for &(k, label) in head_hints {
+        let piece_w = k.width() + 2 + label.width() + 2;
+        if used + piece_w > head_budget {
+            break;
+        }
+        push_hint(&mut left_spans, k, label);
         used += piece_w;
+    }
+    for &(k, label) in tail_hints {
+        push_hint(&mut left_spans, k, label);
     }
 
     frame.render_widget(
@@ -2575,13 +2909,30 @@ mod tests {
         let (gtx, _grx) = mpsc::unbounded_channel();
         let mut app = App::new(project, ptx, htx, gtx).unwrap();
 
-        for &(w, h) in &[(1, 1), (20, 6), (40, 12), (60, 16), (80, 24), (82, 24), (120, 36)] {
+        for &(w, h) in &[
+            (1, 1),
+            (20, 6),
+            (40, 12),
+            (60, 16),
+            (80, 24),
+            (82, 24),
+            (105, 30),
+            (120, 36),
+        ] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
 
             app.modal = Modal::None;
             app.chat_open = false;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 80 && h >= 24 {
+                let buf = terminal.backend().buffer();
+                let footer_row: String = (0..w).map(|x| buf[(x, h - 1)].symbol()).collect();
+                assert!(
+                    footer_row.contains("help") && footer_row.contains("quit"),
+                    "Main footer missing help/quit at {w}x{h}: {footer_row}"
+                );
+            }
 
             app.filter_active = true;
             app.filter_query = "rust".into();
@@ -2716,6 +3067,76 @@ mod tests {
                     );
                 }
             }
+
+            let trash_dir_tmp = std::env::temp_dir().join("galley-ui-trash-fixture");
+            let _ = std::fs::create_dir_all(trash_dir_tmp.join(".galley/trash"));
+            let trash_file_tmp = trash_dir_tmp.join(".galley/trash/20261216-100000-000-draft-0.md");
+            let _ = std::fs::write(&trash_file_tmp, "# Sample Draft\n\nPreview body marker.\n");
+            let listed_tmp =
+                crate::content::list_trashed_posts(&trash_dir_tmp, &cfg).unwrap_or_default();
+
+            app.modal = Modal::Trash(Box::new(TrashModalState {
+                items: listed_tmp.clone(),
+                selected: 0,
+                preview_text: "# Sample Draft\n\nPreview body marker.\n".into(),
+                preview_scroll: 0,
+                confirm: TrashConfirm::None,
+                error: None,
+            }));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 40 && h >= 12 {
+                let buf = terminal.backend().buffer();
+                let rendered: String = (0..h)
+                    .map(|y| {
+                        (0..w)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(rendered.contains("Trash"), "Trash modal missing title at {w}x{h}");
+                assert!(
+                    rendered.contains("Close"),
+                    "Trash modal clipped Close at {w}x{h}:\n{rendered}"
+                );
+                if w >= 80 && h >= 24 {
+                    assert!(
+                        rendered.contains("Preview body marker."),
+                        "Trash modal missing preview at {w}x{h}:\n{rendered}"
+                    );
+                }
+            }
+
+            // Confirm delete at narrow & wide sizes must show title and Cancel cleanly
+            app.modal = Modal::Trash(Box::new(TrashModalState {
+                items: listed_tmp,
+                selected: 0,
+                preview_text: String::new(),
+                preview_scroll: 0,
+                confirm: TrashConfirm::DeleteOne,
+                error: None,
+            }));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 40 && h >= 12 {
+                let buf = terminal.backend().buffer();
+                let rendered: String = (0..h)
+                    .map(|y| {
+                        (0..w)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    !rendered.contains("''"),
+                    "Trash delete confirmation hid title at {w}x{h}:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("Cancel"),
+                    "Trash delete confirmation clipped Cancel at {w}x{h}:\n{rendered}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&trash_dir_tmp);
 
             app.form = Some(PostForm::new_post(&cfg));
             app.modal = Modal::Form(crate::tui::app::FormModalState {
