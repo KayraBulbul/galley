@@ -94,7 +94,8 @@ impl Drop for EditorRestoreGuard {
 pub async fn run(project: LoadedProject) -> Result<()> {
     let (preview_tx, mut preview_rx) = mpsc::unbounded_channel();
     let (harness_tx, mut harness_rx) = mpsc::unbounded_channel();
-    let mut app = App::new(project, preview_tx, harness_tx)?;
+    let (git_tx, mut git_rx) = mpsc::unbounded_channel();
+    let mut app = App::new(project, preview_tx, harness_tx, git_tx)?;
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -103,7 +104,14 @@ pub async fn run(project: LoadedProject) -> Result<()> {
     }));
 
     let mut guard = TerminalGuard::enter()?;
-    let result = event_loop(&mut guard.terminal, &mut app, &mut preview_rx, &mut harness_rx).await;
+    let result = event_loop(
+        &mut guard.terminal,
+        &mut app,
+        &mut preview_rx,
+        &mut harness_rx,
+        &mut git_rx,
+    )
+    .await;
 
     app.quit();
     drop(guard);
@@ -115,6 +123,7 @@ async fn event_loop(
     app: &mut App,
     preview_rx: &mut mpsc::UnboundedReceiver<crate::preview::PreviewEvent>,
     harness_rx: &mut mpsc::UnboundedReceiver<crate::harness::TaggedHarnessEvent>,
+    git_rx: &mut mpsc::UnboundedReceiver<(u64, crate::git::GitEvent)>,
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -187,6 +196,9 @@ async fn event_loop(
             Some(ev) = harness_rx.recv() => {
                 app.on_harness_event(ev);
             }
+            Some((gen_id, ev)) = git_rx.recv() => {
+                app.on_git_event(gen_id, ev);
+            }
             maybe_event = events.next() => {
                 if !dispatch_crossterm_event(app, maybe_event) {
                     break;
@@ -208,6 +220,9 @@ async fn event_loop(
             }
             Some(ev) = harness_rx.recv() => {
                 app.on_harness_event(ev);
+            }
+            Some((gen_id, ev)) = git_rx.recv() => {
+                app.on_git_event(gen_id, ev);
             }
             maybe_event = events.next() => {
                 if !dispatch_crossterm_event(app, maybe_event) {

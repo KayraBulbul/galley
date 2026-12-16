@@ -57,6 +57,15 @@ pub struct GitRepoStatus {
     pub in_merge_or_rebase: bool,
 }
 
+impl GitRepoStatus {
+    /// True when the local branch has commits that can be pushed without making a new commit.
+    pub fn can_push_existing_commits(&self) -> bool {
+        !self.is_detached
+            && !self.is_unborn
+            && (self.ahead > 0 || (self.upstream.is_none() && self.default_remote.is_some()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum GitEvent {
     StatusLoaded(Result<GitRepoStatus, String>),
@@ -698,7 +707,7 @@ mod tests {
 
         // Remove hook, commit locally, and confirm non-fast-forward push returns error
         fs::remove_file(&hook_path).unwrap();
-        commit_files(&st_after.repo_root, &[f_after.clone()], "local commit")
+        commit_files(&st_after.repo_root, std::slice::from_ref(f_after), "local commit")
             .await
             .unwrap();
         let st_ahead = load_status(&work_a, &work_a).await.unwrap();

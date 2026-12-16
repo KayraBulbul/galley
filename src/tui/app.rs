@@ -21,6 +21,9 @@ use crate::content::{
     Post, collect_all_tags, load_all_posts, load_post_with_slug, render_template, save_edited_post,
     save_new_post, sort_posts, trash_post, unique_slug, write_file_atomic,
 };
+use crate::git::{
+    self, GitChangedFile, GitEvent, GitFileKind, GitRepoStatus, suggest_commit_message,
+};
 use crate::harness::acp::{pick_allow_option, pick_reject_option};
 use crate::harness::{
     HarnessCommand, HarnessEvent, HarnessHandle, HarnessStatus, PermissionOption, PostContext,
@@ -65,9 +68,77 @@ pub enum Modal {
         follow: bool,
     },
     ProviderPicker(ProviderPickerState),
+    GitPublish(GitPublishState),
     Help {
         scroll: u16,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitPublishState {
+    pub generation: u64,
+    pub status: Option<GitRepoStatus>,
+    pub selected_idx: usize,
+    pub editing_message: bool,
+    pub message_input: String,
+    pub message_cursor: usize,
+    pub message_touched: bool,
+    pub busy: Option<String>,
+    pub error: Option<String>,
+}
+
+impl GitPublishState {
+    fn set_message(&mut self, value: String) {
+        self.message_cursor = value.chars().count();
+        self.message_input = value;
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        let byte_idx = char_to_byte_idx(&self.message_input, self.message_cursor);
+        self.message_input.insert(byte_idx, ch);
+        self.message_cursor += 1;
+        self.message_touched = true;
+    }
+
+    fn backspace(&mut self) {
+        if self.message_cursor == 0 {
+            return;
+        }
+        let end = char_to_byte_idx(&self.message_input, self.message_cursor);
+        let start = char_to_byte_idx(&self.message_input, self.message_cursor - 1);
+        self.message_input.replace_range(start..end, "");
+        self.message_cursor -= 1;
+        self.message_touched = true;
+    }
+
+    fn delete_forward(&mut self) {
+        let len = self.message_input.chars().count();
+        if self.message_cursor >= len {
+            return;
+        }
+        let start = char_to_byte_idx(&self.message_input, self.message_cursor);
+        let end = char_to_byte_idx(&self.message_input, self.message_cursor + 1);
+        self.message_input.replace_range(start..end, "");
+        self.message_touched = true;
+    }
+
+    pub fn checked_count(&self) -> usize {
+        self.status
+            .as_ref()
+            .map(|s| s.files.iter().filter(|f| f.selected).count())
+            .unwrap_or(0)
+    }
+
+    fn refresh_suggested_message(&mut self) {
+        if self.message_touched {
+            return;
+        }
+        if let Some(status) = &self.status {
+            let suggested =
+                suggest_commit_message(&status.files, status.content_rel_prefix.as_deref());
+            self.set_message(suggested);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +292,10 @@ pub struct App {
     pub active_turn_path: Option<PathBuf>,
     pub cancel_requested_at: Option<Instant>,
 
+    // Git publish async channel & generation
+    pub git_tx: mpsc::UnboundedSender<(u64, GitEvent)>,
+    pub git_generation: u64,
+
     // Pre-AI snapshot stack keyed by unique file path
     pub snapshots: HashMap<PathBuf, Vec<PostSnapshot>>,
 
@@ -238,6 +313,7 @@ impl App {
         project: LoadedProject,
         preview_tx: mpsc::UnboundedSender<PreviewEvent>,
         harness_tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
+        git_tx: mpsc::UnboundedSender<(u64, GitEvent)>,
     ) -> Result<Self> {
         let (posts, warnings) = load_all_posts(&project.content_path(), &project.config)?;
         let all_tags = collect_all_tags(&posts);
@@ -295,6 +371,8 @@ impl App {
             pending_permissions: VecDeque::new(),
             active_turn_path: None,
             cancel_requested_at: None,
+            git_tx,
+            git_generation: 0,
             snapshots: HashMap::new(),
             pending_editor: None,
             toast: None,
@@ -653,8 +731,23 @@ impl App {
                     .chars()
                     .filter(|c| !c.is_control())
                     .collect();
-                picker.model_input.push_str(&clean);
+                for c in clean.chars() {
+                    picker.insert_char(c);
+                }
                 picker.error = None;
+            } else if let Modal::GitPublish(ref mut git_state) = self.modal
+                && git_state.editing_message
+                && git_state.busy.is_none()
+            {
+                let clean: String = text
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                for c in clean.chars() {
+                    git_state.insert_char(c);
+                }
+                git_state.error = None;
             }
             return;
         }
@@ -849,6 +942,10 @@ impl App {
                 self.handle_provider_picker_key(key);
                 return;
             }
+            Modal::GitPublish(_) => {
+                self.handle_git_publish_key(key);
+                return;
+            }
             Modal::Help { mut scroll } => {
                 let max = self.max_help_scroll.get();
                 match key.code {
@@ -1016,8 +1113,9 @@ impl App {
                 };
             }
 
-            // AI drawer, provider picker & diff/revert
+            // AI drawer, provider picker, git publish & diff/revert
             KeyCode::Char('a') => self.toggle_or_focus_chat_drawer(),
+            KeyCode::Char('c') => self.open_git_publish(),
             KeyCode::Char('P') => self.open_provider_picker(),
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_provider_picker();
@@ -1652,6 +1750,469 @@ impl App {
         lines.join("\n")
     }
 
+    pub fn open_git_publish(&mut self) {
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let gen_id = self.git_generation;
+        self.modal = Modal::GitPublish(GitPublishState {
+            generation: gen_id,
+            status: None,
+            selected_idx: 0,
+            editing_message: false,
+            message_input: String::new(),
+            message_cursor: 0,
+            message_touched: false,
+            busy: Some("Loading git status...".to_string()),
+            error: None,
+        });
+        self.spawn_git_status_load(gen_id);
+    }
+
+    fn spawn_git_status_load(&self, gen_id: u64) {
+        let root = self.project.root.clone();
+        let content_path = self.project.content_path();
+        let tx = self.git_tx.clone();
+        tokio::spawn(async move {
+            let res = git::load_status(&root, &content_path)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send((gen_id, GitEvent::StatusLoaded(res)));
+        });
+    }
+
+    pub fn on_git_event(&mut self, gen_id: u64, event: GitEvent) {
+        match event {
+            GitEvent::StatusLoaded(res) => {
+                let Modal::GitPublish(mut state) = self.modal.clone() else {
+                    return;
+                };
+                if state.generation != gen_id {
+                    return;
+                }
+                state.busy = None;
+                match res {
+                    Ok(status) => {
+                        let suggested = suggest_commit_message(
+                            &status.files,
+                            status.content_rel_prefix.as_deref(),
+                        );
+                        state.selected_idx = state
+                            .selected_idx
+                            .min(status.files.len().saturating_sub(1));
+                        if !state.message_touched {
+                            state.set_message(suggested);
+                        }
+                        if status.files.is_empty() {
+                            state.editing_message = false;
+                        }
+                        state.status = Some(status);
+                        state.error = None;
+                    }
+                    Err(err) => {
+                        state.error = Some(err);
+                    }
+                }
+                self.modal = Modal::GitPublish(state);
+            }
+            GitEvent::ActionFinished {
+                committed,
+                pushed,
+                summary,
+                refreshed,
+                error,
+            } => {
+                // If the user closed the modal while push was running, still deliver a toast.
+                let is_matching_modal = matches!(
+                    &self.modal,
+                    Modal::GitPublish(s) if s.generation == gen_id
+                );
+
+                if let Some(err) = error {
+                    if is_matching_modal {
+                        if let Modal::GitPublish(mut state) = self.modal.clone() {
+                            state.busy = None;
+                            if let Some(st) = refreshed {
+                                state.selected_idx =
+                                    state.selected_idx.min(st.files.len().saturating_sub(1));
+                                if committed {
+                                    state.message_touched = false;
+                                    let suggested = suggest_commit_message(
+                                        &st.files,
+                                        st.content_rel_prefix.as_deref(),
+                                    );
+                                    state.set_message(suggested);
+                                }
+                                state.status = Some(st);
+                            }
+                            state.error = Some(if committed {
+                                format!("{summary}: {err}")
+                            } else {
+                                err
+                            });
+                            self.modal = Modal::GitPublish(state);
+                        }
+                    } else {
+                        self.set_toast(format!("Git failed: {err}"), ToastKind::Error);
+                    }
+                    return;
+                }
+
+                if pushed {
+                    if is_matching_modal {
+                        self.modal = Modal::None;
+                    }
+                    self.set_toast(summary, ToastKind::Success);
+                } else {
+                    if is_matching_modal
+                        && let Modal::GitPublish(mut state) = self.modal.clone()
+                    {
+                        state.busy = None;
+                        state.error = None;
+                        state.message_touched = false;
+                        if let Some(st) = refreshed {
+                            state.selected_idx =
+                                state.selected_idx.min(st.files.len().saturating_sub(1));
+                            let suggested = suggest_commit_message(
+                                &st.files,
+                                st.content_rel_prefix.as_deref(),
+                            );
+                            state.set_message(suggested);
+                            if st.files.is_empty() {
+                                state.editing_message = false;
+                            }
+                            state.status = Some(st);
+                        }
+                        self.modal = Modal::GitPublish(state);
+                    }
+                    self.set_toast(summary, ToastKind::Success);
+                }
+            }
+        }
+    }
+
+    fn handle_git_publish_key(&mut self, key: KeyEvent) {
+        let Modal::GitPublish(mut state) = self.modal.clone() else {
+            return;
+        };
+
+        if key.code == KeyCode::Esc {
+            self.modal = Modal::None;
+            return;
+        }
+
+        if state.busy.is_some() {
+            return;
+        }
+
+        let has_files = state
+            .status
+            .as_ref()
+            .is_some_and(|s| !s.files.is_empty());
+
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab if has_files => {
+                state.editing_message = !state.editing_message;
+                state.error = None;
+            }
+            KeyCode::Down if !state.editing_message && has_files => {
+                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
+                if len > 0 {
+                    state.selected_idx = (state.selected_idx + 1) % len;
+                }
+            }
+            KeyCode::Up if !state.editing_message && has_files => {
+                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
+                if len > 0 {
+                    state.selected_idx = (state.selected_idx + len - 1) % len;
+                }
+            }
+            KeyCode::Char('j') if !state.editing_message && has_files => {
+                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
+                if len > 0 {
+                    state.selected_idx = (state.selected_idx + 1) % len;
+                }
+            }
+            KeyCode::Char('k') if !state.editing_message && has_files => {
+                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
+                if len > 0 {
+                    state.selected_idx = (state.selected_idx + len - 1) % len;
+                }
+            }
+            KeyCode::Char(' ') if !state.editing_message && has_files => {
+                let mut err_msg = None;
+                if let Some(status) = state.status.as_mut()
+                    && let Some(file) = status.files.get_mut(state.selected_idx)
+                {
+                    if file.kind == GitFileKind::Unmerged {
+                        err_msg = Some("Resolve merge conflicts before committing.".to_string());
+                    } else {
+                        file.selected = !file.selected;
+                    }
+                }
+                state.error = err_msg;
+                state.refresh_suggested_message();
+            }
+            KeyCode::Char('a') if !state.editing_message && has_files => {
+                if let Some(status) = state.status.as_mut() {
+                    let all_non_internal_selected = status
+                        .files
+                        .iter()
+                        .filter(|f| !f.is_galley_internal && f.kind != GitFileKind::Unmerged)
+                        .all(|f| f.selected);
+                    for f in &mut status.files {
+                        if f.kind == GitFileKind::Unmerged || f.is_galley_internal {
+                            continue;
+                        }
+                        f.selected = !all_non_internal_selected;
+                    }
+                }
+                state.error = None;
+                state.refresh_suggested_message();
+            }
+            KeyCode::Char('r')
+                if !state.editing_message && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                state.busy = Some("Refreshing git status...".to_string());
+                state.error = None;
+                let gen_id = state.generation;
+                self.modal = Modal::GitPublish(state);
+                self.spawn_git_status_load(gen_id);
+                return;
+            }
+            KeyCode::Left if state.editing_message => {
+                state.message_cursor = state.message_cursor.saturating_sub(1);
+            }
+            KeyCode::Right if state.editing_message => {
+                let len = state.message_input.chars().count();
+                state.message_cursor = (state.message_cursor + 1).min(len);
+            }
+            KeyCode::Home if state.editing_message => {
+                state.message_cursor = 0;
+            }
+            KeyCode::End if state.editing_message => {
+                state.message_cursor = state.message_input.chars().count();
+            }
+            KeyCode::Char('u')
+                if state.editing_message && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                state.set_message(String::new());
+                state.message_touched = true;
+                state.error = None;
+            }
+            KeyCode::Backspace if state.editing_message => {
+                state.backspace();
+                state.error = None;
+            }
+            KeyCode::Delete if state.editing_message => {
+                state.delete_forward();
+                state.error = None;
+            }
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.trigger_git_publish(&mut state, false);
+            }
+            KeyCode::Enter => {
+                self.trigger_git_publish(&mut state, true);
+            }
+            KeyCode::Char(c)
+                if state.editing_message
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !c.is_control() =>
+            {
+                state.insert_char(c);
+                state.error = None;
+            }
+            _ => {}
+        }
+
+        self.modal = Modal::GitPublish(state);
+    }
+
+    fn trigger_git_publish(&self, state: &mut GitPublishState, push_after: bool) {
+        let Some(status) = state.status.clone() else {
+            state.error = Some("Git status is not available.".to_string());
+            return;
+        };
+
+        if status.is_detached {
+            state.error =
+                Some("Cannot commit or push from a detached HEAD. Check out a branch first.".into());
+            return;
+        }
+        if status.has_unmerged || status.in_merge_or_rebase {
+            state.error = Some(
+                "Repository has an unfinished merge or rebase. Finish it in your terminal first."
+                    .into(),
+            );
+            return;
+        }
+
+        let selected_files: Vec<GitChangedFile> = status
+            .files
+            .iter()
+            .filter(|f| f.selected)
+            .cloned()
+            .collect();
+
+        if push_after && status.upstream.is_none() && status.default_remote.is_none() {
+            state.error = Some(
+                "No git remote configured. Use Ctrl+S to commit locally or add an origin remote."
+                    .into(),
+            );
+            return;
+        }
+
+        // Push-only path: no files checked, but local branch has commits ready to push.
+        if selected_files.is_empty() {
+            if push_after && status.can_push_existing_commits() {
+                state.error = None;
+                let target = status
+                    .upstream
+                    .clone()
+                    .or_else(|| {
+                        status
+                            .default_remote
+                            .as_ref()
+                            .map(|r| format!("{r}/{}", status.branch))
+                    })
+                    .unwrap_or_else(|| "remote".to_string());
+                state.busy = Some(format!("Pushing to {target}..."));
+                let gen_id = state.generation;
+                let tx = self.git_tx.clone();
+                let root = self.project.root.clone();
+                let content_path = self.project.content_path();
+                tokio::spawn(async move {
+                    match git::push_branch(&status).await {
+                        Ok(dest) => {
+                            let refreshed = git::load_status(&root, &content_path).await.ok();
+                            let summary = if status.ahead > 0 {
+                                let plural = if status.ahead == 1 { "" } else { "s" };
+                                format!("Pushed {} commit{plural} to {dest}", status.ahead)
+                            } else {
+                                format!("Pushed branch '{}' to {dest}", status.branch)
+                            };
+                            let _ = tx.send((
+                                gen_id,
+                                GitEvent::ActionFinished {
+                                    committed: false,
+                                    pushed: true,
+                                    summary,
+                                    refreshed,
+                                    error: None,
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            let refreshed = git::load_status(&root, &content_path).await.ok();
+                            let _ = tx.send((
+                                gen_id,
+                                GitEvent::ActionFinished {
+                                    committed: false,
+                                    pushed: false,
+                                    summary: String::new(),
+                                    refreshed,
+                                    error: Some(err.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                });
+                return;
+            }
+            if status.files.is_empty() {
+                state.error = Some("Nothing to commit or push.".to_string());
+            } else {
+                state.error = Some("Select at least one file with Space to commit.".to_string());
+            }
+            return;
+        }
+
+        let commit_msg = state.message_input.trim().to_string();
+        if commit_msg.is_empty() {
+            state.editing_message = true;
+            state.error = Some("Enter a commit message before committing.".to_string());
+            return;
+        }
+
+        state.error = None;
+        state.busy = Some(if push_after {
+            "Committing and pushing...".to_string()
+        } else {
+            "Committing...".to_string()
+        });
+
+        let gen_id = state.generation;
+        let tx = self.git_tx.clone();
+        let root = self.project.root.clone();
+        let content_path = self.project.content_path();
+
+        tokio::spawn(async move {
+            let sha = match git::commit_files(&status.repo_root, &selected_files, &commit_msg).await
+            {
+                Ok(sha) => sha,
+                Err(err) => {
+                    let refreshed = git::load_status(&root, &content_path).await.ok();
+                    let _ = tx.send((
+                        gen_id,
+                        GitEvent::ActionFinished {
+                            committed: false,
+                            pushed: false,
+                            summary: String::new(),
+                            refreshed,
+                            error: Some(err.to_string()),
+                        },
+                    ));
+                    return;
+                }
+            };
+
+            if !push_after {
+                let refreshed = git::load_status(&root, &content_path).await.ok();
+                let _ = tx.send((
+                    gen_id,
+                    GitEvent::ActionFinished {
+                        committed: true,
+                        pushed: false,
+                        summary: format!("Committed {sha} locally (press Enter to push)"),
+                        refreshed,
+                        error: None,
+                    },
+                ));
+                return;
+            }
+
+            let push_status = git::load_status(&root, &content_path)
+                .await
+                .unwrap_or(status);
+            match git::push_branch(&push_status).await {
+                Ok(dest) => {
+                    let refreshed = git::load_status(&root, &content_path).await.ok();
+                    let _ = tx.send((
+                        gen_id,
+                        GitEvent::ActionFinished {
+                            committed: true,
+                            pushed: true,
+                            summary: format!("Committed {sha} and pushed to {dest}"),
+                            refreshed,
+                            error: None,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    let refreshed = git::load_status(&root, &content_path).await.ok();
+                    let _ = tx.send((
+                        gen_id,
+                        GitEvent::ActionFinished {
+                            committed: true,
+                            pushed: false,
+                            summary: format!("Committed {sha}, but push failed"),
+                            refreshed,
+                            error: Some(err.to_string()),
+                        },
+                    ));
+                }
+            }
+        });
+    }
+
     pub fn open_provider_picker(&mut self) {
         let providers = self.project.config.ai.list_providers();
         let active_id = self.harness.provider.id.clone();
@@ -2161,7 +2722,8 @@ mod tests {
         };
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (htx, _hrx) = mpsc::unbounded_channel();
-        let mut app = App::new(project, ptx, htx).unwrap();
+        let (gtx, _grx) = mpsc::unbounded_channel();
+        let mut app = App::new(project, ptx, htx, gtx).unwrap();
         app.chat_messages.push(ChatMessage {
             role: ChatRole::User,
             content: "Keep me".into(),
