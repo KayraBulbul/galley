@@ -295,8 +295,24 @@ pub async fn push_branch(status: &GitRepoStatus) -> Result<String> {
             bail!("No git remote configured. Add a remote (such as `origin`) first.");
         };
 
+    let has_custom_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || std::env::var_os("GIT_SSH").is_some()
+        || run_git(
+            &status.repo_root,
+            &["config", "--get", "core.sshCommand"],
+            GIT_LOCAL_TIMEOUT,
+        )
+        .await
+        .is_ok_and(|s| !s.trim().is_empty());
+
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_git(&status.repo_root, &arg_refs, GIT_NETWORK_TIMEOUT).await?;
+    run_git_bytes_opts(
+        &status.repo_root,
+        &arg_refs,
+        GIT_NETWORK_TIMEOUT,
+        !has_custom_ssh,
+    )
+    .await?;
     Ok(target_label)
 }
 
@@ -452,9 +468,11 @@ fn parse_porcelain_v2_z(
             // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` (8 fixed fields before path)
             let parts: Vec<&str> = line.splitn(9, ' ').collect();
             if parts.len() == 9 {
-                // Skip uncommittable dirty-only submodule entries (no new submodule commit `SC..`)
-                // and `AD` entries (added to index then deleted from disk).
-                if (parts[2].starts_with('S') && !parts[2].starts_with("SC")) || parts[1] == "AD" {
+                // Skip uncommittable dirty-only worktree submodules (no staged change and no new
+                // submodule commit `SC..`) and `AD` entries (added to index then deleted on disk).
+                if (parts[1] == ".M" && parts[2].starts_with('S') && !parts[2].starts_with("SC"))
+                    || parts[1] == "AD"
+                {
                     continue;
                 }
                 let kind = classify_xy(parts[1]);
@@ -586,6 +604,15 @@ async fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String>
 }
 
 async fn run_git_bytes(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+    run_git_bytes_opts(cwd, args, timeout, false).await
+}
+
+async fn run_git_bytes_opts(
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    use_batch_ssh: bool,
+) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(cwd)
@@ -597,7 +624,7 @@ async fn run_git_bytes(cwd: &Path, args: &[&str], timeout: Duration) -> Result<V
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+    if use_batch_ssh {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
 
@@ -996,6 +1023,38 @@ mod tests {
         assert!(err.to_string().contains("old.md"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn porcelain_parser_handles_submodules_copies_and_ad_entries() {
+        let mut raw = Vec::new();
+        for rec in [
+            "# branch.head main",
+            // Committable staged submodule add (must keep)
+            "1 A. S... 000000 160000 160000 0000000 1111111 sub-added",
+            // Committable staged submodule bump with untracked inside (must keep)
+            "1 MM S..U 160000 160000 160000 1111111 2222222 sub-bumped",
+            // Uncommittable dirty-only worktree submodule (must skip)
+            "1 .M S.M. 160000 160000 160000 1111111 1111111 sub-dirty",
+            // Uncommittable AD entry (must skip)
+            "1 AD N... 000000 100644 000000 0000000 1111111 gone.md",
+            // Copy entry (`2 C100`) must become Added with orig_path = None
+            "2 C. N... 100644 100644 100644 1111111 1111111 C100 copy.md",
+            "src.md",
+        ] {
+            raw.extend_from_slice(rec.as_bytes());
+            raw.push(0);
+        }
+
+        let st = parse_porcelain_v2_z(&raw, PathBuf::from("/tmp/repo"), None, false);
+        let paths: Vec<&str> = st.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"sub-added"));
+        assert!(paths.contains(&"sub-bumped"));
+        assert!(!paths.contains(&"sub-dirty"));
+        assert!(!paths.contains(&"gone.md"));
+        let copy = st.files.iter().find(|f| f.path == "copy.md").unwrap();
+        assert_eq!(copy.kind, GitFileKind::Added);
+        assert!(copy.orig_path.is_none());
     }
 
     #[tokio::test]

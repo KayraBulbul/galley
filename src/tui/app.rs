@@ -188,14 +188,15 @@ fn preserve_git_selections(old: Option<&GitRepoStatus>, next: &mut GitRepoStatus
     let Some(prev) = old else {
         return;
     };
-    let prev_map: HashMap<(&str, GitFileKind), bool> = prev
+    let prev_map: HashMap<(&str, Option<&str>, GitFileKind), bool> = prev
         .files
         .iter()
-        .map(|f| ((f.path.as_str(), f.kind), f.selected))
+        .map(|f| ((f.path.as_str(), f.orig_path.as_deref(), f.kind), f.selected))
         .collect();
     for f in &mut next.files {
         if f.kind != GitFileKind::Unmerged
-            && let Some(&was_selected) = prev_map.get(&(f.path.as_str(), f.kind))
+            && let Some(&was_selected) =
+                prev_map.get(&(f.path.as_str(), f.orig_path.as_deref(), f.kind))
         {
             f.selected = was_selected;
         }
@@ -1895,6 +1896,8 @@ impl App {
                                     state.selected_idx.min(st.files.len().saturating_sub(1));
                                 if committed {
                                     state.message_touched = false;
+                                }
+                                if committed || !state.message_touched {
                                     let suggested = suggest_commit_message(
                                         &st.files,
                                         st.content_rel_prefix.as_deref(),

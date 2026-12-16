@@ -2005,7 +2005,7 @@ fn draw_git_publish_modal(
             .as_ref()
             .is_some_and(|s| s.can_push_existing_commits());
     let can_enter = has_files || push_only;
-    let footer = if chunks[3].width >= 60 {
+    let footer = if chunks[3].width >= 62 {
         let mut spans = Vec::new();
         if can_enter {
             spans.push(Span::styled(" Enter ", theme::key_hint()));
@@ -2480,7 +2480,7 @@ mod tests {
         let (gtx, _grx) = mpsc::unbounded_channel();
         let mut app = App::new(project, ptx, htx, gtx).unwrap();
 
-        for &(w, h) in &[(1, 1), (20, 6), (40, 12), (60, 16), (80, 24), (120, 36)] {
+        for &(w, h) in &[(1, 1), (20, 6), (40, 12), (60, 16), (80, 24), (82, 24), (120, 36)] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
 
