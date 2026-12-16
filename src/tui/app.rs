@@ -1494,6 +1494,7 @@ impl App {
                     self.harness.send(HarnessCommand::Cancel);
                     self.set_toast("Cancelling AI request...", ToastKind::Info);
                 } else {
+                    self.chat_open = false;
                     self.focus = FocusPane::Preview;
                 }
             }
@@ -2172,14 +2173,21 @@ mod tests {
         assert_eq!(app.harness.generation, initial_gen);
         assert_eq!(app.chat_messages.len(), 1);
 
-        // Opening AI drawer with `a`, leaving with `Esc`, then pressing `a` again must close it
+        // Opening AI drawer with `a`, then `Esc` closes it in one keypress;
+        // `Tab` switches panes while keeping it open, and `a` toggles it closed.
         assert!(!app.chat_open);
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert!(app.chat_open);
         assert_eq!(app.focus, FocusPane::Chat);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.chat_open);
+        assert!(!app.chat_open);
         assert_eq!(app.focus, FocusPane::Preview);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(app.chat_open);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(app.chat_open);
+        assert_ne!(app.focus, FocusPane::Chat);
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert!(!app.chat_open);
 

@@ -1699,7 +1699,7 @@ fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         ("u", "Revert last AI turn (with confirmation)"),
         ("Ctrl+r (in chat)", "Start a fresh AI session"),
         ("F5 (in chat)", "Reconnect to ACP harness"),
-        ("Esc (in chat)", "Cancel streaming turn or return focus"),
+        ("Esc (in chat)", "Cancel streaming turn or close AI drawer"),
         ("q / Ctrl+c", "Quit cleanly (stops server & ACP process)"),
     ];
 
@@ -1817,7 +1817,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         ) {
             "cancel"
         } else {
-            "back"
+            "close"
         };
         vec![
             ("Enter", "send"),
