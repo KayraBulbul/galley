@@ -795,14 +795,21 @@ print(json.dumps({"type":"result","is_error":False,"stop_reason":"end_turn","ses
     }
 
     #[tokio::test]
-    async fn burst_output_before_exit_is_not_truncated_by_watchdog() {
+    async fn output_streaming_after_leader_exit_is_not_truncated_by_watchdog() {
+        // Leader exits immediately while a background writer emits 8 deltas over ~640ms
+        // (well past the 250ms watchdog tick, within the 1500ms EOF drain grace window).
         let script = r#"
-import json, sys
+import os, sys, time
 _ = sys.stdin.read()
 sys.stderr.write("oauth token refreshed\n")
 sys.stderr.flush()
-for _ in range(12000):
-    sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}}\n')
+pid = os.fork()
+if pid > 0:
+    os._exit(0)
+for i in range(8):
+    sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}}\n')
+    sys.stdout.flush()
+    time.sleep(0.08)
 sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"END"}}}\n')
 sys.stdout.write('{"type":"result","is_error":false,"stop_reason":"end_turn","session_id":"s1","result":"ok"}\n')
 sys.stdout.flush()
@@ -822,10 +829,10 @@ sys.stdout.flush()
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = HarnessHandle::spawn(PathBuf::from("/tmp"), provider, 1, tx);
         handle.send(HarnessCommand::SendPrompt {
-            text: "Burst".into(),
+            text: "Stream past exit".into(),
             context: PostContext {
-                slug: "burst".into(),
-                path: PathBuf::from("/tmp/burst.md"),
+                slug: "drain".into(),
+                path: PathBuf::from("/tmp/drain.md"),
                 frontmatter_schema: "title: string".into(),
                 custom_instructions: None,
             },
@@ -843,8 +850,7 @@ sys.stdout.flush()
             }
         }
         handle.send(HarnessCommand::Shutdown);
-        assert_eq!(text.len(), 12003);
-        assert!(text.ends_with("END"));
+        assert_eq!(text, "xxxxxxxxEND");
         assert!(!saw_auth_required);
     }
 }

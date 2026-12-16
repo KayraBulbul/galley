@@ -43,6 +43,7 @@ enum PendingRequest {
     SetModel {
         session_id: String,
         model: String,
+        prior_error: Option<String>,
         pending_prompt: Option<(String, PostContext)>,
     },
     Prompt {
@@ -651,23 +652,23 @@ impl Actor {
                     if self.session_id.as_deref() != Some(session_id.as_str()) {
                         return;
                     }
-                    if code == -32601 {
-                        // Fall back to pre-v1 `session/set_model` for older ACP servers.
-                        let id = self.alloc_id();
-                        let req = build_session_set_model_request(id, &session_id, &model);
-                        if let Some(proc) = self.process.as_mut()
-                            && proc.send_json(&req).await.is_ok()
-                        {
-                            self.pending.insert(
-                                id,
-                                PendingRequest::SetModel {
-                                    session_id,
-                                    model,
-                                    pending_prompt,
-                                },
-                            );
-                            return;
-                        }
+                    // Fall back to pre-v1 `session/set_model` on any error from `set_config_option`
+                    // (e.g. -32601 unsupported method or -32602 missing config option).
+                    let id = self.alloc_id();
+                    let req = build_session_set_model_request(id, &session_id, &model);
+                    if let Some(proc) = self.process.as_mut()
+                        && proc.send_json(&req).await.is_ok()
+                    {
+                        self.pending.insert(
+                            id,
+                            PendingRequest::SetModel {
+                                session_id,
+                                model,
+                                prior_error: if code == -32601 { None } else { Some(message) },
+                                pending_prompt,
+                            },
+                        );
+                        return;
                     }
                     let _ = self.event_tx.send(HarnessEvent::Error(format!(
                         "Model override '{model}' was not applied by {}: {message}",
@@ -678,13 +679,19 @@ impl Actor {
                 PendingRequest::SetModel {
                     session_id,
                     model,
+                    prior_error,
                     pending_prompt,
                 } => {
                     if self.session_id.as_deref() != Some(session_id.as_str()) {
                         return;
                     }
+                    let reason = if code == -32601 {
+                        prior_error.unwrap_or(message)
+                    } else {
+                        message
+                    };
                     let _ = self.event_tx.send(HarnessEvent::Error(format!(
-                        "Model override '{model}' is not supported by {}: {message}",
+                        "Model override '{model}' was not applied by {}: {reason}",
                         self.agent_name
                     )));
                     self.finish_session_ready(pending_prompt).await;
@@ -759,22 +766,48 @@ impl Actor {
                 self.session_primed = false;
 
                 if let Some(model) = self.provider.model.clone() {
-                    let config_id = find_model_config_id(result);
+                    let has_config_options = result
+                        .get("configOptions")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    let use_set_model_directly =
+                        !has_config_options && result.get("models").is_some();
+
                     let id = self.alloc_id();
-                    let req =
-                        build_session_set_config_option_request(id, &sid, &config_id, &model);
-                    if let Some(proc) = self.process.as_mut()
-                        && proc.send_json(&req).await.is_ok()
-                    {
-                        self.pending.insert(
-                            id,
-                            PendingRequest::SetConfigOption {
-                                session_id: sid,
-                                model,
-                                pending_prompt,
-                            },
+                    if use_set_model_directly {
+                        let req = build_session_set_model_request(id, &sid, &model);
+                        if let Some(proc) = self.process.as_mut()
+                            && proc.send_json(&req).await.is_ok()
+                        {
+                            self.pending.insert(
+                                id,
+                                PendingRequest::SetModel {
+                                    session_id: sid,
+                                    model,
+                                    prior_error: None,
+                                    pending_prompt,
+                                },
+                            );
+                            return;
+                        }
+                    } else {
+                        let config_id = find_model_config_id(result);
+                        let req = build_session_set_config_option_request(
+                            id, &sid, &config_id, &model,
                         );
-                        return;
+                        if let Some(proc) = self.process.as_mut()
+                            && proc.send_json(&req).await.is_ok()
+                        {
+                            self.pending.insert(
+                                id,
+                                PendingRequest::SetConfigOption {
+                                    session_id: sid,
+                                    model,
+                                    pending_prompt,
+                                },
+                            );
+                            return;
+                        }
                     }
                     let _ = self.event_tx.send(HarnessEvent::Error(format!(
                         "Failed to send model override '{model}' to {}",

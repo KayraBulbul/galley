@@ -163,7 +163,7 @@ impl ProviderProtocol {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderOverride {
     #[serde(default)]
@@ -214,7 +214,7 @@ pub enum ModelUpdate {
     Set(Option<String>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiConfig {
     #[serde(default = "default_harness")]
@@ -263,9 +263,24 @@ impl AiConfig {
     pub fn resolve_provider(&self, id: &str) -> ResolvedProvider {
         let canonical_id = canonical_provider_id(id);
         let matched_override = self.find_provider_override(&canonical_id);
+        let is_active = canonical_provider_id(&self.harness) == canonical_id;
         let custom_display = matched_override
             .map(|(k, _)| k.to_string())
-            .unwrap_or_else(|| canonical_id.clone());
+            .or_else(|| {
+                if is_active && !self.harness.trim().is_empty() {
+                    Some(self.harness.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    canonical_id.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            });
 
         let (display_name, default_proto, default_bin, default_args) = match canonical_id.as_str() {
             "agy" => (
@@ -293,15 +308,14 @@ impl AiConfig {
                 vec!["acp".to_string()],
             ),
             _ => (
-                custom_display,
+                custom_display.clone(),
                 ProviderProtocol::Acp,
-                canonical_id.clone(),
+                custom_display,
                 vec!["acp".to_string()],
             ),
         };
 
         let ov = matched_override.map(|(_, v)| v);
-        let is_active = canonical_provider_id(&self.harness) == canonical_id;
 
         let protocol = ov.and_then(|o| o.protocol).unwrap_or(default_proto);
         let command = ov
@@ -359,19 +373,23 @@ impl AiConfig {
 
     /// List all selectable providers (built-ins in order, plus any custom configured providers).
     pub fn list_providers(&self) -> Vec<ResolvedProvider> {
-        let mut seen: Vec<String> = BUILTIN_PROVIDERS.iter().map(|s| (*s).to_string()).collect();
+        let mut entries: Vec<(String, String)> = BUILTIN_PROVIDERS
+            .iter()
+            .map(|s| ((*s).to_string(), (*s).to_string()))
+            .collect();
         for key in self.providers.keys() {
             let canon = canonical_provider_id(key);
-            if !seen.iter().any(|existing| existing == &canon) {
-                seen.push(canon);
+            if !entries.iter().any(|(c, _)| c == &canon) {
+                entries.push((canon, key.clone()));
             }
         }
         let active_canon = canonical_provider_id(&self.harness);
-        if !seen.iter().any(|existing| existing == &active_canon) {
-            seen.push(active_canon);
+        if !entries.iter().any(|(c, _)| c == &active_canon) {
+            entries.push((active_canon, self.harness.trim().to_string()));
         }
-        seen.into_iter()
-            .map(|id| self.resolve_provider(&id))
+        entries
+            .into_iter()
+            .map(|(_, id)| self.resolve_provider(&id))
             .collect()
     }
 
@@ -713,8 +731,9 @@ pub fn patch_ai_config_in_toml(path: &Path, ai: &AiConfig) -> Result<()> {
     if !doc.contains_key("ai") {
         doc["ai"] = toml_edit::table();
     }
+    let ai_is_inline = doc["ai"].is_inline_table();
     let ai_table = doc["ai"]
-        .as_table_mut()
+        .as_table_like_mut()
         .context("[ai] in galley.toml must be a table")?;
 
     set_or_remove_str(ai_table, "harness", Some(ai.harness.as_str()));
@@ -725,50 +744,81 @@ pub fn patch_ai_config_in_toml(path: &Path, ai: &AiConfig) -> Result<()> {
     let has_any_override = ai.providers.values().any(|ov| !is_override_empty(ov));
     if has_any_override || ai_table.contains_key("providers") {
         if !ai_table.contains_key("providers") {
-            let mut tbl = toml_edit::Table::new();
-            tbl.set_implicit(true);
-            ai_table["providers"] = toml_edit::Item::Table(tbl);
+            let new_item = if ai_is_inline {
+                toml_edit::Item::Value(toml_edit::Value::InlineTable(
+                    toml_edit::InlineTable::new(),
+                ))
+            } else {
+                let mut tbl = toml_edit::Table::new();
+                tbl.set_implicit(true);
+                toml_edit::Item::Table(tbl)
+            };
+            ai_table.insert("providers", new_item);
         }
-        if let Some(providers_tbl) = ai_table["providers"].as_table_mut() {
-            providers_tbl.set_implicit(true);
-            for (key, ov) in &ai.providers {
-                if is_override_empty(ov) {
-                    providers_tbl.remove(key);
-                    continue;
+        let providers_item = ai_table
+            .get_mut("providers")
+            .context("Failed to access [ai.providers]")?;
+        let providers_is_inline = providers_item.is_inline_table();
+        let providers_tbl = providers_item
+            .as_table_like_mut()
+            .context("[ai.providers] in galley.toml must be a table")?;
+
+        for (key, ov) in &ai.providers {
+            if is_override_empty(ov) {
+                providers_tbl.remove(key);
+                continue;
+            }
+            if !providers_tbl.contains_key(key) {
+                let entry_item = if providers_is_inline {
+                    toml_edit::Item::Value(toml_edit::Value::InlineTable(
+                        toml_edit::InlineTable::new(),
+                    ))
+                } else {
+                    toml_edit::table()
+                };
+                providers_tbl.insert(key, entry_item);
+            }
+            let entry_tbl = providers_tbl
+                .get_mut(key)
+                .and_then(|item| item.as_table_like_mut())
+                .with_context(|| format!("[ai.providers.{key}] in galley.toml must be a table"))?;
+
+            let proto_str = ov.protocol.map(|p| match p {
+                ProviderProtocol::Acp => "acp",
+                ProviderProtocol::ClaudeStreamJson => "claude_stream_json",
+                ProviderProtocol::CodexJsonl => "codex_jsonl",
+            });
+            set_or_remove_str(entry_tbl, "protocol", proto_str);
+            set_or_remove_str(entry_tbl, "command", ov.command.as_deref());
+            set_or_remove_str_array(entry_tbl, "args", ov.args.as_deref());
+            set_or_remove_str(entry_tbl, "model", ov.model.as_deref());
+            set_or_remove_str(entry_tbl, "auth_method", ov.auth_method.as_deref());
+            match ov.auto_approve {
+                Some(v) => {
+                    entry_tbl.insert("auto_approve", toml_edit::value(v));
                 }
-                if !providers_tbl.contains_key(key) {
-                    providers_tbl[key] = toml_edit::table();
-                }
-                if let Some(entry_tbl) = providers_tbl[key].as_table_mut() {
-                    let proto_str = ov.protocol.map(|p| match p {
-                        ProviderProtocol::Acp => "acp",
-                        ProviderProtocol::ClaudeStreamJson => "claude_stream_json",
-                        ProviderProtocol::CodexJsonl => "codex_jsonl",
-                    });
-                    set_or_remove_str(entry_tbl, "protocol", proto_str);
-                    set_or_remove_str(entry_tbl, "command", ov.command.as_deref());
-                    set_or_remove_str_array(entry_tbl, "args", ov.args.as_deref());
-                    set_or_remove_str(entry_tbl, "model", ov.model.as_deref());
-                    set_or_remove_str(entry_tbl, "auth_method", ov.auth_method.as_deref());
-                    match ov.auto_approve {
-                        Some(v) => entry_tbl["auto_approve"] = toml_edit::value(v),
-                        None => {
-                            entry_tbl.remove("auto_approve");
-                        }
-                    }
+                None => {
+                    entry_tbl.remove("auto_approve");
                 }
             }
-            if providers_tbl.is_empty() {
-                ai_table.remove("providers");
-            }
+        }
+        if providers_tbl.is_empty() {
+            ai_table.remove("providers");
         }
     }
 
     let rendered = doc.to_string();
-    // Sanity-check that the patched TOML still deserializes cleanly before replacing disk file.
+    // Sanity-check that the patched TOML deserializes cleanly and matches the intended AI config.
     let parsed: GalleyConfig = toml::from_str(&rendered)
         .context("Patched galley.toml failed validation; original file left untouched")?;
     validate_config(&parsed)?;
+    let mut expected_ai = ai.clone();
+    expected_ai.providers.retain(|_, ov| !is_override_empty(ov));
+    if parsed.ai != expected_ai {
+        anyhow::bail!(
+            "Patched galley.toml did not match intended AI settings; original file left untouched"
+        );
+    }
 
     crate::content::write_file_atomic(path, &rendered)
         .with_context(|| format!("Failed to write {}", path.display()))?;
@@ -784,7 +834,7 @@ fn is_override_empty(ov: &ProviderOverride) -> bool {
         && ov.auto_approve.is_none()
 }
 
-fn set_or_remove_str(table: &mut toml_edit::Table, key: &str, value: Option<&str>) {
+fn set_or_remove_str(table: &mut dyn toml_edit::TableLike, key: &str, value: Option<&str>) {
     match value {
         Some(v) => {
             if let Some(existing) = table.get_mut(key).and_then(|i| i.as_value_mut()) {
@@ -793,7 +843,7 @@ fn set_or_remove_str(table: &mut toml_edit::Table, key: &str, value: Option<&str
                 *next.decor_mut() = decor;
                 *existing = next;
             } else {
-                table[key] = toml_edit::value(v);
+                table.insert(key, toml_edit::value(v));
             }
         }
         None => {
@@ -802,14 +852,18 @@ fn set_or_remove_str(table: &mut toml_edit::Table, key: &str, value: Option<&str
     }
 }
 
-fn set_or_remove_str_array(table: &mut toml_edit::Table, key: &str, values: Option<&[String]>) {
+fn set_or_remove_str_array(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    values: Option<&[String]>,
+) {
     match values {
         Some(list) => {
             let mut arr = toml_edit::Array::new();
             for item in list {
                 arr.push(item.as_str());
             }
-            table[key] = toml_edit::value(arr);
+            table.insert(key, toml_edit::value(arr));
         }
         None => {
             table.remove(key);
@@ -1195,6 +1249,106 @@ mod tests {
         assert_eq!(list.len(), 5, "claude-code alias should not duplicate claude");
         ai4.set_active_provider("myagent", ModelUpdate::Keep);
         assert_eq!(ai4.active_provider().command, "/bin/my-agent");
+
+        // Low 4: mixed-case custom provider with no explicit command preserves original binary casing
+        let ai5 = AiConfig {
+            harness: "MyAgent".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(ai5.active_provider().command, "MyAgent");
+        let mut ai6 = AiConfig::default();
+        ai6.providers
+            .insert("MyCustomBin".to_string(), ProviderOverride::default());
+        assert_eq!(ai6.resolve_provider("mycustombin").command, "MyCustomBin");
+    }
+
+    #[test]
+    fn patch_ai_config_handles_inline_tables_and_preserves_provider_header_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "galley-patch-inline-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        // Case 1: explicit [ai.providers] with inline provider table + header comment
+        let path1 = dir.join("inline1.toml");
+        let toml1 = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "claude"
+
+# providers below
+[ai.providers]
+claude = { model = "opus" }
+"#;
+        fs::write(&path1, toml1).unwrap();
+        let mut cfg1: GalleyConfig = toml::from_str(toml1).unwrap();
+        cfg1.ai
+            .set_active_provider("claude", ModelUpdate::Set(Some("sonnet".to_string())));
+        patch_ai_config_in_toml(&path1, &cfg1.ai).unwrap();
+        let out1 = fs::read_to_string(&path1).unwrap();
+        assert!(out1.contains("# providers below"));
+        assert!(out1.contains("[ai.providers]"));
+        let reloaded1: GalleyConfig = toml::from_str(&out1).unwrap();
+        assert_eq!(reloaded1.ai.active_provider().model.as_deref(), Some("sonnet"));
+
+        // Clear model on inline provider table
+        cfg1.ai
+            .set_active_provider("claude", ModelUpdate::Set(None));
+        patch_ai_config_in_toml(&path1, &cfg1.ai).unwrap();
+        let reloaded1_cleared: GalleyConfig =
+            toml::from_str(&fs::read_to_string(&path1).unwrap()).unwrap();
+        assert_eq!(reloaded1_cleared.ai.active_provider().model, None);
+
+        // Case 2: inline `providers = { ... }` table + command migration on provider switch
+        let path2 = dir.join("inline2.toml");
+        let toml2 = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "mock"
+command = "/opt/mock-acp"
+providers = { claude = { model = "opus" } }
+"#;
+        fs::write(&path2, toml2).unwrap();
+        let mut cfg2: GalleyConfig = toml::from_str(toml2).unwrap();
+        cfg2.ai
+            .set_active_provider("claude", ModelUpdate::Set(Some("sonnet".to_string())));
+        patch_ai_config_in_toml(&path2, &cfg2.ai).unwrap();
+        let reloaded2: GalleyConfig =
+            toml::from_str(&fs::read_to_string(&path2).unwrap()).unwrap();
+        assert_eq!(reloaded2.ai.active_provider().id, "claude");
+        assert_eq!(reloaded2.ai.active_provider().model.as_deref(), Some("sonnet"));
+        assert_eq!(reloaded2.ai.resolve_provider("mock").command, "/opt/mock-acp");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
