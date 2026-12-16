@@ -15,6 +15,8 @@ pub struct InlineEditor {
     /// Current character (not byte) offset within `lines[row]`.
     pub col: usize,
     pub scroll: u16,
+    /// Set true on keyboard movement/editing so viewport follows cursor; cleared on mouse scroll so mouse panning sticks.
+    pub follow_cursor: bool,
     pub dirty: bool,
 }
 
@@ -44,6 +46,7 @@ impl InlineEditor {
             row: 0,
             col: 0,
             scroll: 0,
+            follow_cursor: true,
             dirty: false,
         }
     }
@@ -62,16 +65,19 @@ impl InlineEditor {
                 KeyCode::Char('s') => return EditorAction::Save,
                 KeyCode::Char('a') => {
                     self.col = 0;
+                    self.follow_cursor = true;
                     return EditorAction::None;
                 }
                 KeyCode::Char('e') => {
                     self.col = self.current_line_chars();
+                    self.follow_cursor = true;
                     return EditorAction::None;
                 }
                 _ => return EditorAction::None,
             }
         }
 
+        self.follow_cursor = true;
         match key.code {
             KeyCode::Esc => return EditorAction::Cancel,
             KeyCode::Up => self.move_up(1),
@@ -94,6 +100,7 @@ impl InlineEditor {
     }
 
     pub fn insert_paste(&mut self, text: &str) {
+        self.follow_cursor = true;
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let mut parts = normalized.split('\n');
         if let Some(first) = parts.next() {
@@ -105,13 +112,16 @@ impl InlineEditor {
         }
     }
 
-    pub fn ensure_cursor_visible(&mut self, viewport_height: u16) {
+    pub fn ensure_visual_row_visible(&mut self, cursor_visual_row: usize, viewport_height: u16) {
+        if !self.follow_cursor {
+            return;
+        }
         let height = viewport_height.max(1) as usize;
         let scroll = self.scroll as usize;
-        if self.row < scroll {
-            self.scroll = self.row.min(u16::MAX as usize) as u16;
-        } else if self.row >= scroll + height {
-            self.scroll = (self.row + 1 - height).min(u16::MAX as usize) as u16;
+        if cursor_visual_row < scroll {
+            self.scroll = cursor_visual_row.min(u16::MAX as usize) as u16;
+        } else if cursor_visual_row >= scroll + height {
+            self.scroll = (cursor_visual_row + 1 - height).min(u16::MAX as usize) as u16;
         }
     }
 

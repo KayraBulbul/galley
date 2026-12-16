@@ -35,7 +35,7 @@ pub enum Modal {
     Form(FormModalState),
     ConfirmDelete { slug: String, title: String },
     ConfirmRevert { slug: String, edited_after_ai: bool },
-    ConfirmDiscardInlineEdit,
+    ConfirmDiscardInlineEdit { quit_after: bool },
     Diff { scroll: u16 },
     ServerLogs { scroll: u16 },
     Help,
@@ -328,7 +328,7 @@ impl App {
             self.cancel_requested_at = None;
             self.thought_preview = None;
             self.pending_permissions.clear();
-            self.active_turn_slug = None;
+            self.finalize_active_snapshot(false);
             self.harness_status = HarnessStatus::Ready {
                 agent_name: self.project.config.ai.harness.clone(),
             };
@@ -385,7 +385,7 @@ impl App {
                     HarnessStatus::AuthRequired(msg) => {
                         self.pending_permissions.clear();
                         self.thought_preview = None;
-                        self.active_turn_slug = None;
+                        self.finalize_active_snapshot(false);
                         self.cancel_requested_at = None;
                         self.chat_messages.push(ChatMessage {
                             role: ChatRole::System,
@@ -396,7 +396,7 @@ impl App {
                     HarnessStatus::Error(msg) => {
                         self.pending_permissions.clear();
                         self.thought_preview = None;
-                        self.active_turn_slug = None;
+                        self.finalize_active_snapshot(false);
                         self.cancel_requested_at = None;
                         self.chat_messages.push(ChatMessage {
                             role: ChatRole::System,
@@ -478,28 +478,7 @@ impl App {
                 self.thought_preview = None;
                 self.cancel_requested_at = None;
                 self.pending_permissions.clear();
-                if let Some(slug) = self.active_turn_slug.take() {
-                    self.reload_post_by_slug(&slug);
-                    if let Some(post) = self.posts.iter().find(|p| p.slug == slug) {
-                        let current_raw = post.raw.clone();
-                        if let Some(stack) = self.snapshots.get_mut(&slug)
-                            && let Some(top) = stack.last_mut()
-                        {
-                            if current_raw != top.before_raw {
-                                top.after_raw = Some(current_raw);
-                                self.set_toast(
-                                    format!(
-                                        "AI updated {slug} — press [v] for diff or [u] to revert"
-                                    ),
-                                    ToastKind::Success,
-                                );
-                            } else {
-                                // No file change occurred during this turn; pop unused snapshot
-                                stack.pop();
-                            }
-                        }
-                    }
-                }
+                self.finalize_active_snapshot(true);
             }
             HarnessEvent::Error(err) => {
                 self.chat_messages.push(ChatMessage {
@@ -535,8 +514,14 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        // Global Ctrl-C quits cleanly
+        // Global Ctrl-C quits cleanly, unless the inline editor has unsaved changes
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if self.inline_editor.as_ref().is_some_and(|e| e.dirty)
+                && !matches!(self.modal, Modal::ConfirmDiscardInlineEdit { .. })
+            {
+                self.modal = Modal::ConfirmDiscardInlineEdit { quit_after: true };
+                return;
+            }
             self.quit();
             return;
         }
@@ -575,12 +560,16 @@ impl App {
                 }
                 return;
             }
-            Modal::ConfirmDiscardInlineEdit => {
+            Modal::ConfirmDiscardInlineEdit { quit_after } => {
                 match key.code {
                     KeyCode::Char('y') => {
                         self.inline_editor = None;
                         self.modal = Modal::None;
-                        self.set_toast("Discarded inline edits", ToastKind::Info);
+                        if quit_after {
+                            self.quit();
+                        } else {
+                            self.set_toast("Discarded inline edits", ToastKind::Info);
+                        }
                     }
                     KeyCode::Char('n') | KeyCode::Esc => {
                         self.modal = Modal::None;
@@ -781,8 +770,14 @@ impl App {
 
         if let Some(ed) = self.inline_editor.as_mut() {
             match mouse.kind {
-                MouseEventKind::ScrollDown => ed.scroll = ed.scroll.saturating_add(3),
-                MouseEventKind::ScrollUp => ed.scroll = ed.scroll.saturating_sub(3),
+                MouseEventKind::ScrollDown => {
+                    ed.follow_cursor = false;
+                    ed.scroll = ed.scroll.saturating_add(3);
+                }
+                MouseEventKind::ScrollUp => {
+                    ed.follow_cursor = false;
+                    ed.scroll = ed.scroll.saturating_sub(3);
+                }
                 _ => {}
             }
             return;
@@ -838,7 +833,7 @@ impl App {
             EditorAction::None => {}
             EditorAction::Cancel => {
                 if ed.dirty {
-                    self.modal = Modal::ConfirmDiscardInlineEdit;
+                    self.modal = Modal::ConfirmDiscardInlineEdit { quit_after: false };
                 } else {
                     self.inline_editor = None;
                 }
@@ -1120,14 +1115,14 @@ impl App {
                 self.chat_messages.clear();
                 self.thought_preview = None;
                 self.pending_permissions.clear();
-                self.active_turn_slug = None;
+                self.finalize_active_snapshot(false);
                 self.cancel_requested_at = None;
                 self.harness.send(HarnessCommand::ResetSession);
                 self.set_toast("Started a fresh AI session", ToastKind::Info);
             }
             KeyCode::F(5) => {
                 self.pending_permissions.clear();
-                self.active_turn_slug = None;
+                self.finalize_active_snapshot(false);
                 self.cancel_requested_at = None;
                 self.harness.send(HarnessCommand::Connect);
                 self.set_toast("Reconnecting to ACP harness...", ToastKind::Info);
@@ -1323,6 +1318,33 @@ impl App {
         }
     }
 
+    fn finalize_active_snapshot(&mut self, notify_on_change: bool) {
+        let Some(slug) = self.active_turn_slug.take() else {
+            return;
+        };
+        self.reload_post_by_slug(&slug);
+        if let Some(post) = self.posts.iter().find(|p| p.slug == slug) {
+            let current_raw = post.raw.clone();
+            if let Some(stack) = self.snapshots.get_mut(&slug)
+                && let Some(top) = stack.last_mut()
+            {
+                if current_raw != top.before_raw {
+                    top.after_raw = Some(current_raw);
+                    if notify_on_change {
+                        self.set_toast(
+                            format!(
+                                "AI updated {slug} — press [v] for diff or [u] to revert"
+                            ),
+                            ToastKind::Success,
+                        );
+                    }
+                } else {
+                    stack.pop();
+                }
+            }
+        }
+    }
+
     fn prompt_revert_selected(&mut self) {
         let Some(post) = self.selected_post().cloned() else {
             return;
@@ -1332,10 +1354,11 @@ impl App {
             return;
         };
         let disk_raw = fs::read_to_string(&post.path).unwrap_or_else(|_| post.raw.clone());
-        let edited_after_ai = snap
-            .after_raw
-            .as_deref()
-            .is_some_and(|after| disk_raw != after);
+        // If `after_raw` wasn't recorded (e.g. turn interrupted/in-flight), warn whenever disk differs from `before_raw`
+        let edited_after_ai = match snap.after_raw.as_deref() {
+            Some(after) => disk_raw != after,
+            None => disk_raw != snap.before_raw,
+        };
         self.modal = Modal::ConfirmRevert {
             slug: post.slug,
             edited_after_ai,
@@ -1374,7 +1397,7 @@ impl App {
     fn confirm_delete_post(&mut self, slug: &str) {
         if let Some(post) = self.posts.iter().find(|p| p.slug == slug) {
             let path = post.path.clone();
-            match trash_post(&self.project.root, &path) {
+            match trash_post(&self.project.root, &path, slug) {
                 Ok(dest) => {
                     self.snapshots.remove(slug);
                     self.reload_posts(None);

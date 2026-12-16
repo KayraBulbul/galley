@@ -43,7 +43,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             slug,
             edited_after_ai,
         } => draw_revert_modal(frame, &slug, edited_after_ai, area),
-        Modal::ConfirmDiscardInlineEdit => draw_discard_inline_modal(frame, area),
+        Modal::ConfirmDiscardInlineEdit { quit_after } => {
+            draw_discard_inline_modal(frame, quit_after, area)
+        }
         Modal::Diff { scroll } => draw_diff_modal(frame, app, scroll, area),
         Modal::ServerLogs { scroll } => draw_logs_modal(frame, app, scroll, area),
         Modal::Help => draw_help_modal(frame, area),
@@ -344,58 +346,106 @@ fn draw_inline_editor_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    ed.ensure_cursor_visible(inner.height);
-    let start = ed.scroll as usize;
-    let visible = inner.height as usize;
+    // Visual soft-wrapping so long markdown paragraphs never clip off the right edge
+    const GUTTER_W: usize = 7; // "1234 │ "
+    let text_w = (inner.width as usize).saturating_sub(GUTTER_W).max(8);
 
-    let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(visible);
-    for (offset, line_text) in ed.lines.iter().enumerate().skip(start).take(visible) {
-        let is_cursor_line = offset == ed.row;
-        let gutter_style = if is_cursor_line {
-            Style::default()
-                .fg(Mocha::PEACH)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Mocha::SURFACE2)
-        };
-        let mut spans = vec![Span::styled(format!("{:>4} │ ", offset + 1), gutter_style)];
+    let mut visual_lines: Vec<Line<'static>> = Vec::new();
+    let mut cursor_visual_row: usize = 0;
 
-        if is_cursor_line {
-            let chars: Vec<char> = line_text.chars().collect();
-            let col = ed.col.min(chars.len());
-            let before: String = chars[..col].iter().collect();
-            let cursor_char = chars
-                .get(col)
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| " ".to_string());
-            let after: String = if col < chars.len() {
-                chars[col + 1..].iter().collect()
+    for (line_idx, line_text) in ed.lines.iter().enumerate() {
+        let is_cursor_line = line_idx == ed.row;
+        let chars: Vec<char> = line_text.chars().collect();
+        let total_chars = chars.len();
+        let cursor_col = ed.col.min(total_chars);
+
+        // Split logical line into wrapped chunks of `text_w` chars (always at least 1 chunk)
+        let mut chunk_start = 0usize;
+        let mut chunk_idx = 0usize;
+        loop {
+            let chunk_end = (chunk_start + text_w).min(total_chars);
+            let is_last_chunk = chunk_end == total_chars;
+
+            let gutter_str = if chunk_idx == 0 {
+                format!("{:>4} │ ", line_idx + 1)
             } else {
-                String::new()
+                "     │ ".to_string()
+            };
+            let gutter_style = if is_cursor_line {
+                Style::default()
+                    .fg(Mocha::PEACH)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Mocha::SURFACE2)
             };
 
-            spans.push(Span::styled(
-                before,
-                Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0),
-            ));
-            spans.push(Span::styled(
-                cursor_char,
-                Style::default().fg(Mocha::CRUST).bg(Mocha::PEACH),
-            ));
-            spans.push(Span::styled(
-                after,
-                Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0),
-            ));
-        } else {
-            spans.push(Span::styled(
-                line_text.clone(),
-                Style::default().fg(Mocha::TEXT),
-            ));
+            let mut spans = vec![Span::styled(gutter_str, gutter_style)];
+
+            let cursor_in_chunk = is_cursor_line
+                && cursor_col >= chunk_start
+                && (cursor_col < chunk_end || (is_last_chunk && cursor_col == chunk_end));
+
+            if cursor_in_chunk {
+                cursor_visual_row = visual_lines.len();
+                let rel = cursor_col - chunk_start;
+                let before: String = chars[chunk_start..chunk_start + rel].iter().collect();
+                let cursor_char = chars
+                    .get(chunk_start + rel)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| " ".to_string());
+                let after: String = if chunk_start + rel < chunk_end {
+                    chars[chunk_start + rel + 1..chunk_end].iter().collect()
+                } else {
+                    String::new()
+                };
+
+                spans.push(Span::styled(
+                    before,
+                    Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0),
+                ));
+                spans.push(Span::styled(
+                    cursor_char,
+                    Style::default().fg(Mocha::CRUST).bg(Mocha::PEACH),
+                ));
+                spans.push(Span::styled(
+                    after,
+                    Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0),
+                ));
+            } else {
+                let seg: String = chars[chunk_start..chunk_end].iter().collect();
+                let seg_style = if is_cursor_line {
+                    Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0)
+                } else {
+                    Style::default().fg(Mocha::TEXT)
+                };
+                spans.push(Span::styled(seg, seg_style));
+            }
+
+            visual_lines.push(Line::from(spans));
+
+            if is_last_chunk {
+                break;
+            }
+            chunk_start = chunk_end;
+            chunk_idx += 1;
         }
-        rendered_lines.push(Line::from(spans));
     }
 
-    frame.render_widget(Paragraph::new(Text::from(rendered_lines)), inner);
+    ed.ensure_visual_row_visible(cursor_visual_row, inner.height);
+    let max_scroll = visual_lines
+        .len()
+        .saturating_sub(inner.height as usize)
+        .min(u16::MAX as usize) as u16;
+    ed.scroll = ed.scroll.min(max_scroll);
+
+    let start = ed.scroll as usize;
+    let visible: Vec<Line<'static>> = visual_lines
+        .into_iter()
+        .skip(start)
+        .take(inner.height as usize)
+        .collect();
+
+    frame.render_widget(Paragraph::new(Text::from(visible)), inner);
 }
 
 fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
@@ -1127,7 +1177,7 @@ fn draw_revert_modal(frame: &mut Frame, slug: &str, edited_after_ai: bool, area:
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
-fn draw_discard_inline_modal(frame: &mut Frame, area: Rect) {
+fn draw_discard_inline_modal(frame: &mut Frame, quit_after: bool, area: Rect) {
     let popup = centered_fixed_height(52, 8, area);
     frame.render_widget(Clear, popup);
 
@@ -1141,10 +1191,21 @@ fn draw_discard_inline_modal(frame: &mut Frame, area: Rect) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    let prompt = if quit_after {
+        "Discard unsaved inline edits and quit?"
+    } else {
+        "Discard unsaved inline edits?"
+    };
+    let action_label = if quit_after {
+        " Discard & quit   "
+    } else {
+        " Discard   "
+    };
+
     let lines = vec![
         Line::default(),
         Line::from(Span::styled(
-            "Discard unsaved inline edits?",
+            prompt,
             Style::default()
                 .fg(Mocha::TEXT)
                 .add_modifier(Modifier::BOLD),
@@ -1152,7 +1213,7 @@ fn draw_discard_inline_modal(frame: &mut Frame, area: Rect) {
         Line::default(),
         Line::from(vec![
             Span::styled(" [y] ", theme::pill(Mocha::RED)),
-            Span::styled(" Discard   ", theme::subtext()),
+            Span::styled(action_label, theme::subtext()),
             Span::styled(" [n / Esc] ", theme::key_hint()),
             Span::styled(" Keep editing", theme::subtext()),
         ]),

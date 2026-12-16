@@ -432,12 +432,31 @@ fn patch_yaml_frontmatter(
                     .next()
                     .is_none_or(|c| c.is_whitespace())
         }) {
-            // Find any indented continuation lines belonging to this key (e.g. multiline list or folded scalar)
+            let value_part = lines[idx][prefix_colon.len()..].trim();
+            let allow_flush_list = value_part.is_empty();
+
+            // Consume all continuation lines:
+            // - indented lines (nested maps, indented lists, block scalar content)
+            // - flush-left `- ` list items when key line had no inline value (`tags:\n- a\n- b`)
+            // - blank lines that are followed by another continuation line (e.g. paragraph breaks inside `|` or `>`)
             let mut end = idx + 1;
             while end < lines.len() {
                 let next = &lines[end];
-                if next.starts_with(' ') || next.starts_with('\t') {
+                if is_yaml_continuation_line(next, allow_flush_list) {
                     end += 1;
+                } else if next.trim().is_empty() {
+                    // Look ahead to the next non-blank line
+                    let mut probe = end + 1;
+                    while probe < lines.len() && lines[probe].trim().is_empty() {
+                        probe += 1;
+                    }
+                    if probe < lines.len()
+                        && is_yaml_continuation_line(&lines[probe], allow_flush_list)
+                    {
+                        end = probe + 1;
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -449,6 +468,16 @@ fn patch_yaml_frontmatter(
     }
 
     lines.join("\n")
+}
+
+fn is_yaml_continuation_line(line: &str, allow_flush_list: bool) -> bool {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return true;
+    }
+    if allow_flush_list && (line == "-" || line.starts_with("- ")) {
+        return true;
+    }
+    false
 }
 
 fn format_yaml_field_line(spec: &FieldSpec, val: &FieldValue, quote_mode: QuoteMode) -> String {
@@ -467,7 +496,7 @@ fn format_yaml_field_line(spec: &FieldSpec, val: &FieldValue, quote_mode: QuoteM
             ListStyle::YamlArray => {
                 let formatted_items: Vec<String> = items
                     .iter()
-                    .map(|item| format_yaml_scalar(item, QuoteMode::Auto))
+                    .map(|item| format_yaml_flow_item(item))
                     .collect();
                 format!("{}: [{}]", spec.name, formatted_items.join(", "))
             }
@@ -505,6 +534,19 @@ fn format_yaml_scalar(s: &str, quote_mode: QuoteMode) -> String {
         format!("\"{escaped}\"")
     } else {
         s.to_string()
+    }
+}
+
+fn format_yaml_flow_item(s: &str) -> String {
+    let has_flow_chars = s.contains([',', '[', ']', '{', '}']) || s.trim() != s;
+    if has_flow_chars {
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        format!("\"{escaped}\"")
+    } else {
+        format_yaml_scalar(s, QuoteMode::Auto)
     }
 }
 
@@ -576,18 +618,20 @@ pub fn save_edited_post(original: &Post, updated: &Post, config: &GalleyConfig) 
     Ok(serialized)
 }
 
-/// Move a deleted post to `<repo_root>/.galley/trash/<timestamp>-<filename>` instead of permanently deleting it.
-pub fn trash_post(repo_root: &Path, post_path: &Path) -> Result<PathBuf> {
+/// Move a deleted post to `<repo_root>/.galley/trash/<timestamp>-<slug>-<seq>.<ext>` instead of permanently deleting it.
+pub fn trash_post(repo_root: &Path, post_path: &Path, slug: &str) -> Result<PathBuf> {
     let trash_dir = repo_root.join(".galley").join("trash");
     fs::create_dir_all(&trash_dir)
         .with_context(|| format!("Failed to create trash dir {}", trash_dir.display()))?;
 
-    let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let fname = post_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("post.md");
-    let dest = trash_dir.join(format!("{stamp}-{fname}"));
+    let stamp = Local::now().format("%Y%m%d-%H%M%S-%3f");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let safe_slug = slug.replace(['/', '\\'], "_");
+    let ext = post_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("md");
+    let dest = trash_dir.join(format!("{stamp}-{safe_slug}-{seq}.{ext}"));
 
     if fs::rename(post_path, &dest).is_err() {
         fs::copy(post_path, &dest)
@@ -670,13 +714,19 @@ pub fn unique_slug(content_dir: &Path, desired: &str, extension: &str) -> Result
         bail!("Slug cannot be empty");
     }
 
-    if !content_dir.join(format!("{base}.{ext}")).exists() {
+    let is_taken = |name: &str| {
+        content_dir.join(format!("{name}.{ext}")).exists()
+            || content_dir.join(name).join(format!("index.{ext}")).exists()
+            || content_dir.join(name).join(format!("_index.{ext}")).exists()
+    };
+
+    if !is_taken(&base) {
         return Ok(base);
     }
 
     for n in 2..=999 {
         let candidate = format!("{base}-{n}");
-        if !content_dir.join(format!("{candidate}.{ext}")).exists() {
+        if !is_taken(&candidate) {
             return Ok(candidate);
         }
     }
@@ -986,6 +1036,31 @@ mod tests {
         assert!(out.contains("date = 2026-12-16\n"));
         assert!(out.contains("[taxonomies]\ntags = [\"rust\", \"zola\"]"));
         assert!(out.contains("[extra]\ncustom = true"));
+    }
+
+    #[test]
+    fn surgical_yaml_replaces_flush_left_lists_and_multiline_blocks_with_blank_lines() {
+        let cfg = detect_config(Path::new("/tmp/none"));
+        let raw = "---\ntitle: Demo\ndate: 2026-12-16\ndescription: |\n  First paragraph.\n\n  Second paragraph.\ntags:\n- rust\n- go\n---\n\nBody.\n";
+        let orig = parse_post_str("d".into(), PathBuf::from("d.md"), raw, None, &cfg);
+        let mut updated = orig.clone();
+        for (k, v) in &mut updated.fields {
+            if k == "description" {
+                *v = FieldValue::Text("Single line summary".into());
+            } else if k == "tags" {
+                *v = FieldValue::List(vec!["rust".into(), "tui".into()]);
+            }
+        }
+        let out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
+        assert!(out.contains("description: Single line summary\n"));
+        assert!(!out.contains("First paragraph"));
+        assert!(!out.contains("Second paragraph"));
+        assert!(out.contains("tags: rust, tui\n"));
+        assert!(!out.contains("\n- rust"));
+        assert!(!out.contains("\n- go"));
+        // Resulting frontmatter must parse cleanly as valid YAML
+        let fm_block = out.split("---\n").nth(1).unwrap();
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(fm_block).is_ok());
     }
 
     #[test]

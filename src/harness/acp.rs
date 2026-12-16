@@ -5,7 +5,7 @@ use std::process::Stdio;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 
 use crate::config::AiConfig;
@@ -101,11 +101,12 @@ struct Actor {
     cwd: PathBuf,
     ai_config: AiConfig,
     event_tx: mpsc::UnboundedSender<HarnessEvent>,
+    stdout_tx: mpsc::UnboundedSender<StdoutMsg>,
     stderr_tx: mpsc::UnboundedSender<String>,
 
     state: ActorState,
     process: Option<AcpProcess>,
-    stdout_reader: Option<BufReader<ChildStdout>>,
+    conn_gen: u64,
     next_id: u64,
     pending: HashMap<u64, PendingRequest>,
     agent_name: String,
@@ -119,11 +120,18 @@ struct Actor {
     stderr_tail: Vec<String>,
 }
 
+enum StdoutMsg {
+    Line(u64, String),
+    Eof(u64),
+    Err(u64, String),
+}
+
 impl Actor {
     fn new(
         cwd: PathBuf,
         ai_config: AiConfig,
         event_tx: mpsc::UnboundedSender<HarnessEvent>,
+        stdout_tx: mpsc::UnboundedSender<StdoutMsg>,
         stderr_tx: mpsc::UnboundedSender<String>,
     ) -> Self {
         let agent_name = ai_config.harness.clone();
@@ -131,10 +139,11 @@ impl Actor {
             cwd,
             ai_config,
             event_tx,
+            stdout_tx,
             stderr_tx,
             state: ActorState::Disconnected,
             process: None,
-            stdout_reader: None,
+            conn_gen: 0,
             next_id: 1,
             pending: HashMap::new(),
             agent_name,
@@ -154,11 +163,21 @@ impl Actor {
         id
     }
 
+    fn clear_queued_prompts(&mut self) {
+        self.queued_prompt = None;
+        for req in self.pending.values_mut() {
+            if let PendingRequest::NewSession { pending_prompt } = req {
+                *pending_prompt = None;
+            }
+        }
+    }
+
     async fn connect(&mut self, initial_prompt: Option<(String, PostContext)>) {
         if let Some(mut p) = self.process.take() {
             p.shutdown();
         }
-        self.stdout_reader = None;
+        self.conn_gen = self.conn_gen.wrapping_add(1);
+        let conn_gen = self.conn_gen;
         self.pending.clear();
         self.session_id = None;
         self.active_slug = None;
@@ -173,8 +192,14 @@ impl Actor {
             .event_tx
             .send(HarnessEvent::Status(HarnessStatus::Connecting));
 
-        match spawn_acp_process(&self.cwd, &self.ai_config, self.stderr_tx.clone()) {
-            Ok((mut proc, reader)) => {
+        match spawn_acp_process(
+            &self.cwd,
+            &self.ai_config,
+            conn_gen,
+            self.stdout_tx.clone(),
+            self.stderr_tx.clone(),
+        ) {
+            Ok(mut proc) => {
                 let id = self.alloc_id();
                 let req = build_initialize_request(id);
                 if let Err(err) = proc.send_json(&req).await {
@@ -186,7 +211,6 @@ impl Actor {
                 } else {
                     self.pending.insert(id, PendingRequest::Initialize);
                     self.process = Some(proc);
-                    self.stdout_reader = Some(reader);
                 }
             }
             Err(err) => {
@@ -292,8 +316,7 @@ impl Actor {
             }
             HarnessCommand::ResetSession => {
                 self.send_cancel_if_in_turn().await;
-                self.queued_prompt = None;
-                // Drop any pending prompt responses from the cancelled session
+                self.clear_queued_prompts();
                 self.pending
                     .retain(|_, v| !matches!(v, PendingRequest::Prompt { .. }));
                 if self.process.is_some()
@@ -303,6 +326,7 @@ impl Actor {
                 }
             }
             HarnessCommand::Cancel => {
+                self.clear_queued_prompts();
                 self.send_cancel_if_in_turn().await;
             }
             HarnessCommand::RespondPermission {
@@ -709,9 +733,9 @@ async fn run_acp_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<HarnessCommand>,
     event_tx: mpsc::UnboundedSender<HarnessEvent>,
 ) {
+    let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<StdoutMsg>();
     let (stderr_tx, mut stderr_rx) = mpsc::unbounded_channel::<String>();
-    let mut actor = Actor::new(cwd, ai_config, event_tx, stderr_tx);
-    let mut line_buf = Vec::with_capacity(4096);
+    let mut actor = Actor::new(cwd, ai_config, event_tx, stdout_tx, stderr_tx);
 
     loop {
         tokio::select! {
@@ -734,22 +758,23 @@ async fn run_acp_actor(
                 }
             }
 
-            read_res = async {
-                match actor.stdout_reader.as_mut() {
-                    Some(reader) => {
-                        line_buf.clear();
-                        reader.read_until(b'\n', &mut line_buf).await
+            // Dedicated stdout reader task guarantees `read_until` is never cancelled mid-line by `select!`.
+            Some(msg) = stdout_rx.recv() => {
+                match msg {
+                    StdoutMsg::Line(conn_gen, line) => {
+                        if conn_gen == actor.conn_gen {
+                            actor.handle_incoming_line(&line).await;
+                        }
                     }
-                    None => std::future::pending().await,
-                }
-            } => {
-                match read_res {
-                    Ok(0) => {
+                    StdoutMsg::Eof(conn_gen) => {
+                        if conn_gen != actor.conn_gen {
+                            continue;
+                        }
                         actor.process = None;
-                        actor.stdout_reader = None;
                         actor.session_id = None;
                         actor.active_slug = None;
                         actor.pending.clear();
+                        actor.queued_prompt = None;
                         actor.state = ActorState::Failed;
                         let detail = if actor.stderr_tail.is_empty() {
                             "ACP process exited unexpectedly".to_string()
@@ -762,16 +787,15 @@ async fn run_acp_actor(
                         let _ = actor.event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
                         let _ = actor.event_tx.send(HarnessEvent::Status(HarnessStatus::Error(detail)));
                     }
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&line_buf).into_owned();
-                        actor.handle_incoming_line(&line).await;
-                    }
-                    Err(err) => {
+                    StdoutMsg::Err(conn_gen, err) => {
+                        if conn_gen != actor.conn_gen {
+                            continue;
+                        }
                         actor.process = None;
-                        actor.stdout_reader = None;
                         actor.session_id = None;
                         actor.active_slug = None;
                         actor.pending.clear();
+                        actor.queued_prompt = None;
                         actor.state = ActorState::Failed;
                         let _ = actor.event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
                         let _ = actor.event_tx.send(HarnessEvent::Status(HarnessStatus::Error(
@@ -787,8 +811,10 @@ async fn run_acp_actor(
 fn spawn_acp_process(
     cwd: &Path,
     ai_config: &AiConfig,
+    conn_gen: u64,
+    stdout_tx: mpsc::UnboundedSender<StdoutMsg>,
     stderr_tx: mpsc::UnboundedSender<String>,
-) -> Result<(AcpProcess, BufReader<ChildStdout>)> {
+) -> Result<AcpProcess> {
     let (program, args) = ai_config.resolved_command();
     let mut cmd = Command::new(&program);
     cmd.args(&args)
@@ -814,6 +840,31 @@ fn spawn_acp_process(
     let stdin = child.stdin.take().context("ACP child missing stdin")?;
     let stdout = child.stdout.take().context("ACP child missing stdout")?;
 
+    // Dedicated cancel-safe stdout line reader task
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::with_capacity(4096);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => {
+                    let _ = stdout_tx.send(StdoutMsg::Eof(conn_gen));
+                    break;
+                }
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if stdout_tx.send(StdoutMsg::Line(conn_gen, line)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = stdout_tx.send(StdoutMsg::Err(conn_gen, err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
@@ -833,14 +884,11 @@ fn spawn_acp_process(
         });
     }
 
-    Ok((
-        AcpProcess {
-            child,
-            pid,
-            stdin: BufWriter::new(stdin),
-        },
-        BufReader::new(stdout),
-    ))
+    Ok(AcpProcess {
+        child,
+        pid,
+        stdin: BufWriter::new(stdin),
+    })
 }
 
 fn build_initialize_request(id: u64) -> Value {
