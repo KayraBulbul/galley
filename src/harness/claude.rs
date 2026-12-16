@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use crate::config::{ResolvedProvider, is_command_on_path};
 use crate::harness::{
     HarnessCommand, HarnessEvent, HarnessStatus, MAX_HARNESS_STDERR_LINE, MAX_HARNESS_STDOUT_LINE,
-    PostContext, build_contextual_prompt, read_capped_line,
+    build_contextual_prompt, read_capped_line,
 };
 use crate::preview::{process_group_alive, signal_process_group};
 
@@ -433,26 +433,26 @@ fn handle_claude_line(
                         let _ = event_tx.send(HarnessEvent::ThoughtChunk(thinking.to_string()));
                     }
                 }
-                "content_block_start" => {
-                    if ev.pointer("/content_block/type").and_then(|v| v.as_str()) == Some("tool_use")
-                    {
-                        let id = ev
-                            .pointer("/content_block/id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_string();
-                        let name = ev
-                            .pointer("/content_block/name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_string();
-                        turn.seen_tools.insert(id.clone());
-                        let _ = event_tx.send(HarnessEvent::ToolCall {
-                            id,
-                            title: Some(name),
-                            status: "running".to_string(),
-                        });
-                    }
+                "content_block_start"
+                    if ev.pointer("/content_block/type").and_then(|v| v.as_str())
+                        == Some("tool_use") =>
+                {
+                    let id = ev
+                        .pointer("/content_block/id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool")
+                        .to_string();
+                    let name = ev
+                        .pointer("/content_block/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool")
+                        .to_string();
+                    turn.seen_tools.insert(id.clone());
+                    let _ = event_tx.send(HarnessEvent::ToolCall {
+                        id,
+                        title: Some(name),
+                        status: "running".to_string(),
+                    });
                 }
                 _ => {}
             }
@@ -614,7 +614,7 @@ fn looks_like_auth_error(msg: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::ProviderProtocol;
-    use crate::harness::HarnessHandle;
+    use crate::harness::{HarnessHandle, PostContext};
 
     #[tokio::test]
     async fn streams_chunks_tool_calls_and_resumes_session_on_second_turn() {
@@ -650,7 +650,6 @@ print(json.dumps({"type":"result","is_error":False,"stop_reason":"end_turn","ses
             model: Some("sonnet".into()),
             auth_method: None,
             auto_approve: false,
-            system_prompt: None,
             installed: true,
         };
 

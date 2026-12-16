@@ -12,7 +12,7 @@ use crate::content::{DiffTag, compute_diff_hunks};
 use crate::harness::HarnessStatus;
 use crate::preview::PreviewStatus;
 use crate::theme::{self, Mocha};
-use crate::tui::app::{App, ChatRole, FocusPane, Modal, ToastKind};
+use crate::tui::app::{App, ChatRole, FocusPane, Modal, ProviderPickerState, ToastKind};
 use crate::tui::form::FormMode;
 use crate::tui::markdown::render_markdown;
 
@@ -66,6 +66,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Modal::Diff { scroll } => draw_diff_modal(frame, app, scroll, area),
         Modal::ServerLogs { scroll, follow } => draw_logs_modal(frame, app, scroll, follow, area),
+        Modal::ProviderPicker(picker) => draw_provider_picker_modal(frame, app, &picker, area),
         Modal::Help { scroll } => draw_help_modal(frame, app, scroll, area),
     }
 }
@@ -115,7 +116,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         HarnessStatus::AuthRequired(_) => Span::styled(" ⚠ auth ", theme::pill(Mocha::YELLOW)),
         HarnessStatus::Error(_) => Span::styled(" ✕ AI ", theme::pill(Mocha::RED)),
         HarnessStatus::Disconnected => Span::styled(
-            format!(" ✦ {} ", short_agent_name(&app.project.config.ai.harness)),
+            format!(" ✦ {} ", short_agent_name(&app.harness.provider.id)),
             Style::default().fg(Mocha::OVERLAY1).bg(Mocha::SURFACE0),
         ),
     };
@@ -693,9 +694,13 @@ fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == FocusPane::Chat && app.inline_editor.is_none();
+    let drawer_title = match &app.harness.provider.model {
+        Some(model) => format!(" AI ({} · {}) ", app.harness.provider.id, model),
+        None => format!(" AI ({}) ", app.harness.provider.id),
+    };
     let block = Block::default()
         .title(Span::styled(
-            format!(" AI ({}) ", app.project.config.ai.harness),
+            truncate_ellipsis(&drawer_title, area.width.saturating_sub(2) as usize),
             if focused {
                 theme::title_focused()
             } else {
@@ -937,8 +942,10 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         ""
     };
-    let prompt_title = if layout[2].width >= 42 {
-        " Prompt (Enter · Ctrl+r reset · F5) "
+    let prompt_title = if layout[2].width >= 48 {
+        " Prompt (Enter · ^P provider · ^R reset · F5) "
+    } else if layout[2].width >= 30 {
+        " Prompt (^P provider) "
     } else {
         " Prompt "
     };
@@ -1436,6 +1443,187 @@ fn draw_discard_modal(
     );
 }
 
+fn draw_provider_picker_modal(
+    frame: &mut Frame,
+    app: &App,
+    picker: &ProviderPickerState,
+    area: Rect,
+) {
+    let popup_w = ((area.width as u32 * 68) / 100)
+        .clamp(44, 76)
+        .min(area.width.saturating_sub(2) as u32) as u16;
+    let list_rows = picker.providers.len().clamp(3, 8) as u16;
+    let err_h = if picker.error.is_some() { 1 } else { 0 };
+    // Borders (2) + list + spacer (1) + model label (1) + model input (1) + spacer (1) + err + footer (1)
+    let popup_h = (list_rows + 7 + err_h)
+        .min(area.height.saturating_sub(2))
+        .max(9);
+
+    let popup = centered_exact(popup_w, popup_h, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Span::styled(" AI Provider ", theme::title_focused()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_focused())
+        .style(Style::default().bg(Mocha::MANTLE).fg(Mocha::TEXT));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(3),        // Provider list
+            Constraint::Length(3),     // Model override input
+            Constraint::Length(err_h), // Pinned error row
+            Constraint::Length(1),     // Footer
+        ])
+        .split(inner);
+
+    let active_id = &app.harness.provider.id;
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (idx, p) in picker.providers.iter().enumerate() {
+        let is_selected = idx == picker.selected;
+        let is_active = &p.id == active_id;
+        let marker = if is_selected { "▎" } else { " " };
+        let active_mark = if is_active { "* " } else { "  " };
+
+        let status_span = if p.installed {
+            Span::styled("installed", Style::default().fg(Mocha::GREEN))
+        } else {
+            Span::styled("not on PATH", Style::default().fg(Mocha::OVERLAY1))
+        };
+
+        let row_bg = if is_selected && !picker.editing_model {
+            Mocha::SURFACE1
+        } else if is_selected {
+            Mocha::SURFACE0
+        } else {
+            Mocha::MANTLE
+        };
+
+        let name_style = if is_selected {
+            Style::default()
+                .fg(Mocha::TEXT)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD)
+        } else if p.installed {
+            Style::default().fg(Mocha::SUBTEXT1).bg(row_bg)
+        } else {
+            Style::default().fg(Mocha::OVERLAY1).bg(row_bg)
+        };
+
+        let mut spans = vec![
+            Span::styled(
+                marker,
+                Style::default()
+                    .fg(Mocha::MAUVE)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                active_mark,
+                Style::default()
+                    .fg(Mocha::MAUVE)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{:<20}", truncate_ellipsis(&p.display_name, 19)), name_style),
+            Span::styled(
+                format!("[{:<11}] ", p.protocol.label()),
+                Style::default().fg(Mocha::SAPPHIRE).bg(row_bg),
+            ),
+            Span::styled(status_span.content.to_string(), status_span.style.bg(row_bg)),
+        ];
+
+        if let Some(m) = &p.model {
+            spans.push(Span::styled(
+                format!("  ({})", truncate_ellipsis(m, 14)),
+                Style::default().fg(Mocha::TEAL).bg(row_bg),
+            ));
+        }
+
+        rows.push(Line::from(spans));
+    }
+
+    let list_scroll = if picker.selected >= chunks[0].height as usize {
+        (picker.selected + 1 - chunks[0].height as usize) as u16
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(rows)).scroll((list_scroll, 0)),
+        chunks[0],
+    );
+
+    // Model override box
+    let model_label_style = if picker.editing_model {
+        Style::default()
+            .fg(Mocha::MAUVE)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Mocha::SUBTEXT0)
+    };
+    let model_cursor = if picker.editing_model { "▌" } else { "" };
+    let model_box_style = if picker.editing_model {
+        Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE1)
+    } else {
+        Style::default().fg(Mocha::SUBTEXT1).bg(Mocha::SURFACE0)
+    };
+    let model_visible = tail_by_display_width(
+        &picker.model_input,
+        chunks[1].width.saturating_sub(3) as usize,
+    );
+    let model_display = if model_visible.is_empty() && !picker.editing_model {
+        " (provider default)".to_string()
+    } else {
+        format!(" {model_visible}{model_cursor}")
+    };
+
+    let model_lines = vec![
+        Line::from(Span::styled("Model override (Tab to edit)", model_label_style)),
+        Line::from(Span::styled(model_display, model_box_style)),
+    ];
+    frame.render_widget(Paragraph::new(Text::from(model_lines)), chunks[1]);
+
+    if let Some(err) = &picker.error {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_ellipsis(&format!(" {err}"), chunks[2].width as usize),
+                theme::error_style(),
+            ))),
+            chunks[2],
+        );
+    }
+
+    let footer = if chunks[3].width >= 58 {
+        Line::from(vec![
+            Span::styled(" Enter ", theme::key_hint()),
+            Span::styled(" Switch  ", theme::subtext()),
+            Span::styled(" Tab ", theme::key_hint()),
+            Span::styled(" Model  ", theme::subtext()),
+            Span::styled(" Ctrl+S ", theme::key_hint()),
+            Span::styled(" Save default  ", theme::subtext()),
+            Span::styled(" Esc ", theme::key_hint()),
+            Span::styled(" Cancel", theme::subtext()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("Enter", theme::key_hint()),
+            Span::styled(" Use ", theme::subtext()),
+            Span::styled("Tab", theme::key_hint()),
+            Span::styled(" Model ", theme::subtext()),
+            Span::styled("^S", theme::key_hint()),
+            Span::styled(" Save ", theme::subtext()),
+            Span::styled("Esc", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
+}
+
 fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     let popup = centered_rect(74, 82, area);
     frame.render_widget(Clear, popup);
@@ -1464,8 +1652,9 @@ fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         ("p", "Start / stop local dev server"),
         ("L", "Inspect preview server logs (j/k/g/G)"),
         ("", ""),
-        ("AI Assistant (ACP)", ""),
+        ("AI Assistant", ""),
         ("a", "Open/focus AI chat drawer (or close when focused)"),
+        ("P / Ctrl+p", "Switch AI provider (agy, claude, codex, opencode) & model"),
         ("v", "Inspect unified diff hunks of AI edits"),
         ("u", "Revert last AI turn (with confirmation)"),
         ("Ctrl+r (in chat)", "Start a fresh AI session"),
@@ -1585,6 +1774,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         vec![
             ("Enter", "send"),
             ("Esc", "cancel"),
+            ("^P", "provider"),
             ("^R", "reset"),
             ("F5", "reconn"),
             ("Tab", "pane"),
@@ -1702,6 +1892,12 @@ fn short_agent_name(name: &str) -> String {
     let lower = name.to_lowercase();
     if lower.contains("antigravity") {
         "agy".to_string()
+    } else if lower.contains("claude") {
+        "claude".to_string()
+    } else if lower.contains("codex") {
+        "codex".to_string()
+    } else if lower.contains("opencode") {
+        "opencode".to_string()
     } else {
         truncate_ellipsis(name, 10)
     }
@@ -1827,6 +2023,9 @@ mod tests {
                 assert!(rendered.contains("[y]"), "Revert [y] button missing at {w}x{h}");
                 assert!(rendered.contains("[n/Esc]"), "Revert [n/Esc] button missing at {w}x{h}");
             }
+
+            app.open_provider_picker();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
 
             app.form = Some(PostForm::new_post(&cfg));
             app.modal = Modal::Form(crate::tui::app::FormModalState {

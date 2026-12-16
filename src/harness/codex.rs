@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use crate::config::{ResolvedProvider, is_command_on_path};
 use crate::harness::{
     HarnessCommand, HarnessEvent, HarnessStatus, MAX_HARNESS_STDERR_LINE, MAX_HARNESS_STDOUT_LINE,
-    PostContext, build_contextual_prompt, read_capped_line,
+    build_contextual_prompt, read_capped_line,
 };
 use crate::preview::{process_group_alive, signal_process_group};
 
@@ -609,7 +609,7 @@ fn looks_like_auth_error(msg: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::ProviderProtocol;
-    use crate::harness::HarnessHandle;
+    use crate::harness::{HarnessHandle, PostContext};
 
     #[tokio::test]
     async fn streams_items_and_resumes_codex_thread_on_second_turn() {
@@ -643,7 +643,6 @@ print(json.dumps({"type":"turn.completed"}), flush=True)
             model: Some("gpt-5.3-codex".into()),
             auth_method: None,
             auto_approve: false,
-            system_prompt: None,
             installed: true,
         };
 
@@ -720,7 +719,6 @@ print(json.dumps({"type":"turn.failed","error":{"message":"Your access token cou
             model: None,
             auth_method: None,
             auto_approve: false,
-            system_prompt: None,
             installed: true,
         };
         let (tx, mut rx) = mpsc::unbounded_channel();

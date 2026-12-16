@@ -180,7 +180,7 @@ pub struct ProviderOverride {
     pub auto_approve: Option<bool>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProvider {
     pub id: String,
     pub display_name: String,
@@ -190,7 +190,6 @@ pub struct ResolvedProvider {
     pub model: Option<String>,
     pub auth_method: Option<String>,
     pub auto_approve: bool,
-    pub system_prompt: Option<String>,
     pub installed: bool,
 }
 
@@ -320,7 +319,6 @@ impl AiConfig {
             model,
             auth_method,
             auto_approve,
-            system_prompt: self.system_prompt.clone(),
             installed,
         }
     }
@@ -363,12 +361,6 @@ impl AiConfig {
         } else if let Some(ov) = self.providers.get_mut(id) {
             ov.model = None;
         }
-    }
-
-    /// Legacy helper delegating to `active_provider()`.
-    pub fn resolved_command(&self) -> (String, Vec<String>) {
-        let p = self.active_provider();
-        (p.command, p.args)
     }
 }
 
@@ -929,9 +921,9 @@ mod tests {
     #[test]
     fn resolves_harness_defaults_and_overrides() {
         let mut ai = AiConfig::default();
-        let (cmd, args) = ai.resolved_command();
-        assert_eq!(cmd, "agy");
-        assert_eq!(args, vec!["acp", "--stdio"]);
+        let agy = ai.active_provider();
+        assert_eq!(agy.command, "agy");
+        assert_eq!(agy.args, vec!["acp", "--stdio"]);
 
         let claude = ai.resolve_provider("claude");
         assert_eq!(claude.protocol, ProviderProtocol::ClaudeStreamJson);

@@ -13,7 +13,7 @@ use ratatui::widgets::ListState;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::config::{FrontmatterFormat, LoadedProject};
+use crate::config::{FrontmatterFormat, LoadedProject, ResolvedProvider, write_config};
 use crate::content::{
     Post, collect_all_tags, load_all_posts, load_post_with_slug, render_template, save_edited_post,
     save_new_post, sort_posts, trash_post, unique_slug, write_file_atomic,
@@ -61,9 +61,19 @@ pub enum Modal {
         scroll: u16,
         follow: bool,
     },
+    ProviderPicker(ProviderPickerState),
     Help {
         scroll: u16,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderPickerState {
+    pub providers: Vec<ResolvedProvider>,
+    pub selected: usize,
+    pub editing_model: bool,
+    pub model_input: String,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -591,6 +601,16 @@ impl App {
                 && let Some(form) = self.form.as_mut()
             {
                 form.push_str(text);
+            } else if let Modal::ProviderPicker(ref mut picker) = self.modal
+                && picker.editing_model
+            {
+                let clean: String = text
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                picker.model_input.push_str(&clean);
+                picker.error = None;
             }
             return;
         }
@@ -781,6 +801,10 @@ impl App {
                 self.modal = Modal::ServerLogs { scroll, follow };
                 return;
             }
+            Modal::ProviderPicker(_) => {
+                self.handle_provider_picker_key(key);
+                return;
+            }
             Modal::Help { mut scroll } => {
                 let max = self.max_help_scroll.get();
                 match key.code {
@@ -937,7 +961,9 @@ impl App {
                 self.raw_markdown = !self.raw_markdown;
                 self.preview_scroll = 0;
             }
-            KeyCode::Char('p') => self.toggle_preview_server(),
+            KeyCode::Char('p') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_preview_server();
+            }
             KeyCode::Char('o') => self.open_selected_in_browser(),
             KeyCode::Char('L') => {
                 self.modal = Modal::ServerLogs {
@@ -946,8 +972,12 @@ impl App {
                 };
             }
 
-            // AI drawer & diff/revert
+            // AI drawer, provider picker & diff/revert
             KeyCode::Char('a') => self.toggle_or_focus_chat_drawer(),
+            KeyCode::Char('P') => self.open_provider_picker(),
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_provider_picker();
+            }
             KeyCode::Char('v') => {
                 if let Some(post) = self.selected_post() {
                     if self.post_has_diff(&post.path) {
@@ -1423,6 +1453,9 @@ impl App {
                     self.focus = FocusPane::Preview;
                 }
             }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_provider_picker();
+            }
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.chat_messages.clear();
                 self.thought_preview = None;
@@ -1561,6 +1594,192 @@ impl App {
             ));
         }
         lines.join("\n")
+    }
+
+    pub fn open_provider_picker(&mut self) {
+        let providers = self.project.config.ai.list_providers();
+        let active_id = self.harness.provider.id.clone();
+        let selected = providers
+            .iter()
+            .position(|p| p.id == active_id)
+            .unwrap_or(0);
+        let model_input = providers
+            .get(selected)
+            .and_then(|p| p.model.clone())
+            .unwrap_or_default();
+        self.modal = Modal::ProviderPicker(ProviderPickerState {
+            providers,
+            selected,
+            editing_model: false,
+            model_input,
+            error: None,
+        });
+    }
+
+    fn handle_provider_picker_key(&mut self, key: KeyEvent) {
+        let Modal::ProviderPicker(mut picker) = self.modal.clone() else {
+            return;
+        };
+
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = Modal::None;
+                return;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                picker.editing_model = !picker.editing_model;
+                picker.error = None;
+            }
+            KeyCode::Down if !picker.editing_model => {
+                if !picker.providers.is_empty() {
+                    picker.selected = (picker.selected + 1) % picker.providers.len();
+                    picker.model_input = picker.providers[picker.selected]
+                        .model
+                        .clone()
+                        .unwrap_or_default();
+                    picker.error = None;
+                }
+            }
+            KeyCode::Up if !picker.editing_model => {
+                if !picker.providers.is_empty() {
+                    picker.selected =
+                        (picker.selected + picker.providers.len() - 1) % picker.providers.len();
+                    picker.model_input = picker.providers[picker.selected]
+                        .model
+                        .clone()
+                        .unwrap_or_default();
+                    picker.error = None;
+                }
+            }
+            KeyCode::Char('j') if !picker.editing_model => {
+                if !picker.providers.is_empty() {
+                    picker.selected = (picker.selected + 1) % picker.providers.len();
+                    picker.model_input = picker.providers[picker.selected]
+                        .model
+                        .clone()
+                        .unwrap_or_default();
+                    picker.error = None;
+                }
+            }
+            KeyCode::Char('k') if !picker.editing_model => {
+                if !picker.providers.is_empty() {
+                    picker.selected =
+                        (picker.selected + picker.providers.len() - 1) % picker.providers.len();
+                    picker.model_input = picker.providers[picker.selected]
+                        .model
+                        .clone()
+                        .unwrap_or_default();
+                    picker.error = None;
+                }
+            }
+            KeyCode::Backspace if picker.editing_model => {
+                picker.model_input.pop();
+                picker.error = None;
+            }
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(chosen) = picker.providers.get(picker.selected).cloned() {
+                    if !chosen.installed {
+                        picker.error = Some(format!(
+                            "'{}' was not found on PATH. Install it or pick another provider.",
+                            chosen.command
+                        ));
+                        self.modal = Modal::ProviderPicker(picker);
+                        return;
+                    }
+                    let model = Some(picker.model_input.trim().to_string())
+                        .filter(|m| !m.is_empty());
+                    if let Err(err) = self.switch_provider(&chosen.id, model, true) {
+                        picker.error = Some(err.to_string());
+                        self.modal = Modal::ProviderPicker(picker);
+                        return;
+                    }
+                    self.modal = Modal::None;
+                    return;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(chosen) = picker.providers.get(picker.selected).cloned() {
+                    if !chosen.installed {
+                        picker.error = Some(format!(
+                            "'{}' was not found on PATH. Install it or pick another provider.",
+                            chosen.command
+                        ));
+                        self.modal = Modal::ProviderPicker(picker);
+                        return;
+                    }
+                    let model = Some(picker.model_input.trim().to_string())
+                        .filter(|m| !m.is_empty());
+                    let _ = self.switch_provider(&chosen.id, model, false);
+                    self.modal = Modal::None;
+                    return;
+                }
+            }
+            KeyCode::Char(c)
+                if picker.editing_model
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !c.is_control() =>
+            {
+                picker.model_input.push(c);
+                picker.error = None;
+            }
+            _ => {}
+        }
+
+        self.modal = Modal::ProviderPicker(picker);
+    }
+
+    pub fn switch_provider(
+        &mut self,
+        provider_id: &str,
+        model: Option<String>,
+        persist_to_config: bool,
+    ) -> Result<()> {
+        // Shut down previous harness cleanly and finalize any in-flight snapshot
+        self.cancel_pending_permissions();
+        self.finalize_active_snapshot(false);
+        self.cancel_requested_at = None;
+        self.thought_preview = None;
+        self.harness.send(HarnessCommand::Shutdown);
+
+        self.project.config.ai.set_active_provider(provider_id, model);
+        if persist_to_config {
+            write_config(&self.project.config_path, &self.project.config)?;
+        }
+
+        let resolved = self.project.config.ai.active_provider();
+        let next_gen = self.harness.generation.wrapping_add(1);
+        self.last_agent_name = resolved.display_name.clone();
+        self.harness = HarnessHandle::spawn(
+            self.project.root.clone(),
+            resolved.clone(),
+            next_gen,
+            self.harness_tx.clone(),
+        );
+        self.harness_status = HarnessStatus::Disconnected;
+        self.chat_messages.clear();
+
+        if self.chat_open {
+            self.harness.send(HarnessCommand::Connect);
+        }
+
+        let model_label = resolved
+            .model
+            .as_deref()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        let saved_note = if persist_to_config {
+            " and saved to galley.toml"
+        } else {
+            ""
+        };
+        self.set_toast(
+            format!(
+                "Switched AI provider to {}{model_label}{saved_note}",
+                resolved.display_name
+            ),
+            ToastKind::Success,
+        );
+        Ok(())
     }
 
     fn toggle_or_focus_chat_drawer(&mut self) {
