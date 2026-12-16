@@ -6,48 +6,42 @@ A keyboard-first Rust TUI publishing studio for local Markdown blogs and devlogs
 
 ## Features
 
-- **Config-driven for any static site** — works with Vite/React, Astro, Hugo, Next.js/MDX, Zola, Eleventy, or any folder of Markdown files via `galley.toml`.
-- **Auto-detecting `galley init`** — inspects your repository to detect content directories, frontmatter fields, list styles, dev command, port, and URL routes.
-- **Schema-driven metadata forms** — auto-fills today's date, generates clean slugs, and scrapes existing posts for tab-completable tag suggestions.
-- **`$EDITOR` handoff** — press `e` or `Enter` to suspend the TUI and write in Neovim (or `$VISUAL`/`$EDITOR`), automatically reloading on save.
-- **Rendered & Raw Markdown preview** — styled Catppuccin Mocha Markdown preview (headings, code blocks, blockquotes, lists, links, task lists) with a one-key `r` raw toggle.
-- **Managed live browser preview** — press `o` to auto-start your site's dev server, detect the bound localhost port, and open the exact post URL in your default browser. Dev server output is inspectable with `L`, and the process group shuts down cleanly on exit.
-- **ACP-powered AI assistant drawer** — press `a` to chat with `agy acp` (or any ACP-compatible harness like `opencode acp`). Streams responses and tool calls live, surfaces inline permission prompts (`[y]` allow once / `[a]` always / `[n]` reject), snapshots your post before every AI turn, and lets you inspect a unified diff (`v`) or revert (`u`) in one keystroke.
+- **Config-driven for static sites** — supports YAML (`---`) and TOML (`+++`) frontmatter, flat files, nested folders, and page bundles (`slug/index.md`) via `galley.toml`.
+- **Surgical frontmatter round-tripping** — edits only the schema keys you change, preserving comments, nested tables/mappings, custom fields, and key order.
+- **Auto-detecting `galley init`** — inspects your repository to detect content directories, frontmatter fields, quoting style, dev server command, port, and routes.
+- **Browse, search, and edit all devlogs** — filterable sidebar, rendered & raw Markdown preview (headings, code blocks, tables, blockquotes, lists, links, task lists), **inline TUI editor (`i`)**, and **`$EDITOR` handoff (`e`)**.
+- **Managed live browser preview** — press `o` to auto-start your site's dev server, detect the bound localhost port, and open the exact post URL in your default browser. View logs with `L`; child process groups are cleaned up on exit or signal.
+- **ACP-powered AI assistant drawer** — press `a` to chat with `agy acp` (or any ACP-compatible harness like `opencode acp`). Streams responses and tool calls live, surfaces inline permission prompts (`[y]` allow once / `[a]` always / `[n]` reject), keeps a per-turn snapshot stack on disk, and lets you inspect unified diff hunks (`v`) or revert (`u`) with confirmation.
 
 ## Quick Start
 
 ```bash
-# Install from source
+# Install from source (requires Rust 1.88+)
 cargo install --path .
 
-# Initialize inside your blog / portfolio repository
-cd ~/Work/portfolio-website
+# Initialize inside your site repository
+cd /path/to/your-site
 galley init
 
-# Launch the TUI
+# Launch the studio
 galley
 ```
 
-### AI Harness Setup (`agy`)
+### AI Harness Setup
 
-`galley` defaults to Antigravity's ACP stdio server (`agy acp --stdio`). If `agy acp` asks for authentication on first connect, run:
+`galley` defaults to Antigravity's ACP stdio server (`agy acp --stdio`). If your harness requires authentication on first connect, follow the status prompt (for `agy`, run `agy acp --login` in your terminal) and press `F5` inside the AI drawer to reconnect.
 
-```bash
-agy acp --login
-```
-
-Then press `R` inside the AI drawer to reconnect.
-
-To use another ACP-compatible harness (such as `opencode`), update `[ai]` in `galley.toml`:
+To configure another ACP-compatible harness, update `[ai]` in `galley.toml`:
 
 ```toml
 [ai]
 harness = "opencode"
-# Or override command/args explicitly:
+# Optional overrides:
 # command = "opencode"
 # args = ["acp"]
+# WARNING: setting auto_approve = true approves ALL agent actions, including file edits and shell commands.
 auto_approve = false
-system_prompt = "Keep my casual, direct engineering voice."
+system_prompt = "Keep a clear, direct engineering voice."
 ```
 
 ## Keybindings
@@ -55,22 +49,25 @@ system_prompt = "Keep my casual, direct engineering voice."
 | Key | Action |
 | --- | --- |
 | `j` / `k` / `↑` / `↓` | Move selection or scroll preview |
-| `Tab` / `Shift+Tab` | Cycle focus (Posts → Preview → AI) |
-| `/` | Filter posts by title, slug, or tag |
-| `n` | New post (schema-driven form + starter template) |
-| `m` | Edit frontmatter metadata |
+| `PgUp` / `PgDn` / `g` | Page scroll preview / jump to top |
+| `Tab` / `Shift+Tab` | Cycle focus (Devlogs → Preview → AI) |
+| `/` | Filter devlogs by title, slug, or tag |
+| `n` | New post (schema form + starter template) |
+| `m` | Edit frontmatter metadata (`Ctrl+S` save, `Ctrl+E` save & `$EDITOR`) |
+| `i` | Edit post inline inside Galley (`Ctrl+S` save, `Esc` cancel) |
 | `e` / `Enter` | Open post in `$EDITOR` |
 | `r` | Toggle Rendered / Raw Markdown |
 | `o` | Open current post in default browser (auto-starts dev server) |
 | `p` | Start / stop local dev server |
 | `L` | View dev server logs |
 | `a` | Toggle & focus AI chat drawer |
-| `v` | View unified diff of AI edits |
-| `u` | Revert post to pre-AI snapshot |
-| `d` | Delete selected post (with confirmation) |
+| `v` | View unified diff hunks of AI edits |
+| `u` | Revert last AI turn (with confirmation) |
+| `Ctrl+r` / `F5` (in chat) | Reset AI session / reconnect ACP |
+| `d` | Move selected post to `.galley/trash/` |
 | `?` | Show keybinding help |
 | `q` / `Ctrl+c` | Quit cleanly |
 
 ## License
 
-MIT
+[MIT](LICENSE)

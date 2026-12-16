@@ -1,13 +1,18 @@
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use similar::{ChangeTag, TextDiff};
+use toml_edit::{Array, DocumentMut, Item, Value as TomlValue};
 
-use crate::config::{FieldKind, FieldSpec, FrontmatterFormat, GalleyConfig, ListStyle};
+use crate::config::{FieldKind, FieldSpec, FrontmatterFormat, GalleyConfig, ListStyle, QuoteMode};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldValue {
@@ -32,16 +37,28 @@ impl FieldValue {
             FieldValue::Bool(_) => Vec::new(),
         }
     }
+
+    pub fn is_effectively_empty(&self) -> bool {
+        match self {
+            FieldValue::Text(s) => s.trim().is_empty(),
+            FieldValue::List(items) => items.is_empty(),
+            FieldValue::Bool(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Post {
     pub slug: String,
     pub path: PathBuf,
-    /// Schema-ordered frontmatter entries.
+    /// Schema-ordered frontmatter entries (absent optional fields hold empty values in memory).
     pub fields: Vec<(String, FieldValue)>,
-    /// Any extra frontmatter keys present in the file that aren't in the schema.
-    pub extra_fields: Vec<(String, String)>,
+    /// Schema keys that were actually present in the file when loaded.
+    pub present_keys: HashSet<String>,
+    /// Preserved raw frontmatter text (without delimiters) for surgical round-trip editing.
+    pub raw_frontmatter: Option<String>,
+    /// The delimiter format found in the file (`---` or `+++`).
+    pub detected_format: Option<FrontmatterFormat>,
     pub body: String,
     pub raw: String,
     pub modified: Option<SystemTime>,
@@ -94,58 +111,120 @@ pub struct DiffLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffTag {
+    HunkHeader,
     Equal,
     Insert,
     Delete,
 }
 
-pub fn compute_diff(before: &str, after: &str) -> Vec<DiffLine> {
+/// Compute unified diff hunks with 3 lines of surrounding context.
+pub fn compute_diff_hunks(before: &str, after: &str) -> Vec<DiffLine> {
     let diff = TextDiff::from_lines(before, after);
-    diff.iter_all_changes()
-        .map(|change| {
-            let tag = match change.tag() {
-                ChangeTag::Delete => DiffTag::Delete,
-                ChangeTag::Insert => DiffTag::Insert,
-                ChangeTag::Equal => DiffTag::Equal,
-            };
-            DiffLine {
-                tag,
-                content: change.value().trim_end_matches(['\r', '\n']).to_string(),
+    let mut out = Vec::new();
+    for group in diff.grouped_ops(3) {
+        if let (Some(first), Some(last)) = (group.first(), group.last()) {
+            let old_start = first.old_range().start + 1;
+            let old_len = last.old_range().end - first.old_range().start;
+            let new_start = first.new_range().start + 1;
+            let new_len = last.new_range().end - first.new_range().start;
+            out.push(DiffLine {
+                tag: DiffTag::HunkHeader,
+                content: format!("@@ -{old_start},{old_len} +{new_start},{new_len} @@"),
+            });
+        }
+        for op in group {
+            for change in diff.iter_changes(&op) {
+                let tag = match change.tag() {
+                    ChangeTag::Delete => DiffTag::Delete,
+                    ChangeTag::Insert => DiffTag::Insert,
+                    ChangeTag::Equal => DiffTag::Equal,
+                };
+                out.push(DiffLine {
+                    tag,
+                    content: change.value().trim_end_matches(['\r', '\n']).to_string(),
+                });
             }
-        })
-        .collect()
+        }
+    }
+    out
 }
 
-pub fn load_all_posts(content_dir: &Path, config: &GalleyConfig) -> Result<Vec<Post>> {
+/// Recursively load posts from `content_dir` (supporting flat files, nested folders, and page bundles like `slug/index.md`).
+/// Returns `(posts, warnings)` without writing to stderr.
+pub fn load_all_posts(content_dir: &Path, config: &GalleyConfig) -> Result<(Vec<Post>, Vec<String>)> {
     if !content_dir.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let ext = config.site.extension.trim_start_matches('.');
-    let mut posts = Vec::new();
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    collect_markdown_files(content_dir, ext, &mut files, &mut warnings);
 
-    for entry in fs::read_dir(content_dir)
-        .with_context(|| format!("Failed to read content directory {}", content_dir.display()))?
-    {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some(ext) {
-            continue;
-        }
-        match load_post(&path, config) {
+    let mut posts = Vec::new();
+    for path in files {
+        let slug = derive_slug_from_path(content_dir, &path);
+        match load_post_with_slug(&path, slug, config) {
             Ok(post) => posts.push(post),
-            Err(err) => {
-                // Skip unreadable files rather than crashing the entire TUI
-                eprintln!("Warning: skipped {}: {err}", path.display());
-            }
+            Err(err) => warnings.push(format!("Skipped {}: {err}", path.display())),
         }
     }
 
     sort_posts(&mut posts, config);
-    Ok(posts)
+    Ok((posts, warnings))
+}
+
+fn collect_markdown_files(
+    dir: &Path,
+    ext: &str,
+    out: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            warnings.push(format!("Could not read {}: {err}", dir.display()));
+            return;
+        }
+    };
+
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+
+    for path in children {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_markdown_files(&path, ext, out, warnings);
+        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            out.push(path);
+        }
+    }
+}
+
+fn derive_slug_from_path(content_dir: &Path, file_path: &Path) -> String {
+    let rel = file_path.strip_prefix(content_dir).unwrap_or(file_path);
+    let stem = rel
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("untitled");
+
+    // Hugo/Astro page bundle: `my-post/index.md` or `my-post/_index.md` -> `my-post`
+    if (stem == "index" || stem == "_index")
+        && let Some(parent) = rel.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.to_string_lossy().replace('\\', "/");
+    }
+
+    match rel.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            format!("{}/{}", parent.to_string_lossy().replace('\\', "/"), stem)
+        }
+        _ => stem.to_string(),
+    }
 }
 
 pub fn sort_posts(posts: &mut [Post], config: &GalleyConfig) {
@@ -160,17 +239,17 @@ pub fn sort_posts(posts: &mut [Post], config: &GalleyConfig) {
     });
 }
 
-pub fn load_post(path: &Path, config: &GalleyConfig) -> Result<Post> {
+pub fn load_post_with_slug(path: &Path, slug: String, config: &GalleyConfig) -> Result<Post> {
     let raw =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let modified = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-    let slug = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("untitled")
-        .to_string();
-
-    Ok(parse_post_str(slug, path.to_path_buf(), &raw, modified, config))
+    Ok(parse_post_str(
+        slug,
+        path.to_path_buf(),
+        &raw,
+        modified,
+        config,
+    ))
 }
 
 pub fn parse_post_str(
@@ -180,104 +259,343 @@ pub fn parse_post_str(
     modified: Option<SystemTime>,
     config: &GalleyConfig,
 ) -> Post {
-    let normalized = raw.replace("\r\n", "\n");
-    let (raw_map, body) = extract_frontmatter(&normalized);
+    // Strip UTF-8 BOM if present so `---` / `+++` is always recognized cleanly.
+    let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let normalized = without_bom.replace("\r\n", "\n");
+    let (detected_format, raw_fm, body) = split_frontmatter(&normalized);
+
+    let mut present_keys = HashSet::new();
+    let parsed_values: HashMap<String, FieldValue> = match (detected_format, raw_fm.as_deref()) {
+        (Some(FrontmatterFormat::Toml), Some(fm)) => {
+            parse_toml_fields(fm, &config.frontmatter.fields, &mut present_keys)
+        }
+        (Some(FrontmatterFormat::Yaml), Some(fm)) => {
+            parse_yaml_fields(fm, &config.frontmatter.fields, &mut present_keys)
+        }
+        _ => HashMap::new(),
+    };
 
     let mut fields = Vec::with_capacity(config.frontmatter.fields.len());
-    let mut consumed_keys = std::collections::HashSet::new();
-
     for spec in &config.frontmatter.fields {
-        consumed_keys.insert(spec.name.clone());
-        let val = match raw_map.get(&spec.name) {
-            Some(raw_val) => parse_field_value(raw_val, spec.kind),
-            None => default_field_value(spec),
-        };
+        let val = parsed_values
+            .get(&spec.name)
+            .cloned()
+            .unwrap_or_else(|| empty_field_value(spec.kind));
         fields.push((spec.name.clone(), val));
     }
-
-    let mut extra_fields = Vec::new();
-    for (k, v) in raw_map {
-        if !consumed_keys.contains(&k) {
-            extra_fields.push((k, v));
-        }
-    }
-    extra_fields.sort_by(|a, b| a.0.cmp(&b.0));
 
     Post {
         slug,
         path,
         fields,
-        extra_fields,
+        present_keys,
+        raw_frontmatter: raw_fm,
+        detected_format,
         body,
         raw: raw.to_string(),
         modified,
     }
 }
 
-pub fn serialize_post(post: &Post, config: &GalleyConfig) -> String {
-    let delim = match config.frontmatter.format {
+/// Surgically serialize a post by updating ONLY the schema keys that changed (or were newly filled),
+/// preserving all untouched keys, comments, nested tables/mappings, and formatting byte-for-byte.
+pub fn serialize_post_surgical(
+    original: Option<&Post>,
+    updated: &Post,
+    config: &GalleyConfig,
+) -> Result<String> {
+    let format = updated
+        .detected_format
+        .unwrap_or(config.frontmatter.format);
+    let delim = match format {
         FrontmatterFormat::Yaml => "---",
         FrontmatterFormat::Toml => "+++",
+    };
+
+    // Determine which schema fields need to be written
+    let mut changed_fields: Vec<(&FieldSpec, &FieldValue)> = Vec::new();
+    for spec in &config.frontmatter.fields {
+        let Some((_, new_val)) = updated.fields.iter().find(|(k, _)| k == &spec.name) else {
+            continue;
+        };
+        match original {
+            None => {
+                // Brand new post: write required fields or non-empty optional fields
+                if spec.required || !new_val.is_effectively_empty() || spec.kind == FieldKind::Bool
+                {
+                    changed_fields.push((spec, new_val));
+                }
+            }
+            Some(orig) => {
+                let old_val = orig
+                    .fields
+                    .iter()
+                    .find(|(k, _)| k == &spec.name)
+                    .map(|(_, v)| v);
+                let was_present = orig.present_keys.contains(&spec.name);
+                if old_val != Some(new_val) {
+                    // Only write if it was already present OR user actually supplied a value
+                    if was_present || !new_val.is_effectively_empty() {
+                        changed_fields.push((spec, new_val));
+                    }
+                }
+            }
+        }
+    }
+
+    let fm_body = match (format, original.and_then(|o| o.raw_frontmatter.as_deref())) {
+        (FrontmatterFormat::Toml, Some(existing_toml)) => {
+            patch_toml_frontmatter(existing_toml, &changed_fields)?
+        }
+        (FrontmatterFormat::Toml, None) => patch_toml_frontmatter("", &changed_fields)?,
+        (FrontmatterFormat::Yaml, Some(existing_yaml)) => {
+            patch_yaml_frontmatter(existing_yaml, &changed_fields, config.frontmatter.quote_strings)
+        }
+        (FrontmatterFormat::Yaml, None) => {
+            patch_yaml_frontmatter("", &changed_fields, config.frontmatter.quote_strings)
+        }
     };
 
     let mut out = String::new();
     out.push_str(delim);
     out.push('\n');
-
-    for spec in &config.frontmatter.fields {
-        if let Some((_, val)) = post.fields.iter().find(|(k, _)| k == &spec.name) {
-            let line = format_field_line(spec, val, config.frontmatter.format);
-            out.push_str(&line);
-            out.push('\n');
-        }
+    out.push_str(fm_body.trim_end_matches('\n'));
+    if !fm_body.is_empty() {
+        out.push('\n');
     }
-
-    for (k, v) in &post.extra_fields {
-        match config.frontmatter.format {
-            FrontmatterFormat::Yaml => out.push_str(&format!("{k}: {v}\n")),
-            FrontmatterFormat::Toml => out.push_str(&format!("{k} = {v}\n")),
-        }
-    }
-
     out.push_str(delim);
     out.push_str("\n\n");
-    out.push_str(post.body.trim_start_matches('\n'));
+    out.push_str(updated.body.trim_start_matches('\n'));
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
-pub fn write_post_atomic(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
+fn patch_toml_frontmatter(
+    existing: &str,
+    changed_fields: &[(&FieldSpec, &FieldValue)],
+) -> Result<String> {
+    let mut doc: DocumentMut = existing
+        .parse()
+        .context("Existing TOML frontmatter has syntax errors; refusing to overwrite")?;
+
+    for (spec, val) in changed_fields {
+        let item = match val {
+            FieldValue::Text(s) => {
+                let trimmed = s.trim();
+                if spec.kind == FieldKind::Date
+                    && let Ok(dt) = trimmed.parse::<toml_edit::Datetime>()
+                {
+                    Item::Value(TomlValue::from(dt))
+                } else {
+                    Item::Value(TomlValue::from(trimmed))
+                }
+            }
+            FieldValue::Bool(b) => Item::Value(TomlValue::from(*b)),
+            FieldValue::List(items) => {
+                let mut arr = Array::new();
+                for it in items {
+                    arr.push(it.as_str());
+                }
+                Item::Value(TomlValue::Array(arr))
+            }
+        };
+        doc[spec.name.as_str()] = item;
+    }
+
+    Ok(doc.to_string())
+}
+
+fn patch_yaml_frontmatter(
+    existing: &str,
+    changed_fields: &[(&FieldSpec, &FieldValue)],
+    quote_mode: QuoteMode,
+) -> String {
+    let mut lines: Vec<String> = if existing.is_empty() {
+        Vec::new()
+    } else {
+        existing.lines().map(|l| l.to_string()).collect()
+    };
+
+    for (spec, val) in changed_fields {
+        let formatted = format_yaml_field_line(spec, val, quote_mode);
+
+        // Locate top-level `key:` line (no leading whitespace)
+        let prefix_colon = format!("{}:", spec.name);
+        if let Some(idx) = lines.iter().position(|line| {
+            !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && line.starts_with(&prefix_colon)
+                && line[prefix_colon.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace())
+        }) {
+            // Find any indented continuation lines belonging to this key (e.g. multiline list or folded scalar)
+            let mut end = idx + 1;
+            while end < lines.len() {
+                let next = &lines[end];
+                if next.starts_with(' ') || next.starts_with('\t') {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            lines.splice(idx..end, std::iter::once(formatted));
+        } else {
+            lines.push(formatted);
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn format_yaml_field_line(spec: &FieldSpec, val: &FieldValue, quote_mode: QuoteMode) -> String {
+    match val {
+        FieldValue::Text(s) => {
+            let trimmed = s.trim();
+            if spec.kind == FieldKind::Date {
+                format!("{}: {}", spec.name, trimmed)
+            } else {
+                format!("{}: {}", spec.name, format_yaml_scalar(trimmed, quote_mode))
+            }
+        }
+        FieldValue::Bool(b) => format!("{}: {}", spec.name, b),
+        FieldValue::List(items) => match spec.style {
+            ListStyle::Csv => format!("{}: {}", spec.name, items.join(", ")),
+            ListStyle::YamlArray => {
+                let formatted_items: Vec<String> = items
+                    .iter()
+                    .map(|item| format_yaml_scalar(item, QuoteMode::Auto))
+                    .collect();
+                format!("{}: [{}]", spec.name, formatted_items.join(", "))
+            }
+        },
+    }
+}
+
+fn format_yaml_scalar(s: &str, quote_mode: QuoteMode) -> String {
+    if quote_mode == QuoteMode::Never {
+        return s.to_string();
+    }
+
+    let needs_quotes = s.is_empty()
+        || s.contains(": ")
+        || s.ends_with(':')
+        || s.contains(" #")
+        || s.contains('\n')
+        || s.contains('"')
+        || s.contains('\'')
+        || s.starts_with([
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '%', '@', '`',
+            ' ',
+        ])
+        || matches!(
+            s.to_lowercase().as_str(),
+            "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+        )
+        || s.parse::<f64>().is_ok();
+
+    if needs_quotes {
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        format!("\"{escaped}\"")
+    } else {
+        s.to_string()
+    }
+}
+
+/// Atomically write `content` to `path` (following symlinks, preserving permissions, fsyncing, and cleaning up on failure).
+pub fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
+    let target = if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
 
-    let file_name = path
+    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+
+    let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("post");
-    let tmp_path = path.with_file_name(format!(".{file_name}.galley.tmp"));
-    fs::write(&tmp_path, content)
-        .with_context(|| format!("Failed to write temp file {}", tmp_path.display()))?;
-    fs::rename(&tmp_path, path)
-        .with_context(|| format!("Failed to atomically move {} to {}", tmp_path.display(), path.display()))?;
-    Ok(())
+        .unwrap_or("file");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = target.with_file_name(format!(".{file_name}.{pid}.{seq}.galley.tmp"));
+
+    let write_res = (|| -> Result<()> {
+        let mut f = File::create(&tmp_path)
+            .with_context(|| format!("Failed to create temp file {}", tmp_path.display()))?;
+        f.write_all(content.as_bytes())
+            .with_context(|| format!("Failed to write temp file {}", tmp_path.display()))?;
+        f.sync_all()
+            .with_context(|| format!("Failed to sync temp file {}", tmp_path.display()))?;
+        drop(f);
+
+        if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
+
+        fs::rename(&tmp_path, &target).with_context(|| {
+            format!(
+                "Failed to atomically rename {} to {}",
+                tmp_path.display(),
+                target.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    write_res
 }
 
-pub fn save_post(post: &Post, config: &GalleyConfig) -> Result<String> {
-    let serialized = serialize_post(post, config);
-    write_post_atomic(&post.path, &serialized)?;
+pub fn save_new_post(post: &Post, config: &GalleyConfig) -> Result<String> {
+    let serialized = serialize_post_surgical(None, post, config)?;
+    write_file_atomic(&post.path, &serialized)?;
     Ok(serialized)
 }
 
-pub fn delete_post(path: &Path) -> Result<()> {
-    if path.exists() {
-        fs::remove_file(path)
-            .with_context(|| format!("Failed to delete {}", path.display()))?;
+pub fn save_edited_post(original: &Post, updated: &Post, config: &GalleyConfig) -> Result<String> {
+    let serialized = serialize_post_surgical(Some(original), updated, config)?;
+    write_file_atomic(&updated.path, &serialized)?;
+    Ok(serialized)
+}
+
+/// Move a deleted post to `<repo_root>/.galley/trash/<timestamp>-<filename>` instead of permanently deleting it.
+pub fn trash_post(repo_root: &Path, post_path: &Path) -> Result<PathBuf> {
+    let trash_dir = repo_root.join(".galley").join("trash");
+    fs::create_dir_all(&trash_dir)
+        .with_context(|| format!("Failed to create trash dir {}", trash_dir.display()))?;
+
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let fname = post_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("post.md");
+    let dest = trash_dir.join(format!("{stamp}-{fname}"));
+
+    if fs::rename(post_path, &dest).is_err() {
+        fs::copy(post_path, &dest)
+            .with_context(|| format!("Failed to copy {} to trash", post_path.display()))?;
+        fs::remove_file(post_path)
+            .with_context(|| format!("Failed to remove {}", post_path.display()))?;
     }
-    Ok(())
+    Ok(dest)
 }
 
 pub fn render_template(config: &GalleyConfig, title: &str, slug: &str, date: &str) -> String {
@@ -287,6 +605,14 @@ pub fn render_template(config: &GalleyConfig, title: &str, slug: &str, date: &st
         .replace("{title}", title)
         .replace("{slug}", slug)
         .replace("{date}", date)
+}
+
+pub fn empty_field_value(kind: FieldKind) -> FieldValue {
+    match kind {
+        FieldKind::String | FieldKind::Date => FieldValue::Text(String::new()),
+        FieldKind::List => FieldValue::List(Vec::new()),
+        FieldKind::Bool => FieldValue::Bool(false),
+    }
 }
 
 pub fn default_field_value(spec: &FieldSpec) -> FieldValue {
@@ -306,10 +632,7 @@ pub fn default_field_value(spec: &FieldSpec) -> FieldValue {
                 .unwrap_or_default();
             FieldValue::List(items)
         }
-        FieldKind::Bool => {
-            let val = spec.default.as_deref() == Some("true");
-            FieldValue::Bool(val)
-        }
+        FieldKind::Bool => FieldValue::Bool(spec.default.as_deref() == Some("true")),
         FieldKind::String => FieldValue::Text(spec.default.clone().unwrap_or_default()),
     }
 }
@@ -377,73 +700,178 @@ pub fn collect_all_tags(posts: &[Post]) -> Vec<(String, usize)> {
     list
 }
 
-fn extract_frontmatter(normalized: &str) -> (HashMap<String, String>, String) {
-    let mut map = HashMap::new();
-
-    let (delim, is_toml) = if normalized.starts_with("---\n") {
-        ("---", false)
+fn split_frontmatter(normalized: &str) -> (Option<FrontmatterFormat>, Option<String>, String) {
+    let (format, delim) = if normalized.starts_with("---\n") {
+        (FrontmatterFormat::Yaml, "---")
     } else if normalized.starts_with("+++\n") {
-        ("+++", true)
+        (FrontmatterFormat::Toml, "+++")
     } else {
-        return (map, normalized.to_string());
+        return (None, None, normalized.to_string());
     };
 
     let lines: Vec<&str> = normalized.lines().collect();
     let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == delim) else {
-        return (map, normalized.to_string());
+        return (None, None, normalized.to_string());
     };
     let closing_line = end_idx + 1;
+    let fm = lines[1..closing_line].join("\n");
+    let body = lines[closing_line + 1..]
+        .join("\n")
+        .trim_start_matches('\n')
+        .to_string();
+    (Some(format), Some(fm), body)
+}
 
-    let fm_lines = &lines[1..closing_line];
+fn parse_toml_fields(
+    fm: &str,
+    specs: &[FieldSpec],
+    present_keys: &mut HashSet<String>,
+) -> HashMap<String, FieldValue> {
+    let mut out = HashMap::new();
+    let Ok(doc) = fm.parse::<DocumentMut>() else {
+        return out;
+    };
+
+    for spec in specs {
+        let Some(item) = doc.get(spec.name.as_str()) else {
+            continue;
+        };
+        present_keys.insert(spec.name.clone());
+        let val = match (spec.kind, item.as_value()) {
+            (FieldKind::Bool, Some(TomlValue::Boolean(b))) => FieldValue::Bool(*b.value()),
+            (FieldKind::List, Some(TomlValue::Array(arr))) => {
+                let items = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+                FieldValue::List(items)
+            }
+            (FieldKind::List, Some(TomlValue::String(s))) => {
+                FieldValue::List(parse_csv_list(s.value()))
+            }
+            (FieldKind::Date, Some(TomlValue::Datetime(dt))) => {
+                FieldValue::Text(dt.value().to_string())
+            }
+            (_, Some(TomlValue::String(s))) => FieldValue::Text(s.value().to_string()),
+            (_, Some(other)) => FieldValue::Text(other.to_string().trim().to_string()),
+            _ => empty_field_value(spec.kind),
+        };
+        out.insert(spec.name.clone(), val);
+    }
+
+    out
+}
+
+fn parse_yaml_fields(
+    fm: &str,
+    specs: &[FieldSpec],
+    present_keys: &mut HashSet<String>,
+) -> HashMap<String, FieldValue> {
+    let mut out = HashMap::new();
+
+    // Primary path: strict YAML parser (`serde_yaml_ng`) so quotes, escapes, arrays, and folded scalars parse accurately.
+    if let Ok(serde_yaml_ng::Value::Mapping(map)) =
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(fm)
+    {
+        for spec in specs {
+            let key = serde_yaml_ng::Value::String(spec.name.clone());
+            let Some(raw_val) = map.get(&key) else {
+                continue;
+            };
+            present_keys.insert(spec.name.clone());
+            let val = yaml_value_to_field(raw_val, spec.kind);
+            out.insert(spec.name.clone(), val);
+        }
+        return out;
+    }
+
+    // Fallback path for non-strict hand-rolled YAML (e.g., unquoted colons like `title: Foo: Bar`)
+    let mut fallback_map: HashMap<String, String> = HashMap::new();
     let mut current_list_key: Option<String> = None;
-
-    for raw_line in fm_lines {
+    for raw_line in fm.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-
-        // Multiline YAML list item (`- rust`)
-        if !is_toml
-            && trimmed.starts_with("- ")
+        if trimmed.starts_with("- ")
             && let Some(key) = &current_list_key
         {
             let item = unquote(trimmed[2..].trim());
-            map.entry(key.clone())
-                .and_modify(|existing| {
-                    if !existing.is_empty() {
-                        existing.push_str(", ");
+            fallback_map
+                .entry(key.clone())
+                .and_modify(|e| {
+                    if !e.is_empty() {
+                        e.push_str(", ");
                     }
-                    existing.push_str(&item);
+                    e.push_str(&item);
                 })
                 .or_insert(item);
             continue;
         }
-
-        let sep = if is_toml { '=' } else { ':' };
-        if let Some((k, v)) = raw_line.split_once(sep) {
+        if !raw_line.starts_with(' ')
+            && !raw_line.starts_with('\t')
+            && let Some((k, v)) = raw_line.split_once(':')
+        {
             let key = k.trim().to_string();
             let val = v.trim();
             if val.is_empty() {
                 current_list_key = Some(key.clone());
-                map.entry(key).or_default();
+                fallback_map.entry(key).or_default();
             } else {
                 current_list_key = None;
-                map.insert(key, val.to_string());
+                fallback_map.insert(key, val.to_string());
             }
         }
     }
 
-    let body = lines[closing_line + 1..].join("\n").trim_start_matches('\n').to_string();
-    (map, body)
+    for spec in specs {
+        if let Some(raw_val) = fallback_map.get(&spec.name) {
+            present_keys.insert(spec.name.clone());
+            let val = match spec.kind {
+                FieldKind::String | FieldKind::Date => FieldValue::Text(unquote(raw_val)),
+                FieldKind::Bool => FieldValue::Bool(raw_val.eq_ignore_ascii_case("true")),
+                FieldKind::List => FieldValue::List(parse_list_value(raw_val)),
+            };
+            out.insert(spec.name.clone(), val);
+        }
+    }
+
+    out
 }
 
-fn parse_field_value(raw: &str, kind: FieldKind) -> FieldValue {
-    let trimmed = raw.trim();
+fn yaml_value_to_field(val: &serde_yaml_ng::Value, kind: FieldKind) -> FieldValue {
     match kind {
-        FieldKind::String | FieldKind::Date => FieldValue::Text(unquote(trimmed)),
-        FieldKind::Bool => FieldValue::Bool(trimmed.eq_ignore_ascii_case("true")),
-        FieldKind::List => FieldValue::List(parse_list_value(trimmed)),
+        FieldKind::Bool => match val {
+            serde_yaml_ng::Value::Bool(b) => FieldValue::Bool(*b),
+            serde_yaml_ng::Value::String(s) => FieldValue::Bool(s.eq_ignore_ascii_case("true")),
+            _ => FieldValue::Bool(false),
+        },
+        FieldKind::List => match val {
+            serde_yaml_ng::Value::Sequence(seq) => FieldValue::List(
+                seq.iter()
+                    .filter_map(|v| match v {
+                        serde_yaml_ng::Value::String(s) => Some(s.clone()),
+                        serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
+                        serde_yaml_ng::Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            serde_yaml_ng::Value::String(s) => FieldValue::List(parse_csv_list(s)),
+            _ => FieldValue::List(Vec::new()),
+        },
+        FieldKind::String | FieldKind::Date => match val {
+            serde_yaml_ng::Value::String(s) => FieldValue::Text(s.trim().to_string()),
+            serde_yaml_ng::Value::Number(n) => FieldValue::Text(n.to_string()),
+            serde_yaml_ng::Value::Bool(b) => FieldValue::Text(b.to_string()),
+            serde_yaml_ng::Value::Null => FieldValue::Text(String::new()),
+            other => FieldValue::Text(
+                serde_yaml_ng::to_string(other)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            ),
+        },
     }
 }
 
@@ -472,40 +900,6 @@ fn unquote(s: &str) -> String {
     }
 }
 
-fn format_field_line(spec: &FieldSpec, val: &FieldValue, format: FrontmatterFormat) -> String {
-    match format {
-        FrontmatterFormat::Yaml => match val {
-            FieldValue::Text(s) => format!("{}: {}", spec.name, s.trim()),
-            FieldValue::Bool(b) => format!("{}: {}", spec.name, b),
-            FieldValue::List(items) => match spec.style {
-                ListStyle::Csv => format!("{}: {}", spec.name, items.join(", ")),
-                ListStyle::YamlArray => {
-                    let quoted: Vec<String> = items
-                        .iter()
-                        .map(|item| format!("\"{}\"", item.replace('"', "\\\"")))
-                        .collect();
-                    format!("{}: [{}]", spec.name, quoted.join(", "))
-                }
-            },
-        },
-        FrontmatterFormat::Toml => match val {
-            FieldValue::Text(s) => format!(
-                "{} = \"{}\"",
-                spec.name,
-                s.trim().replace('\\', "\\\\").replace('"', "\\\"")
-            ),
-            FieldValue::Bool(b) => format!("{} = {}", spec.name, b),
-            FieldValue::List(items) => {
-                let quoted: Vec<String> = items
-                    .iter()
-                    .map(|item| format!("\"{}\"", item.replace('"', "\\\"")))
-                    .collect();
-                format!("{} = [{}]", spec.name, quoted.join(", "))
-            }
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,45 +907,91 @@ mod tests {
 
     #[test]
     fn slugifies_titles_cleanly() {
-        assert_eq!(slugify("Distributed Chat App - Complete!"), "distributed-chat-app-complete");
+        assert_eq!(
+            slugify("Distributed Chat App - Complete!"),
+            "distributed-chat-app-complete"
+        );
         assert_eq!(slugify("  Rust & Ratatui 101  "), "rust-ratatui-101");
     }
 
     #[test]
-    fn parses_and_roundtrips_yaml_post() {
+    fn surgical_yaml_roundtrip_preserves_nested_blocks_comments_and_quotes() {
         let cfg = detect_config(Path::new("/tmp/none"));
-        let raw = "---\ntitle: Hello Galley\ndate: 2026-12-16\ndescription: Testing roundtrip\ntags: rust, ratatui, acp\ncustom_note: keepme\n---\n\n## Hello\n\nBody text.\n";
-        let post = parse_post_str(
-            "hello-galley".to_string(),
-            PathBuf::from("hello-galley.md"),
+        let raw = "\u{feff}---\n# Keep this comment\ntitle: \"Rust: a story\"\ndate: 2026-12-16\ntags: rust, ratatui\nauthor:\n  name: Kay\n  url: https://example.com\naliases:\n  - /old\n  - /older\n---\n\n## Hello\n\nBody text.\n";
+        let orig = parse_post_str(
+            "hello".to_string(),
+            PathBuf::from("hello.md"),
             raw,
             None,
             &cfg,
         );
-        assert_eq!(post.title(), "Hello Galley");
-        assert_eq!(post.date(), "2026-12-16");
-        assert_eq!(post.tags(), vec!["rust", "ratatui", "acp"]);
-        assert_eq!(post.extra_fields, vec![("custom_note".to_string(), "keepme".to_string())]);
-        assert!(post.body.contains("## Hello"));
+        assert_eq!(orig.title(), "Rust: a story");
 
-        let out = serialize_post(&post, &cfg);
-        assert!(out.contains("title: Hello Galley\n"));
-        assert!(out.contains("tags: rust, ratatui, acp\n"));
-        assert!(out.contains("custom_note: keepme\n"));
-        assert!(out.ends_with("Body text.\n"));
+        // Edit only tags; title, comments, nested author, and aliases must remain intact
+        let mut updated = orig.clone();
+        for (k, v) in &mut updated.fields {
+            if k == "tags" {
+                *v = FieldValue::List(vec!["rust".into(), "tui".into()]);
+            }
+        }
+
+        let out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
+        assert!(!out.starts_with('\u{feff}'));
+        assert!(out.contains("# Keep this comment\n"));
+        assert!(out.contains("title: \"Rust: a story\"\n"));
+        assert!(out.contains("tags: rust, tui\n"));
+        assert!(out.contains("author:\n  name: Kay\n  url: https://example.com\n"));
+        assert!(out.contains("aliases:\n  - /old\n  - /older\n"));
+        // Absent optional `description` must NOT be injected!
+        assert!(!out.contains("description:"));
     }
 
     #[test]
-    fn parses_yaml_array_and_multiline_lists() {
-        let cfg = detect_config(Path::new("/tmp/none"));
-        let raw = "---\ntitle: Array Test\ndate: 2026-12-16\ntags:\n  - rust\n  - \"tui\"\n---\n\nHi\n";
-        let post = parse_post_str("arr".to_string(), PathBuf::from("arr.md"), raw, None, &cfg);
-        assert_eq!(post.tags(), vec!["rust", "tui"]);
+    fn surgical_yaml_quotes_colons_in_auto_mode_and_not_in_never_mode() {
+        let mut cfg = detect_config(Path::new("/tmp/none"));
+        cfg.frontmatter.quote_strings = QuoteMode::Auto;
+        let orig = parse_post_str(
+            "p".into(),
+            PathBuf::from("p.md"),
+            "---\ntitle: Old\ndate: 2026-12-16\n---\n\nHi\n",
+            None,
+            &cfg,
+        );
+        let mut updated = orig.clone();
+        updated.fields[0].1 = FieldValue::Text("Rust: a story".into());
+
+        let auto_out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
+        assert!(auto_out.contains("title: \"Rust: a story\"\n"));
+
+        cfg.frontmatter.quote_strings = QuoteMode::Never;
+        let never_out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
+        assert!(never_out.contains("title: Rust: a story\n"));
     }
 
     #[test]
-    fn computes_unified_diff() {
-        let lines = compute_diff("hello\nworld\n", "hello\ngalley\n");
+    fn surgical_toml_roundtrip_preserves_zola_tables_and_datetimes() {
+        let mut cfg = detect_config(Path::new("/tmp/none"));
+        cfg.frontmatter.format = FrontmatterFormat::Toml;
+        let raw = "+++\ntitle = \"Back\\\\slash\"\ndate = 2026-12-16\n\n[taxonomies]\ntags = [\"rust\", \"zola\"]\n\n[extra]\ncustom = true\n+++\n\nHello Zola\n";
+        let orig = parse_post_str("z".into(), PathBuf::from("z.md"), raw, None, &cfg);
+        assert_eq!(orig.title(), "Back\\slash");
+        assert_eq!(orig.date(), "2026-12-16");
+
+        let mut updated = orig.clone();
+        updated.fields[0].1 = FieldValue::Text("Updated\\Title".into());
+
+        let out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
+        let reparsed = parse_post_str("z".into(), PathBuf::from("z.md"), &out, None, &cfg);
+        assert_eq!(reparsed.title(), "Updated\\Title");
+        assert!(out.contains("date = 2026-12-16\n"));
+        assert!(out.contains("[taxonomies]\ntags = [\"rust\", \"zola\"]"));
+        assert!(out.contains("[extra]\ncustom = true"));
+    }
+
+    #[test]
+    fn computes_unified_diff_hunks() {
+        let lines = compute_diff_hunks("hello\nworld\n", "hello\ngalley\n");
+        assert!(lines.iter().any(|l| l.tag == DiffTag::HunkHeader));
         assert!(lines.iter().any(|l| l.tag == DiffTag::Delete && l.content == "world"));
         assert!(lines.iter().any(|l| l.tag == DiffTag::Insert && l.content == "galley"));
     }

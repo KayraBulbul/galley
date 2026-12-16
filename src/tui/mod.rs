@@ -1,16 +1,18 @@
 pub mod app;
+pub mod editor;
 pub mod form;
 pub mod markdown;
 pub mod ui;
 
 use std::io;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -24,31 +26,88 @@ use tokio::sync::mpsc;
 use crate::config::LoadedProject;
 use crate::tui::app::{App, ToastKind};
 
+fn restore_terminal_raw() {
+    let _ = disable_raw_mode();
+    let mut out = io::stdout();
+    let _ = execute!(
+        out,
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
+    let _ = execute!(out, crossterm::cursor::Show);
+}
+
+/// RAII guard that guarantees terminal restoration on any exit path, including early errors.
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+}
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("Failed to enable raw terminal mode")?;
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        ) {
+            let _ = disable_raw_mode();
+            return Err(err.into());
+        }
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = match Terminal::new(backend) {
+            Ok(t) => t,
+            Err(err) => {
+                restore_terminal_raw();
+                return Err(err.into());
+            }
+        };
+        terminal.clear()?;
+        Ok(Self { terminal })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal_raw();
+    }
+}
+
+/// Scope guard ensuring the TUI is ALWAYS re-entered after `$EDITOR`, even if spawning the editor fails.
+struct EditorRestoreGuard;
+
+impl Drop for EditorRestoreGuard {
+    fn drop(&mut self) {
+        let _ = enable_raw_mode();
+        let mut out = io::stdout();
+        let _ = execute!(
+            out,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        );
+    }
+}
+
 pub async fn run(project: LoadedProject) -> Result<()> {
     let (preview_tx, mut preview_rx) = mpsc::unbounded_channel();
     let (harness_tx, mut harness_rx) = mpsc::unbounded_channel();
     let mut app = App::new(project, preview_tx, harness_tx)?;
 
-    enable_raw_mode().context("Failed to enable raw terminal mode")?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
+    // Install panic hook so a panic never leaves the user's terminal corrupted
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal_raw();
+        prev_hook(info);
+    }));
 
-    let result = event_loop(&mut terminal, &mut app, &mut preview_rx, &mut harness_rx).await;
+    let mut guard = TerminalGuard::enter()?;
+    let result = event_loop(&mut guard.terminal, &mut app, &mut preview_rx, &mut harness_rx).await;
 
-    // Always restore terminal state cleanly, even on error
     app.quit();
-    disable_raw_mode().ok();
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )
-    .ok();
-    terminal.show_cursor().ok();
-
+    drop(guard);
     result
 }
 
@@ -61,6 +120,11 @@ async fn event_loop(
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
 
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
 
@@ -68,23 +132,34 @@ async fn event_loop(
             break;
         }
 
-        // Handle $EDITOR handoff cleanly by suspending the TUI and recreating EventStream
+        // Handle $EDITOR handoff cleanly by suspending TUI, running editor off the async worker, and always reloading
         if let Some(editor_path) = app.pending_editor.take() {
             drop(events);
-            match launch_editor(terminal, &editor_path) {
-                Ok(()) => {
-                    app.reload_posts(None);
-                    app.set_toast("Returned from editor", ToastKind::Success);
-                }
-                Err(err) => {
-                    app.set_toast(format!("Editor error: {err}"), ToastKind::Error);
-                }
+            let editor_res = launch_editor(terminal, editor_path).await;
+            // Always reload posts even if editor returned non-zero (e.g. `:w` then `:cq`)
+            app.reload_posts(None);
+            match editor_res {
+                Ok(()) => app.set_toast("Returned from editor", ToastKind::Success),
+                Err(err) => app.set_toast(format!("Editor error: {err}"), ToastKind::Error),
             }
             events = EventStream::new();
             continue;
         }
 
+        #[cfg(unix)]
         tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                app.quit();
+                break;
+            }
+            _ = sigterm.recv() => {
+                app.quit();
+                break;
+            }
+            _ = sighup.recv() => {
+                app.quit();
+                break;
+            }
             _ = tick.tick() => {
                 app.on_tick();
             }
@@ -95,16 +170,30 @@ async fn event_loop(
                 app.on_harness_event(ev);
             }
             maybe_event = events.next() => {
-                match maybe_event {
-                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                        app.handle_key(key);
-                    }
-                    Some(Ok(Event::Mouse(mouse))) => {
-                        app.handle_mouse(mouse);
-                    }
-                    Some(Ok(Event::Resize(_, _))) => {}
-                    Some(Err(_)) | None => break,
-                    _ => {}
+                if !dispatch_crossterm_event(app, maybe_event) {
+                    break;
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                app.quit();
+                break;
+            }
+            _ = tick.tick() => {
+                app.on_tick();
+            }
+            Some(ev) = preview_rx.recv() => {
+                app.on_preview_event(ev);
+            }
+            Some(ev) = harness_rx.recv() => {
+                app.on_harness_event(ev);
+            }
+            maybe_event = events.next() => {
+                if !dispatch_crossterm_event(app, maybe_event) {
+                    break;
                 }
             }
         }
@@ -113,42 +202,104 @@ async fn event_loop(
     Ok(())
 }
 
-fn launch_editor(
+fn dispatch_crossterm_event(
+    app: &mut App,
+    maybe_event: Option<Result<Event, io::Error>>,
+) -> bool {
+    match maybe_event {
+        Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+            app.handle_key(key);
+            true
+        }
+        Some(Ok(Event::Paste(text))) => {
+            app.handle_paste(&text);
+            true
+        }
+        Some(Ok(Event::Mouse(mouse))) => {
+            app.handle_mouse(mouse);
+            true
+        }
+        Some(Ok(Event::Resize(_, _))) => true,
+        Some(Err(_)) | None => false,
+        _ => true,
+    }
+}
+
+async fn launch_editor(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    path: &Path,
+    path: PathBuf,
 ) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    restore_terminal_raw();
+    let _restore = EditorRestoreGuard;
 
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "nvim".to_string());
 
-    let mut parts = editor.split_whitespace();
-    let bin = parts.next().unwrap_or("nvim");
-    let args: Vec<&str> = parts.collect();
+    let parts = split_shell_words(&editor);
+    let bin = parts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "nvim".to_string());
+    let args: Vec<String> = parts.into_iter().skip(1).collect();
 
-    let status = Command::new(bin)
-        .args(&args)
-        .arg(path)
-        .status()
-        .with_context(|| format!("Failed to launch editor '{editor}'"))?;
+    let status = tokio::task::spawn_blocking(move || {
+        Command::new(&bin)
+            .args(&args)
+            .arg(&path)
+            .status()
+            .with_context(|| format!("Failed to launch editor '{editor}'"))
+    })
+    .await
+    .context("Editor task panicked")??;
 
-    enable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        EnterAlternateScreen,
-        EnableMouseCapture
-    )?;
+    drop(_restore);
     terminal.clear()?;
 
     if !status.success() {
         anyhow::bail!("Editor exited with status {status}");
     }
     Ok(())
+}
+
+/// Minimal POSIX-style word splitter supporting single and double quotes for `$EDITOR`.
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+
+    for ch in input.chars() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_quoted_editor_paths() {
+        assert_eq!(
+            split_shell_words("\"/Applications/Visual Studio Code.app/bin/code\" --wait"),
+            vec![
+                "/Applications/Visual Studio Code.app/bin/code",
+                "--wait"
+            ]
+        );
+        assert_eq!(split_shell_words("nvim -u NONE"), vec!["nvim", "-u", "NONE"]);
+    }
 }

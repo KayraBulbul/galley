@@ -7,7 +7,7 @@ use ratatui::widgets::{
 };
 
 use crate::config::FieldKind;
-use crate::content::{DiffTag, compute_diff};
+use crate::content::{DiffTag, compute_diff_hunks};
 use crate::harness::HarnessStatus;
 use crate::preview::PreviewStatus;
 use crate::theme::{self, Mocha};
@@ -17,7 +17,7 @@ use crate::tui::markdown::render_markdown;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     frame.render_widget(Block::default().style(theme::base()), area);
 
@@ -35,12 +35,17 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_footer(frame, app, root[2]);
 
     // Render active modal on top
-    match &app.modal {
+    match app.modal.clone() {
         Modal::None => {}
         Modal::Form(_) => draw_form_modal(frame, app, area),
-        Modal::ConfirmDelete { slug, title } => draw_delete_modal(frame, slug, title, area),
-        Modal::Diff { scroll } => draw_diff_modal(frame, app, *scroll, area),
-        Modal::ServerLogs { scroll } => draw_logs_modal(frame, app, *scroll, area),
+        Modal::ConfirmDelete { slug, title } => draw_delete_modal(frame, &slug, &title, area),
+        Modal::ConfirmRevert {
+            slug,
+            edited_after_ai,
+        } => draw_revert_modal(frame, &slug, edited_after_ai, area),
+        Modal::ConfirmDiscardInlineEdit => draw_discard_inline_modal(frame, area),
+        Modal::Diff { scroll } => draw_diff_modal(frame, app, scroll, area),
+        Modal::ServerLogs { scroll } => draw_logs_modal(frame, app, scroll, area),
         Modal::Help => draw_help_modal(frame, area),
     }
 }
@@ -71,7 +76,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut right_spans: Vec<Span<'static>> = Vec::new();
 
-    if let Some(post) = app.selected_post()
+    if app.inline_editor.is_some() {
+        right_spans.push(Span::styled(" ✎ INLINE EDIT ", theme::pill(Mocha::PEACH)));
+        right_spans.push(Span::raw(" "));
+    } else if let Some(post) = app.selected_post()
         && app.post_has_diff(&post.slug)
     {
         right_spans.push(Span::styled(" Δ AI edited [v] ", theme::pill(Mocha::TEAL)));
@@ -157,7 +165,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
     let columns = if app.chat_open {
         Layout::default()
             .direction(Direction::Horizontal)
@@ -175,17 +183,22 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     draw_posts_sidebar(frame, app, columns[0]);
-    draw_preview_pane(frame, app, columns[1]);
+    if app.inline_editor.is_some() {
+        draw_inline_editor_pane(frame, app, columns[1]);
+    } else {
+        draw_preview_pane(frame, app, columns[1]);
+    }
     if app.chat_open && columns.len() > 2 {
         draw_chat_drawer(frame, app, columns[2]);
     }
 }
 
 fn draw_posts_sidebar(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == FocusPane::Posts;
+    let focused = app.focus == FocusPane::Posts && app.inline_editor.is_none();
+    let title = format!(" Devlogs ({}/{}) ", app.filtered_indices.len(), app.posts.len());
     let block = Block::default()
         .title(Span::styled(
-            " Posts ",
+            title,
             if focused {
                 theme::title_focused()
             } else {
@@ -218,7 +231,12 @@ fn draw_posts_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(f_area) = filter_area {
         let cursor = if app.filter_active { "▌" } else { "" };
         let filter_line = Line::from(vec![
-            Span::styled(" / ", Style::default().fg(Mocha::MAUVE).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " / ",
+                Style::default()
+                    .fg(Mocha::MAUVE)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("{}{cursor}", app.filter_query),
                 Style::default().fg(Mocha::TEXT),
@@ -298,9 +316,95 @@ fn draw_posts_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, list_area, &mut state);
 }
 
+fn draw_inline_editor_pane(frame: &mut Frame, app: &mut App, area: Rect) {
+    let Some(ed) = app.inline_editor.as_mut() else {
+        return;
+    };
+
+    let dirty_mark = if ed.dirty { "● " } else { "" };
+    let title = format!(
+        " {dirty_mark}Editing {} (Ln {}, Col {}) · Ctrl+S Save · Esc Cancel ",
+        ed.target_slug,
+        ed.row + 1,
+        ed.col + 1
+    );
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(Mocha::PEACH)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Mocha::PEACH))
+        .style(theme::base());
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    ed.ensure_cursor_visible(inner.height);
+    let start = ed.scroll as usize;
+    let visible = inner.height as usize;
+
+    let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(visible);
+    for (offset, line_text) in ed.lines.iter().enumerate().skip(start).take(visible) {
+        let is_cursor_line = offset == ed.row;
+        let gutter_style = if is_cursor_line {
+            Style::default()
+                .fg(Mocha::PEACH)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Mocha::SURFACE2)
+        };
+        let mut spans = vec![Span::styled(format!("{:>4} │ ", offset + 1), gutter_style)];
+
+        if is_cursor_line {
+            let chars: Vec<char> = line_text.chars().collect();
+            let col = ed.col.min(chars.len());
+            let before: String = chars[..col].iter().collect();
+            let cursor_char = chars
+                .get(col)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| " ".to_string());
+            let after: String = if col < chars.len() {
+                chars[col + 1..].iter().collect()
+            } else {
+                String::new()
+            };
+
+            spans.push(Span::styled(
+                before,
+                Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0),
+            ));
+            spans.push(Span::styled(
+                cursor_char,
+                Style::default().fg(Mocha::CRUST).bg(Mocha::PEACH),
+            ));
+            spans.push(Span::styled(
+                after,
+                Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0),
+            ));
+        } else {
+            spans.push(Span::styled(
+                line_text.clone(),
+                Style::default().fg(Mocha::TEXT),
+            ));
+        }
+        rendered_lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(Text::from(rendered_lines)), inner);
+}
+
 fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == FocusPane::Preview;
-    let mode_label = if app.raw_markdown { " Raw Markdown " } else { " Preview " };
+    let mode_label = if app.raw_markdown {
+        " Raw Markdown "
+    } else {
+        " Preview "
+    };
 
     let block = Block::default()
         .title(Span::styled(
@@ -430,7 +534,7 @@ fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == FocusPane::Chat;
+    let focused = app.focus == FocusPane::Chat && app.inline_editor.is_none();
     let block = Block::default()
         .title(Span::styled(
             format!(" AI ({}) ", app.project.config.ai.harness),
@@ -452,7 +556,11 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let perm_height = if app.pending_permission.is_some() { 4 } else { 0 };
+    let perm_height = if !app.pending_permissions.is_empty() {
+        4
+    } else {
+        0
+    };
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -462,7 +570,6 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
         ])
         .split(inner);
 
-    // Build chat transcript lines
     let mut lines: Vec<Line<'static>> = Vec::new();
     if app.chat_messages.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -490,7 +597,7 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
         )));
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
-            "Pre-edit snapshots are saved automatically ([v] diff, [u] undo).",
+            "Snapshots are saved before each AI turn (Tab out, then [v] diff / [u] revert).",
             theme::muted(),
         )));
     } else {
@@ -553,31 +660,65 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
             .unwrap_or_else(|| "Thinking...".to_string());
         lines.push(Line::from(vec![
             Span::styled(format!("{spin} "), Style::default().fg(Mocha::PEACH)),
-            Span::styled(detail, Style::default().fg(Mocha::OVERLAY1).add_modifier(Modifier::ITALIC)),
+            Span::styled(
+                detail,
+                Style::default()
+                    .fg(Mocha::OVERLAY1)
+                    .add_modifier(Modifier::ITALIC),
+            ),
         ]));
     }
 
-    let approx_lines = estimate_wrapped_lines(&lines, layout[0].width.max(1));
+    let total_lines = word_wrapped_line_count(&lines, layout[0].width.max(1));
+    let transcript = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let max_scroll = total_lines
+        .saturating_sub(layout[0].height as usize)
+        .min(u16::MAX as usize) as u16;
+    app.last_chat_max_scroll.set(max_scroll);
+
     let scroll = if app.chat_auto_scroll {
-        approx_lines.saturating_sub(layout[0].height)
+        max_scroll
     } else {
-        app.chat_scroll
+        app.chat_scroll.min(max_scroll)
     };
 
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        layout[0],
-    );
+    frame.render_widget(transcript.scroll((scroll, 0)), layout[0]);
 
-    if let Some(perm) = &app.pending_permission {
+    if let Some(perm) = app.pending_permissions.front() {
+        let queue_suffix = if app.pending_permissions.len() > 1 {
+            format!(" (+{} more)", app.pending_permissions.len() - 1)
+        } else {
+            String::new()
+        };
         let perm_block = Block::default()
-            .title(Span::styled(" Permission Required ", theme::warning_style()))
+            .title(Span::styled(
+                format!(" Permission Required{queue_suffix} "),
+                theme::warning_style(),
+            ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Mocha::PEACH))
             .style(Style::default().bg(Mocha::MANTLE));
+
+        let allow_once_label = perm
+            .options
+            .iter()
+            .find(|o| o.kind == "allow_once")
+            .map(|o| o.name.as_str())
+            .unwrap_or("Allow once");
+        let allow_always_label = perm
+            .options
+            .iter()
+            .find(|o| o.kind == "allow_always")
+            .map(|o| o.name.as_str())
+            .unwrap_or("Always");
+        let reject_label = perm
+            .options
+            .iter()
+            .find(|o| o.kind.starts_with("reject"))
+            .map(|o| o.name.as_str())
+            .unwrap_or("Reject");
+
         let perm_text = vec![
             Line::from(Span::styled(
                 format!("{} ({})", perm.title, perm.kind),
@@ -585,24 +726,35 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
             )),
             Line::from(vec![
                 Span::styled("[y] ", theme::success_style()),
-                Span::styled("Allow once  ", Style::default().fg(Mocha::SUBTEXT1)),
-                Span::styled("[a] ", Style::default().fg(Mocha::BLUE).add_modifier(Modifier::BOLD)),
-                Span::styled("Always  ", Style::default().fg(Mocha::SUBTEXT1)),
+                Span::styled(
+                    format!("{allow_once_label}  "),
+                    Style::default().fg(Mocha::SUBTEXT1),
+                ),
+                Span::styled(
+                    "[a] ",
+                    Style::default()
+                        .fg(Mocha::BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{allow_always_label}  "),
+                    Style::default().fg(Mocha::SUBTEXT1),
+                ),
                 Span::styled("[n] ", theme::error_style()),
-                Span::styled("Reject", Style::default().fg(Mocha::SUBTEXT1)),
+                Span::styled(reject_label.to_string(), Style::default().fg(Mocha::SUBTEXT1)),
             ]),
         ];
         frame.render_widget(Paragraph::new(perm_text).block(perm_block), layout[1]);
     }
 
-    let cursor = if focused && app.pending_permission.is_none() {
+    let cursor = if focused && app.pending_permissions.is_empty() {
         "▌"
     } else {
         ""
     };
     let input_block = Block::default()
         .title(Span::styled(
-            " Prompt (Enter send · Ctrl+r reset · R reconnect) ",
+            " Prompt (Enter send · Ctrl+r reset · F5 reconnect) ",
             theme::muted(),
         ))
         .borders(Borders::ALL)
@@ -628,11 +780,11 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let popup = centered_rect(64, 70, area);
+    let popup = centered_rect(66, 76, area);
     frame.render_widget(Clear, popup);
 
     let title = match form.mode {
-        FormMode::NewPost => " New Post ",
+        FormMode::NewPost => " New Devlog ",
         FormMode::EditMetadata => " Edit Frontmatter ",
     };
 
@@ -646,9 +798,19 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(2)])
+        .split(inner);
+
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut focused_line_y: usize = 0;
+
     for (idx, field) in form.fields.iter().enumerate() {
         let active = idx == form.focused;
+        if active {
+            focused_line_y = lines.len();
+        }
         let req = if field.spec.required { "*" } else { "" };
         let label_style = if active {
             Style::default()
@@ -664,7 +826,11 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
         )));
 
         let val_display = if field.spec.kind == FieldKind::Bool {
-            let check = if field.bool_val { "[x] true" } else { "[ ] false" };
+            let check = if field.bool_val {
+                "[x] true"
+            } else {
+                "[ ] false"
+            };
             format!(" {check}  (Space to toggle)")
         } else {
             let cursor = if active { "▌" } else { "" };
@@ -681,7 +847,12 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
         if active && field.spec.kind == FieldKind::List {
             let suggestions = form.tag_suggestions(&app.all_tags);
             if !suggestions.is_empty() {
-                let mut spans = vec![Span::styled(" Tab to insert: ", theme::muted())];
+                let hint = if form.has_active_tag_fragment() {
+                    " Tab/→ insert: "
+                } else {
+                    " → insert: "
+                };
+                let mut spans = vec![Span::styled(hint, theme::muted())];
                 for (si, s) in suggestions.iter().enumerate() {
                     let chip_style = if si == 0 {
                         theme::pill(Mocha::TEAL)
@@ -699,6 +870,9 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
 
     if form.mode == FormMode::NewPost {
         let active = form.is_on_slug();
+        if active {
+            focused_line_y = lines.len();
+        }
         let label_style = if active {
             Style::default()
                 .fg(Mocha::MAUVE)
@@ -725,31 +899,44 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
             ),
             box_style,
         )));
-        lines.push(Line::default());
     }
 
     if let Some(err) = &form.error {
+        lines.push(Line::default());
         lines.push(Line::from(Span::styled(
             format!(" ✕ {err}"),
             theme::error_style(),
         )));
-        lines.push(Line::default());
     }
 
-    lines.push(Line::from(vec![
+    // Keep focused field scrolled into view on shorter terminals
+    let view_h = chunks[0].height as usize;
+    let form_scroll = if focused_line_y + 3 > view_h {
+        (focused_line_y + 3 - view_h).min(u16::MAX as usize) as u16
+    } else {
+        0
+    };
+
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .wrap(Wrap { trim: false })
+            .scroll((form_scroll, 0)),
+        chunks[0],
+    );
+
+    let footer = Line::from(vec![
         Span::styled(" Ctrl+S ", theme::key_hint()),
         Span::styled(" Save   ", theme::subtext()),
         Span::styled(" Ctrl+E ", theme::key_hint()),
         Span::styled(" Save & $EDITOR   ", theme::subtext()),
         Span::styled(" Esc ", theme::key_hint()),
         Span::styled(" Cancel", theme::subtext()),
-    ]));
-
-    frame.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
+    ]);
+    frame.render_widget(Paragraph::new(footer), chunks[1]);
 }
 
 fn draw_diff_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
-    let popup = centered_rect(82, 82, area);
+    let popup = centered_rect(84, 84, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -765,7 +952,7 @@ fn draw_diff_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let (Some(post), Some(before)) = (app.selected_post(), app.selected_snapshot()) else {
+    let (Some(post), Some(snap)) = (app.selected_post(), app.selected_snapshot()) else {
         frame.render_widget(
             Paragraph::new("No diff available.").style(theme::muted()),
             inner,
@@ -773,10 +960,24 @@ fn draw_diff_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         return;
     };
 
-    let diff_lines = compute_diff(before, &post.raw);
+    let diff_lines = compute_diff_hunks(&snap.before_raw, &post.raw);
+    if diff_lines.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No differences from pre-AI snapshot.").style(theme::muted()),
+            inner,
+        );
+        return;
+    }
+
     let rendered: Vec<Line<'static>> = diff_lines
         .into_iter()
         .map(|d| match d.tag {
+            DiffTag::HunkHeader => Line::from(Span::styled(
+                d.content,
+                Style::default()
+                    .fg(Mocha::SAPPHIRE)
+                    .add_modifier(Modifier::BOLD),
+            )),
             DiffTag::Insert => Line::from(Span::styled(
                 format!("+ {}", d.content),
                 Style::default().fg(Mocha::GREEN).bg(Mocha::SURFACE0),
@@ -842,11 +1043,11 @@ fn draw_logs_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
 }
 
 fn draw_delete_modal(frame: &mut Frame, slug: &str, title: &str, area: Rect) {
-    let popup = centered_rect(50, 22, area);
+    let popup = centered_fixed_height(56, 9, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
-        .title(Span::styled(" Delete Post ", theme::error_style()))
+        .title(Span::styled(" Move Post to Trash ", theme::error_style()))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Mocha::RED))
@@ -858,19 +1059,19 @@ fn draw_delete_modal(frame: &mut Frame, slug: &str, title: &str, area: Rect) {
     let lines = vec![
         Line::default(),
         Line::from(Span::styled(
-            format!("Delete \"{title}\" ({slug})?"),
+            format!("Move \"{title}\" ({slug}) to .galley/trash/?"),
             Style::default()
                 .fg(Mocha::TEXT)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            "This removes the markdown file from disk.",
+            "You can recover it later from .galley/trash/.",
             theme::muted(),
         )),
         Line::default(),
         Line::from(vec![
             Span::styled(" [y] ", theme::pill(Mocha::RED)),
-            Span::styled(" Delete   ", theme::subtext()),
+            Span::styled(" Move to trash   ", theme::subtext()),
             Span::styled(" [n / Esc] ", theme::key_hint()),
             Span::styled(" Cancel", theme::subtext()),
         ]),
@@ -879,8 +1080,89 @@ fn draw_delete_modal(frame: &mut Frame, slug: &str, title: &str, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
+fn draw_revert_modal(frame: &mut Frame, slug: &str, edited_after_ai: bool, area: Rect) {
+    let popup = centered_fixed_height(60, 10, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Span::styled(" Confirm Revert ", theme::warning_style()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Mocha::PEACH))
+        .style(Style::default().bg(Mocha::MANTLE));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let mut lines = vec![
+        Line::default(),
+        Line::from(Span::styled(
+            format!("Revert \"{slug}\" to the snapshot taken before the last AI turn?"),
+            Style::default()
+                .fg(Mocha::TEXT)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    if edited_after_ai {
+        lines.push(Line::from(Span::styled(
+            "⚠ Warning: this file was manually edited AFTER the AI turn. Reverting will discard those manual edits!",
+            theme::error_style(),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "This restores the exact file content from before the AI turn.",
+            theme::muted(),
+        )));
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        Span::styled(" [y] ", theme::pill(Mocha::PEACH)),
+        Span::styled(" Revert   ", theme::subtext()),
+        Span::styled(" [n / Esc] ", theme::key_hint()),
+        Span::styled(" Cancel", theme::subtext()),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn draw_discard_inline_modal(frame: &mut Frame, area: Rect) {
+    let popup = centered_fixed_height(52, 8, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Span::styled(" Unsaved Inline Edits ", theme::warning_style()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Mocha::PEACH))
+        .style(Style::default().bg(Mocha::MANTLE));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let lines = vec![
+        Line::default(),
+        Line::from(Span::styled(
+            "Discard unsaved inline edits?",
+            Style::default()
+                .fg(Mocha::TEXT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::default(),
+        Line::from(vec![
+            Span::styled(" [y] ", theme::pill(Mocha::RED)),
+            Span::styled(" Discard   ", theme::subtext()),
+            Span::styled(" [n / Esc] ", theme::key_hint()),
+            Span::styled(" Keep editing", theme::subtext()),
+        ]),
+    ];
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
 fn draw_help_modal(frame: &mut Frame, area: Rect) {
-    let popup = centered_rect(66, 72, area);
+    let popup = centered_rect(70, 80, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -896,28 +1178,31 @@ fn draw_help_modal(frame: &mut Frame, area: Rect) {
     let bindings = [
         ("Navigation", ""),
         ("j / k / ↑ / ↓", "Move selection or scroll preview"),
-        ("Tab / Shift+Tab", "Cycle pane focus (Posts → Preview → AI)"),
-        ("/", "Filter posts by title, slug, or tag"),
+        ("PgUp / PgDn / g", "Scroll preview by page / jump to top"),
         ("Ctrl+d / Ctrl+u", "Scroll preview down / up faster"),
+        ("Tab / Shift+Tab", "Cycle pane focus (Devlogs → Preview → AI)"),
+        ("/", "Filter devlogs by title, slug, or tag"),
         ("", ""),
         ("Writing & Metadata", ""),
-        ("n", "Create new post (schema-driven form + template)"),
-        ("m", "Edit frontmatter metadata of selected post"),
+        ("n", "Create new post (schema form + template)"),
+        ("m", "Edit frontmatter metadata (Ctrl+S save, Ctrl+E save+$EDITOR)"),
+        ("i", "Edit post inline inside Galley (Ctrl+S save, Esc cancel)"),
         ("e / Enter", "Open selected post in $EDITOR (Neovim/etc.)"),
         ("r", "Toggle Rendered Markdown / Raw Markdown"),
-        ("d", "Delete selected post (with confirmation)"),
+        ("d", "Move selected post to .galley/trash/"),
         ("R", "Reload posts from disk"),
         ("", ""),
         ("Browser Preview", ""),
-        ("o", "Open post in default browser (auto-starts server)"),
+        ("o", "Open post in default browser (auto-starts dev server)"),
         ("p", "Start / stop local dev server"),
         ("L", "Inspect preview server logs"),
         ("", ""),
         ("AI Assistant (ACP)", ""),
         ("a", "Toggle & focus AI chat drawer"),
-        ("v", "Inspect diff of AI changes to current post"),
-        ("u", "Undo / revert current post to pre-AI snapshot"),
+        ("v", "Inspect unified diff hunks of AI edits"),
+        ("u", "Revert last AI turn (with confirmation)"),
         ("Ctrl+r (in chat)", "Start a fresh AI session"),
+        ("F5 (in chat)", "Reconnect to ACP harness"),
         ("Esc (in chat)", "Cancel streaming turn or return focus"),
         ("q / Ctrl+c", "Quit cleanly (stops server & ACP process)"),
     ];
@@ -954,22 +1239,28 @@ fn draw_help_modal(frame: &mut Frame, area: Rect) {
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let hints = if app.focus == FocusPane::Chat && app.chat_open {
+    let hints = if app.inline_editor.is_some() {
+        vec![
+            ("Ctrl+s", "save"),
+            ("Esc", "cancel"),
+            ("Arrows", "move"),
+            ("PgUp/Dn", "scroll"),
+        ]
+    } else if app.focus == FocusPane::Chat && app.chat_open {
         vec![
             ("Enter", "send"),
             ("Esc", "cancel/unfocus"),
             ("Ctrl+r", "reset"),
-            ("v", "diff"),
-            ("u", "undo"),
+            ("F5", "reconnect"),
+            ("Tab", "pane"),
         ]
     } else {
         vec![
             ("n", "new"),
-            ("e", "edit"),
+            ("i", "inline"),
+            ("e", "$EDITOR"),
             ("m", "meta"),
-            ("r", "raw"),
             ("o", "browser"),
-            ("p", "server"),
             ("a", "AI"),
             ("?", "help"),
             ("q", "quit"),
@@ -993,7 +1284,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(30), Constraint::Percentage(42)])
+        .constraints([Constraint::Min(30), Constraint::Percentage(40)])
         .split(area);
 
     frame.render_widget(
@@ -1039,6 +1330,28 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
+fn centered_fixed_height(percent_x: u16, height: u16, area: Rect) -> Rect {
+    let h = height.min(area.height.saturating_sub(2)).max(1);
+    let top_pad = area.height.saturating_sub(h) / 2;
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(top_pad),
+            Constraint::Length(h),
+            Constraint::Min(0),
+        ])
+        .split(area);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
 fn short_agent_name(name: &str) -> String {
     let lower = name.to_lowercase();
     if lower.contains("antigravity") {
@@ -1048,16 +1361,44 @@ fn short_agent_name(name: &str) -> String {
     }
 }
 
-fn estimate_wrapped_lines(lines: &[Line<'_>], width: u16) -> u16 {
-    let w = width.max(1) as usize;
-    let total: usize = lines
-        .iter()
-        .map(|l| {
-            let len = l.width();
-            if len == 0 { 1 } else { len.div_ceil(w) }
-        })
-        .sum();
-    total.min(u16::MAX as usize) as u16
+/// Count lines after word-boundary wrapping (matching ratatui's `Wrap { trim: false }`).
+fn word_wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    let max_w = width.max(1) as usize;
+    let mut total = 0usize;
+    for line in lines {
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        if text.is_empty() {
+            total += 1;
+            continue;
+        }
+        let mut cur_w = 0usize;
+        let mut line_rows = 1usize;
+        for word in text.split_inclusive(char::is_whitespace) {
+            let word_w = word.chars().count();
+            if cur_w == 0 {
+                if word_w > max_w {
+                    let extra = (word_w - 1) / max_w;
+                    line_rows += extra;
+                    cur_w = word_w - extra * max_w;
+                } else {
+                    cur_w = word_w;
+                }
+            } else if cur_w + word_w <= max_w {
+                cur_w += word_w;
+            } else {
+                line_rows += 1;
+                if word_w > max_w {
+                    let extra = (word_w - 1) / max_w;
+                    line_rows += extra;
+                    cur_w = word_w - extra * max_w;
+                } else {
+                    cur_w = word_w;
+                }
+            }
+        }
+        total += line_rows;
+    }
+    total
 }
 
 #[cfg(test)]
@@ -1073,7 +1414,7 @@ mod tests {
     use crate::tui::form::PostForm;
 
     #[tokio::test]
-    async fn renders_workspace_chat_and_modals_without_panicking() {
+    async fn renders_workspace_chat_inline_editor_and_modals_without_panicking() {
         let cfg = detect_config(&PathBuf::from("/tmp/galley-ui-test-nonexistent"));
         let project = LoadedProject {
             root: PathBuf::from("/tmp/galley-ui-test-nonexistent"),
@@ -1087,29 +1428,34 @@ mod tests {
         let backend = TestBackend::new(120, 36);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        // Standard layout
-        terminal.draw(|f| draw(f, &app)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
 
-        // With AI drawer open
         app.chat_open = true;
-        terminal.draw(|f| draw(f, &app)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
 
-        // Help modal
         app.modal = Modal::Help;
-        terminal.draw(|f| draw(f, &app)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
 
-        // New post form modal
+        app.modal = Modal::ConfirmRevert {
+            slug: "demo".into(),
+            edited_after_ai: true,
+        };
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
         app.form = Some(PostForm::new_post(&cfg));
         app.modal = Modal::Form(crate::tui::app::FormModalState {
             open_editor_after: false,
         });
-        terminal.draw(|f| draw(f, &app)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
 
-        // Small terminal safety check
-        let small_backend = TestBackend::new(60, 18);
+        // Short terminal safety check
+        let small_backend = TestBackend::new(60, 14);
         let mut small_term = Terminal::new(small_backend).unwrap();
-        app.modal = Modal::None;
-        small_term.draw(|f| draw(f, &app)).unwrap();
+        app.modal = Modal::ConfirmDelete {
+            slug: "demo".into(),
+            title: "Demo".into(),
+        };
+        small_term.draw(|f| draw(f, &mut app)).unwrap();
 
         app.quit();
     }

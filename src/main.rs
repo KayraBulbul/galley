@@ -5,6 +5,7 @@ mod preview;
 mod theme;
 mod tui;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +13,7 @@ use clap::{Parser, Subcommand};
 
 use crate::config::{CONFIG_FILENAME, detect_config, load_project, write_config};
 use crate::content::{
-    FieldValue, Post, default_field_value, render_template, save_post, unique_slug,
+    FieldValue, Post, default_field_value, render_template, save_new_post, unique_slug,
 };
 
 #[derive(Parser, Debug)]
@@ -69,7 +70,13 @@ async fn main() -> Result<()> {
             slug,
             tags,
             description,
-        }) => cmd_new(&target_dir, &title, slug.as_deref(), tags.as_deref(), description.as_deref()),
+        }) => cmd_new(
+            &target_dir,
+            &title,
+            slug.as_deref(),
+            tags.as_deref(),
+            description.as_deref(),
+        ),
         None => {
             let project = load_project(&target_dir)?;
             tui::run(project).await
@@ -139,13 +146,15 @@ fn cmd_new(
         slug: slug.clone(),
         path: path.clone(),
         fields,
-        extra_fields: Vec::new(),
+        present_keys: HashSet::new(),
+        raw_frontmatter: None,
+        detected_format: Some(project.config.frontmatter.format),
         body,
         raw: String::new(),
         modified: None,
     };
 
-    save_post(&post, &project.config)?;
+    save_new_post(&post, &project.config)?;
     println!("Created {}", path.display());
     Ok(())
 }

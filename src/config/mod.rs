@@ -36,6 +36,8 @@ pub struct SiteConfig {
 pub struct FrontmatterConfig {
     #[serde(default)]
     pub format: FrontmatterFormat,
+    #[serde(default)]
+    pub quote_strings: QuoteMode,
     #[serde(default = "default_fields")]
     pub fields: Vec<FieldSpec>,
 }
@@ -44,6 +46,7 @@ impl Default for FrontmatterConfig {
     fn default() -> Self {
         Self {
             format: FrontmatterFormat::Yaml,
+            quote_strings: QuoteMode::Auto,
             fields: default_fields(),
         }
     }
@@ -55,6 +58,16 @@ pub enum FrontmatterFormat {
     #[default]
     Yaml,
     Toml,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuoteMode {
+    /// Quote YAML strings automatically when they contain YAML-special syntax.
+    #[default]
+    Auto,
+    /// Never add quotes around YAML strings (for simple hand-rolled frontmatter parsers).
+    Never,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,8 +146,10 @@ pub struct AiConfig {
     pub command: Option<String>,
     #[serde(default)]
     pub args: Option<Vec<String>>,
-    #[serde(default = "default_auth_method")]
-    pub auth_method: String,
+    /// Preferred ACP auth method ID (if omitted or unavailable, galley uses the first method offered by the agent).
+    #[serde(default)]
+    pub auth_method: Option<String>,
+    /// When true, automatically approves ALL agent permission requests (including edits and shell commands).
     #[serde(default)]
     pub auto_approve: bool,
     #[serde(default)]
@@ -147,7 +162,7 @@ impl Default for AiConfig {
             harness: default_harness(),
             command: None,
             args: None,
-            auth_method: default_auth_method(),
+            auth_method: None,
             auto_approve: false,
             system_prompt: None,
         }
@@ -157,41 +172,18 @@ impl Default for AiConfig {
 impl AiConfig {
     /// Resolve the executable and arguments for the configured ACP harness.
     pub fn resolved_command(&self) -> (String, Vec<String>) {
-        if let Some(cmd) = &self.command {
-            let args = self
-                .args
-                .clone()
-                .unwrap_or_else(|| default_args_for_harness(&self.harness));
-            return (cmd.clone(), args);
-        }
-
-        match self.harness.to_lowercase().as_str() {
+        let (default_bin, default_args) = match self.harness.to_lowercase().as_str() {
             "agy" | "antigravity" => (
                 "agy".to_string(),
-                self.args
-                    .clone()
-                    .unwrap_or_else(|| vec!["acp".to_string(), "--stdio".to_string()]),
+                vec!["acp".to_string(), "--stdio".to_string()],
             ),
-            "opencode" => (
-                "opencode".to_string(),
-                self.args
-                    .clone()
-                    .unwrap_or_else(|| vec!["acp".to_string()]),
-            ),
-            other => (
-                other.to_string(),
-                self.args
-                    .clone()
-                    .unwrap_or_else(|| vec!["acp".to_string()]),
-            ),
-        }
-    }
-}
+            "opencode" => ("opencode".to_string(), vec!["acp".to_string()]),
+            other => (other.to_string(), vec!["acp".to_string()]),
+        };
 
-fn default_args_for_harness(harness: &str) -> Vec<String> {
-    match harness.to_lowercase().as_str() {
-        "agy" | "antigravity" => vec!["acp".to_string(), "--stdio".to_string()],
-        _ => vec!["acp".to_string()],
+        let bin = self.command.clone().unwrap_or(default_bin);
+        let args = self.args.clone().unwrap_or(default_args);
+        (bin, args)
     }
 }
 
@@ -221,10 +213,6 @@ fn default_port() -> u16 {
 
 fn default_harness() -> String {
     "agy".to_string()
-}
-
-fn default_auth_method() -> String {
-    "oauth-personal".to_string()
 }
 
 fn default_template_body() -> String {
@@ -344,14 +332,21 @@ pub fn validate_config(config: &GalleyConfig) -> Result<()> {
         }
     }
     if let Some(re) = &config.preview.port_regex {
-        regex::Regex::new(re).with_context(|| format!("invalid preview.port_regex: {re}"))?;
+        let compiled =
+            regex::Regex::new(re).with_context(|| format!("invalid preview.port_regex: {re}"))?;
+        if compiled.captures_len() < 2 {
+            bail!(
+                "preview.port_regex must contain a capture group for the port number, e.g. `localhost:(\\d+)`"
+            );
+        }
     }
     Ok(())
 }
 
 /// Inspect a site repository and synthesize a sensible `galley.toml`.
 pub fn detect_config(root: &Path) -> GalleyConfig {
-    let site_name = root
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let site_name = canonical
         .file_name()
         .and_then(|n| n.to_str())
         .map(title_case_slug)
@@ -371,13 +366,13 @@ pub fn detect_config(root: &Path) -> GalleyConfig {
 
     let content_dir = content_candidates
         .iter()
-        .find(|rel| root.join(rel).is_dir())
+        .find(|rel| canonical.join(rel).is_dir())
         .copied()
         .unwrap_or("src/content/posts")
         .to_string();
 
-    let (format, fields) = infer_frontmatter(&root.join(&content_dir));
-    let (preview_command, default_port, url) = infer_preview(root, &content_dir);
+    let (format, quote_strings, fields) = infer_frontmatter(&canonical.join(&content_dir));
+    let (preview_command, default_port, url) = infer_preview(&canonical, &content_dir);
 
     GalleyConfig {
         site: SiteConfig {
@@ -387,7 +382,11 @@ pub fn detect_config(root: &Path) -> GalleyConfig {
             sort_by: "date".to_string(),
             sort_desc: true,
         },
-        frontmatter: FrontmatterConfig { format, fields },
+        frontmatter: FrontmatterConfig {
+            format,
+            quote_strings,
+            fields,
+        },
         template: TemplateConfig::default(),
         preview: PreviewConfig {
             command: preview_command,
@@ -401,8 +400,9 @@ pub fn detect_config(root: &Path) -> GalleyConfig {
 
 pub fn write_config(path: &Path, config: &GalleyConfig) -> Result<()> {
     let toml_body = toml::to_string_pretty(config).context("Failed to serialize galley.toml")?;
-    let content = format!("# Galley configuration — https://github.com/KayraBulbul/galley\n\n{toml_body}");
-    fs::write(path, content).with_context(|| format!("Failed to write {}", path.display()))?;
+    let content = format!("# Galley configuration\n\n{toml_body}");
+    crate::content::write_file_atomic(path, &content)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(())
 }
 
@@ -420,20 +420,24 @@ fn title_case_slug(s: &str) -> String {
         .join(" ")
 }
 
-fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, Vec<FieldSpec>) {
+fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, QuoteMode, Vec<FieldSpec>) {
     let Ok(entries) = fs::read_dir(content_dir) else {
-        return (FrontmatterFormat::Yaml, default_fields());
+        return (FrontmatterFormat::Yaml, QuoteMode::Auto, default_fields());
     };
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
-        }
+    // Sort paths deterministically so `galley init` is reproducible across runs.
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    paths.sort();
+
+    for path in paths {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let normalized = raw.replace("\r\n", "\n");
+        let normalized = raw.strip_prefix('\u{feff}').unwrap_or(&raw).replace("\r\n", "\n");
         let (format, delim) = if normalized.starts_with("+++\n") {
             (FrontmatterFormat::Toml, "+++")
         } else if normalized.starts_with("---\n") {
@@ -449,11 +453,24 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, Vec<FieldSpec>) 
         let block = &rest[..end_idx];
 
         let mut fields = Vec::new();
-        for line in block.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+        let mut seen = BTreeSet::new();
+        let mut saw_quoted_yaml = false;
+        let mut saw_unquoted_colon_in_yaml = false;
+
+        for raw_line in block.lines() {
+            // Skip indented/nested YAML lines, list items, TOML table headers, comments, and blank lines.
+            if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
                 continue;
             }
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with('[')
+                || line.starts_with('-')
+            {
+                continue;
+            }
+
             let sep = if format == FrontmatterFormat::Toml {
                 '='
             } else {
@@ -463,14 +480,36 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, Vec<FieldSpec>) 
                 continue;
             };
             let key = k.trim().to_string();
-            let val = v.trim();
-            if key == "published" {
+            if key.is_empty() || !seen.insert(key.clone()) {
                 continue;
             }
-            let (kind, default, style) = if key.contains("date") {
+            let val = v.trim();
+            // Skip YAML block scalars (`>` / `|`) and nested object roots (empty value unless known list key)
+            if format == FrontmatterFormat::Yaml
+                && (val == ">" || val == "|" || val == ">-" || val == "|-")
+            {
+                continue;
+            }
+
+            if format == FrontmatterFormat::Yaml && !val.is_empty() {
+                if (val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\''))
+                {
+                    saw_quoted_yaml = true;
+                } else if val.contains(": ") {
+                    saw_unquoted_colon_in_yaml = true;
+                }
+            }
+
+            let is_date_key = matches!(
+                key.as_str(),
+                "date" | "pubDate" | "pub_date" | "published_at" | "created_at" | "updated_at"
+            ) || looks_like_iso_date(val.trim_matches(['"', '\'']));
+
+            let (kind, default, style) = if is_date_key {
                 (FieldKind::Date, Some("today".to_string()), ListStyle::Csv)
-            } else if key == "tags" || key == "categories" {
-                let style = if val.starts_with('[') {
+            } else if key == "tags" || key == "categories" || val.starts_with('[') {
+                let style = if val.starts_with('[') || val.is_empty() {
                     ListStyle::YamlArray
                 } else {
                     ListStyle::Csv
@@ -478,6 +517,9 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, Vec<FieldSpec>) 
                 (FieldKind::List, None, style)
             } else if val == "true" || val == "false" {
                 (FieldKind::Bool, Some(val.to_string()), ListStyle::Csv)
+            } else if val.is_empty() {
+                // Unknown empty root is likely a nested YAML mapping (e.g. `author:`), skip it.
+                continue;
             } else {
                 (FieldKind::String, None, ListStyle::Csv)
             };
@@ -492,11 +534,23 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, Vec<FieldSpec>) 
         }
 
         if !fields.is_empty() {
-            return (format, fields);
+            let quote_mode = if format == FrontmatterFormat::Yaml
+                && saw_unquoted_colon_in_yaml
+                && !saw_quoted_yaml
+            {
+                QuoteMode::Never
+            } else {
+                QuoteMode::Auto
+            };
+            return (format, quote_mode, fields);
         }
     }
 
-    (FrontmatterFormat::Yaml, default_fields())
+    (FrontmatterFormat::Yaml, QuoteMode::Auto, default_fields())
+}
+
+fn looks_like_iso_date(s: &str) -> bool {
+    s.len() == 10 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
 fn infer_preview(root: &Path, content_dir: &str) -> (String, u16, String) {
@@ -551,7 +605,6 @@ fn infer_preview(root: &Path, content_dir: &str) -> (String, u16, String) {
 }
 
 fn detect_route_prefix(root: &Path, content_dir: &str) -> String {
-    // Check App.tsx / App.jsx for a `/devlog/:slug` or `/blog/:slug` route
     for candidate in ["src/App.tsx", "src/App.jsx", "src/routes.tsx"] {
         if let Ok(src) = fs::read_to_string(root.join(candidate)) {
             for prefix in ["devlog", "blog", "posts", "notes", "writing"] {
@@ -592,9 +645,18 @@ mod tests {
     }
 
     #[test]
-    fn validates_duplicate_fields() {
+    fn validates_duplicate_fields_and_port_regex() {
         let mut cfg = detect_config(Path::new("/tmp/nonexistent-site"));
-        cfg.frontmatter.fields.push(cfg.frontmatter.fields[0].clone());
+        cfg.frontmatter
+            .fields
+            .push(cfg.frontmatter.fields[0].clone());
         assert!(validate_config(&cfg).is_err());
+
+        let mut cfg2 = detect_config(Path::new("/tmp/nonexistent-site"));
+        cfg2.preview.port_regex = Some("localhost:\\d+".to_string()); // missing capture group
+        assert!(validate_config(&cfg2).is_err());
+
+        cfg2.preview.port_regex = Some("localhost:(\\d+)".to_string());
+        assert!(validate_config(&cfg2).is_ok());
     }
 }

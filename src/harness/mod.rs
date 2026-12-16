@@ -17,7 +17,6 @@ pub enum HarnessStatus {
 #[derive(Debug, Clone)]
 pub struct PermissionOption {
     pub option_id: String,
-    #[allow(dead_code)]
     pub name: String,
     pub kind: String,
 }
@@ -53,7 +52,7 @@ pub enum HarnessEvent {
     ThoughtChunk(String),
     ToolCall {
         id: String,
-        title: String,
+        title: Option<String>,
         status: String,
     },
     PermissionRequest {

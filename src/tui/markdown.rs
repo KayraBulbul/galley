@@ -6,32 +6,39 @@ use crate::theme::Mocha;
 
 /// Render Markdown into Catppuccin Mocha styled ratatui `Text`.
 pub fn render_markdown(input: &str) -> Text<'static> {
+    // Expand tabs up front because ratatui strips raw control characters like `\t`.
+    let expanded = input.replace('\t', "    ");
+
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_TABLES);
 
-    let parser = Parser::new_ext(input, options);
+    let parser = Parser::new_ext(&expanded, options);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current_spans: Vec<Span<'static>> = Vec::new();
     let mut style_stack: Vec<Style> = vec![Style::default().fg(Mocha::TEXT)];
     let mut list_stack: Vec<Option<u64>> = Vec::new();
-    let mut in_blockquote = false;
+    let mut blockquote_depth: usize = 0;
     let mut in_code_block = false;
     let mut code_buffer = String::new();
     let mut code_lang = String::new();
     let mut active_heading: Option<HeadingLevel> = None;
     let mut link_dest: Option<String> = None;
+    let mut active_image: Option<(String, String)> = None; // (url, alt_buf)
+    let mut in_table_head = false;
+    let mut table_row_cells: Vec<String> = Vec::new();
+    let mut current_cell: Option<String> = None;
 
     let flush_line = |lines: &mut Vec<Line<'static>>,
                       spans: &mut Vec<Span<'static>>,
-                      blockquote: bool| {
+                      bq_depth: usize| {
         if spans.is_empty() {
             return;
         }
         let mut out = Vec::new();
-        if blockquote {
+        for _ in 0..bq_depth {
             out.push(Span::styled("▎ ", Style::default().fg(Mocha::LAVENDER)));
         }
         out.append(spans);
@@ -42,7 +49,7 @@ pub fn render_markdown(input: &str) -> Text<'static> {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
                     if !lines.is_empty() {
                         lines.push(Line::default());
                     }
@@ -63,8 +70,8 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                 }
                 Tag::Paragraph => {}
                 Tag::BlockQuote(_) => {
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
-                    in_blockquote = true;
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
+                    blockquote_depth += 1;
                     style_stack.push(
                         Style::default()
                             .fg(Mocha::SUBTEXT1)
@@ -72,7 +79,7 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                     );
                 }
                 Tag::CodeBlock(kind) => {
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
                     in_code_block = true;
                     code_buffer.clear();
                     code_lang = match kind {
@@ -81,11 +88,11 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                     };
                 }
                 Tag::List(start) => {
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
                     list_stack.push(start);
                 }
                 Tag::Item => {
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
                     let depth = list_stack.len().saturating_sub(1);
                     let indent = "  ".repeat(depth);
                     let bullet = match list_stack.last_mut() {
@@ -97,6 +104,19 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                         _ => format!("{indent}• "),
                     };
                     current_spans.push(Span::styled(bullet, Style::default().fg(Mocha::MAUVE)));
+                }
+                Tag::Table(_) => {
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
+                }
+                Tag::TableHead => {
+                    in_table_head = true;
+                    table_row_cells.clear();
+                }
+                Tag::TableRow => {
+                    table_row_cells.clear();
+                }
+                Tag::TableCell => {
+                    current_cell = Some(String::new());
                 }
                 Tag::Emphasis => {
                     let next = top_style(&style_stack).add_modifier(Modifier::ITALIC);
@@ -122,17 +142,14 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                     style_stack.push(next);
                 }
                 Tag::Image { dest_url, .. } => {
-                    current_spans.push(Span::styled(
-                        format!("[image: {dest_url}]"),
-                        Style::default().fg(Mocha::PINK),
-                    ));
+                    active_image = Some((dest_url.to_string(), String::new()));
                 }
                 _ => {}
             },
             Event::End(tag_end) => match tag_end {
                 TagEnd::Heading(_) => {
                     style_stack.pop();
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
                     if matches!(active_heading, Some(HeadingLevel::H1 | HeadingLevel::H2)) {
                         let rule_color = if active_heading == Some(HeadingLevel::H1) {
                             Mocha::MAUVE
@@ -148,16 +165,18 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                     lines.push(Line::default());
                 }
                 TagEnd::Paragraph => {
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
                     if list_stack.is_empty() {
                         lines.push(Line::default());
                     }
                 }
                 TagEnd::BlockQuote(_) => {
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
-                    in_blockquote = false;
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
+                    blockquote_depth = blockquote_depth.saturating_sub(1);
                     style_stack.pop();
-                    lines.push(Line::default());
+                    if blockquote_depth == 0 {
+                        lines.push(Line::default());
+                    }
                 }
                 TagEnd::CodeBlock => {
                     in_code_block = false;
@@ -186,14 +205,37 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                     lines.push(Line::default());
                 }
                 TagEnd::List(_) => {
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
                     list_stack.pop();
                     if list_stack.is_empty() {
                         lines.push(Line::default());
                     }
                 }
                 TagEnd::Item => {
-                    flush_line(&mut lines, &mut current_spans, in_blockquote);
+                    flush_line(&mut lines, &mut current_spans, blockquote_depth);
+                }
+                TagEnd::TableCell => {
+                    if let Some(cell) = current_cell.take() {
+                        table_row_cells.push(cell.trim().to_string());
+                    }
+                }
+                TagEnd::TableHead => {
+                    lines.push(render_table_row(&table_row_cells, true));
+                    lines.push(Line::from(Span::styled(
+                        "─".repeat(table_row_cells.len().max(1) * 16),
+                        Style::default().fg(Mocha::SURFACE2),
+                    )));
+                    table_row_cells.clear();
+                    in_table_head = false;
+                }
+                TagEnd::TableRow => {
+                    if !in_table_head {
+                        lines.push(render_table_row(&table_row_cells, false));
+                        table_row_cells.clear();
+                    }
+                }
+                TagEnd::Table => {
+                    lines.push(Line::default());
                 }
                 TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                     style_stack.pop();
@@ -207,33 +249,64 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                         ));
                     }
                 }
+                TagEnd::Image => {
+                    if let Some((url, alt)) = active_image.take() {
+                        let label = if alt.trim().is_empty() {
+                            format!("[image: {url}]")
+                        } else {
+                            format!("[image: {} ({url})]", alt.trim())
+                        };
+                        current_spans.push(Span::styled(label, Style::default().fg(Mocha::PINK)));
+                    }
+                }
                 _ => {}
             },
             Event::Text(text) => {
-                if in_code_block {
+                if let Some((_, alt_buf)) = active_image.as_mut() {
+                    alt_buf.push_str(&text);
+                } else if let Some(cell) = current_cell.as_mut() {
+                    cell.push_str(&text);
+                } else if in_code_block {
                     code_buffer.push_str(&text);
                 } else {
                     current_spans.push(Span::styled(text.to_string(), top_style(&style_stack)));
                 }
             }
             Event::Code(code) => {
-                current_spans.push(Span::styled(
-                    format!(" {code} "),
-                    Style::default().fg(Mocha::PEACH).bg(Mocha::SURFACE0),
-                ));
+                if let Some((_, alt_buf)) = active_image.as_mut() {
+                    alt_buf.push_str(&code);
+                } else if let Some(cell) = current_cell.as_mut() {
+                    cell.push_str(&code);
+                } else {
+                    current_spans.push(Span::styled(
+                        format!(" {code} "),
+                        Style::default().fg(Mocha::PEACH).bg(Mocha::SURFACE0),
+                    ));
+                }
+            }
+            Event::Html(html) | Event::InlineHtml(html) => {
+                let clean = html.trim();
+                if !clean.is_empty() {
+                    current_spans.push(Span::styled(
+                        clean.to_string(),
+                        Style::default().fg(Mocha::OVERLAY1),
+                    ));
+                }
             }
             Event::SoftBreak => {
                 if in_code_block {
                     code_buffer.push('\n');
+                } else if let Some(cell) = current_cell.as_mut() {
+                    cell.push(' ');
                 } else {
                     current_spans.push(Span::raw(" "));
                 }
             }
             Event::HardBreak => {
-                flush_line(&mut lines, &mut current_spans, in_blockquote);
+                flush_line(&mut lines, &mut current_spans, blockquote_depth);
             }
             Event::Rule => {
-                flush_line(&mut lines, &mut current_spans, in_blockquote);
+                flush_line(&mut lines, &mut current_spans, blockquote_depth);
                 lines.push(Line::from(Span::styled(
                     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
                     Style::default().fg(Mocha::SURFACE2),
@@ -246,14 +319,35 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                 } else {
                     ("[ ] ", Mocha::OVERLAY1)
                 };
-                current_spans.push(Span::styled(marker.to_string(), Style::default().fg(color)));
+                current_spans.push(Span::styled(
+                    marker.to_string(),
+                    Style::default().fg(color),
+                ));
             }
             _ => {}
         }
     }
 
-    flush_line(&mut lines, &mut current_spans, in_blockquote);
+    flush_line(&mut lines, &mut current_spans, blockquote_depth);
     Text::from(lines)
+}
+
+fn render_table_row(cells: &[String], is_header: bool) -> Line<'static> {
+    let style = if is_header {
+        Style::default()
+            .fg(Mocha::LAVENDER)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Mocha::TEXT)
+    };
+    let mut spans = Vec::new();
+    for (idx, cell) in cells.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" │ ", Style::default().fg(Mocha::SURFACE2)));
+        }
+        spans.push(Span::styled(format!("{cell:<14}"), style));
+    }
+    Line::from(spans)
 }
 
 fn top_style(stack: &[Style]) -> Style {
@@ -268,9 +362,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_headings_lists_and_code_blocks() {
-        let md = "# Title\n\nSome **bold** and `code`.\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n";
+    fn renders_headings_lists_code_tables_and_images() {
+        let md = "# Title\n\nSome **bold** and `code`.\n\n![alt text](/img.png)\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n> outer\n>> inner\n\n```rust\n\tfn main() {}\n```\n";
         let text = render_markdown(md);
-        assert!(text.lines.len() >= 8);
+        let joined: String = text
+            .lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("[image: alt text (/img.png)]"));
+        assert!(joined.contains("    fn main() {}"));
+        assert!(joined.contains("▎ ▎ "));
+        assert!(joined.contains("│"));
     }
 }

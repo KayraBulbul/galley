@@ -1,3 +1,8 @@
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use chrono::NaiveDate;
+
 use crate::config::{FieldKind, FieldSpec, GalleyConfig};
 use crate::content::{FieldValue, Post, default_field_value, parse_csv_list, slugify};
 
@@ -21,6 +26,9 @@ pub struct PostForm {
     /// Custom slug override for new posts; when `slug_touched == false`, tracks `title`.
     pub slug: String,
     pub slug_touched: bool,
+    /// For `EditMetadata`: target file path and mtime captured when the form opened (prevents concurrent clobber).
+    pub target_path: Option<PathBuf>,
+    pub loaded_mtime: Option<SystemTime>,
     /// Focused index: `0..fields.len()` are schema fields; for NewPost, `fields.len()` is the slug field.
     pub focused: usize,
     pub error: Option<String>,
@@ -52,6 +60,8 @@ impl PostForm {
             fields,
             slug: String::new(),
             slug_touched: false,
+            target_path: None,
+            loaded_mtime: None,
             focused: 0,
             error: None,
         }
@@ -68,7 +78,7 @@ impl PostForm {
                     .iter()
                     .find(|(k, _)| k == &spec.name)
                     .map(|(_, v)| v.clone())
-                    .unwrap_or_else(|| default_field_value(spec));
+                    .unwrap_or_else(|| crate::content::empty_field_value(spec.kind));
                 let bool_val = matches!(val, FieldValue::Bool(true));
                 FormField {
                     spec: spec.clone(),
@@ -83,6 +93,8 @@ impl PostForm {
             fields,
             slug: post.slug.clone(),
             slug_touched: true,
+            target_path: Some(post.path.clone()),
+            loaded_mtime: post.modified,
             focused: 0,
             error: None,
         }
@@ -105,6 +117,18 @@ impl PostForm {
             .is_some_and(|f| f.spec.kind == FieldKind::List)
     }
 
+    /// True only when the user has typed a non-empty tag fragment after the last comma.
+    pub fn has_active_tag_fragment(&self) -> bool {
+        let Some(field) = self.fields.get(self.focused) else {
+            return false;
+        };
+        if field.spec.kind != FieldKind::List {
+            return false;
+        }
+        let fragment = field.value.rsplit(',').next().unwrap_or("").trim();
+        !fragment.is_empty()
+    }
+
     pub fn next_field(&mut self) {
         let count = self.total_inputs();
         if count > 0 {
@@ -119,10 +143,21 @@ impl PostForm {
         }
     }
 
+    pub fn push_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch == '\n' || ch == '\r' {
+                self.push_char(' ');
+            } else {
+                self.push_char(ch);
+            }
+        }
+    }
+
     pub fn push_char(&mut self, c: char) {
         self.error = None;
         if self.is_on_slug() {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            // Keep accepted characters consistent with `slugify` (ASCII alphanumeric + '-')
+            if c.is_ascii_alphanumeric() || c == '-' {
                 self.slug.push(c.to_ascii_lowercase());
                 self.slug_touched = true;
             }
@@ -194,9 +229,10 @@ impl PostForm {
             .map(|(tag, _)| tag)
             .filter(|tag| {
                 let lower = tag.to_lowercase();
-                // Don't suggest already-complete tags unless it's the fragment being typed
-                let already_selected = existing.iter().any(|e| e == &lower) && lower != current_fragment;
-                !already_selected && (current_fragment.is_empty() || lower.starts_with(&current_fragment))
+                let already_selected =
+                    existing.iter().any(|e| e == &lower) && lower != current_fragment;
+                !already_selected
+                    && (current_fragment.is_empty() || lower.starts_with(&current_fragment))
             })
             .take(6)
             .cloned()
@@ -226,10 +262,37 @@ impl PostForm {
 
     pub fn validate(&mut self) -> Result<(), String> {
         for field in &self.fields {
-            if field.spec.required && field.value.trim().is_empty() {
-                let msg = format!("'{}' is required", field.spec.name);
-                self.error = Some(msg.clone());
-                return Err(msg);
+            match field.spec.kind {
+                FieldKind::List => {
+                    if field.spec.required && parse_csv_list(&field.value).is_empty() {
+                        let msg = format!("'{}' requires at least one item", field.spec.name);
+                        self.error = Some(msg.clone());
+                        return Err(msg);
+                    }
+                }
+                FieldKind::Date => {
+                    let trimmed = field.value.trim();
+                    if field.spec.required && trimmed.is_empty() {
+                        let msg = format!("'{}' is required", field.spec.name);
+                        self.error = Some(msg.clone());
+                        return Err(msg);
+                    }
+                    if !trimmed.is_empty()
+                        && NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_err()
+                    {
+                        let msg = format!("'{}' must be YYYY-MM-DD", field.spec.name);
+                        self.error = Some(msg.clone());
+                        return Err(msg);
+                    }
+                }
+                FieldKind::String => {
+                    if field.spec.required && field.value.trim().is_empty() {
+                        let msg = format!("'{}' is required", field.spec.name);
+                        self.error = Some(msg.clone());
+                        return Err(msg);
+                    }
+                }
+                FieldKind::Bool => {}
             }
         }
         Ok(())
@@ -240,7 +303,9 @@ impl PostForm {
             .iter()
             .map(|f| {
                 let val = match f.spec.kind {
-                    FieldKind::String | FieldKind::Date => FieldValue::Text(f.value.trim().to_string()),
+                    FieldKind::String | FieldKind::Date => {
+                        FieldValue::Text(f.value.trim().to_string())
+                    }
                     FieldKind::Bool => FieldValue::Bool(f.bool_val),
                     FieldKind::List => FieldValue::List(parse_csv_list(&f.value)),
                 };
@@ -261,5 +326,41 @@ impl PostForm {
                 .unwrap_or("new-post");
             slugify(title)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use crate::config::detect_config;
+
+    #[test]
+    fn validates_date_format_and_empty_required_lists() {
+        let mut cfg = detect_config(Path::new("/tmp/none"));
+        cfg.frontmatter.fields[3].required = true; // tags
+        let mut form = PostForm::new_post(&cfg);
+        form.fields[0].value = "Hello".into();
+        form.fields[1].value = "not-a-date".into();
+        assert!(form.validate().is_err());
+
+        form.fields[1].value = "2026-12-16".into();
+        form.fields[3].value = " ,  ".into();
+        assert!(form.validate().is_err());
+
+        form.fields[3].value = "rust".into();
+        assert!(form.validate().is_ok());
+    }
+
+    #[test]
+    fn tab_fragment_check_allows_leaving_empty_tags() {
+        let cfg = detect_config(Path::new("/tmp/none"));
+        let mut form = PostForm::new_post(&cfg);
+        form.focused = 3; // tags
+        assert!(!form.has_active_tag_fragment());
+        form.fields[3].value = "rust, ".into();
+        assert!(!form.has_active_tag_fragment());
+        form.fields[3].value = "rust, ra".into();
+        assert!(form.has_active_tag_fragment());
     }
 }
