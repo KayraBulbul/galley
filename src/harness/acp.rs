@@ -5,18 +5,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 
-use crate::config::AiConfig;
+use crate::config::ResolvedProvider;
 use crate::harness::{
-    HarnessCommand, HarnessEvent, HarnessStatus, PermissionOption, PostContext,
+    HarnessCommand, HarnessEvent, HarnessStatus, MAX_HARNESS_STDERR_LINE, MAX_HARNESS_STDOUT_LINE,
+    PermissionOption, PostContext, build_contextual_prompt, read_capped_line,
 };
 use crate::preview::{process_group_alive, signal_process_group};
-
-const MAX_ACP_STDOUT_LINE: usize = 8 * 1024 * 1024; // 8 MiB safety cap
-const MAX_ACP_STDERR_LINE: usize = 16 * 1024; // 16 KiB safety cap
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActorState {
@@ -90,26 +88,6 @@ impl Drop for AcpProcess {
     }
 }
 
-pub struct AcpHandle {
-    pub tx: mpsc::UnboundedSender<HarnessCommand>,
-}
-
-impl AcpHandle {
-    pub fn spawn(
-        cwd: PathBuf,
-        ai_config: AiConfig,
-        event_tx: mpsc::UnboundedSender<HarnessEvent>,
-    ) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_acp_actor(cwd, ai_config, cmd_rx, event_tx));
-        Self { tx: cmd_tx }
-    }
-
-    pub fn send(&self, cmd: HarnessCommand) {
-        let _ = self.tx.send(cmd);
-    }
-}
-
 enum StdoutMsg {
     Line(u64, String),
     Eof(u64),
@@ -118,7 +96,7 @@ enum StdoutMsg {
 
 struct Actor {
     cwd: PathBuf,
-    ai_config: AiConfig,
+    provider: ResolvedProvider,
     event_tx: mpsc::UnboundedSender<HarnessEvent>,
     stdout_tx: mpsc::UnboundedSender<StdoutMsg>,
     stderr_tx: mpsc::UnboundedSender<String>,
@@ -129,7 +107,7 @@ struct Actor {
     next_id: u64,
     pending: HashMap<u64, PendingRequest>,
     agent_name: String,
-    offered_auth_methods: Vec<String>,
+    offered_auth_methods: Vec<(String, Option<String>)>,
     session_id: Option<String>,
     /// `None` means the newly created session is unbound and ready to bind to the first post prompted.
     active_slug: Option<String>,
@@ -142,15 +120,15 @@ struct Actor {
 impl Actor {
     fn new(
         cwd: PathBuf,
-        ai_config: AiConfig,
+        provider: ResolvedProvider,
         event_tx: mpsc::UnboundedSender<HarnessEvent>,
         stdout_tx: mpsc::UnboundedSender<StdoutMsg>,
         stderr_tx: mpsc::UnboundedSender<String>,
     ) -> Self {
-        let agent_name = ai_config.harness.clone();
+        let agent_name = provider.display_name.clone();
         Self {
             cwd,
-            ai_config,
+            provider,
             event_tx,
             stdout_tx,
             stderr_tx,
@@ -226,7 +204,7 @@ impl Actor {
 
         match spawn_acp_process(
             &self.cwd,
-            &self.ai_config,
+            &self.provider,
             conn_gen,
             self.stdout_tx.clone(),
             self.stderr_tx.clone(),
@@ -562,7 +540,7 @@ impl Actor {
                 })
                 .unwrap_or_default();
 
-            if self.ai_config.auto_approve
+            if self.provider.auto_approve
                 && let Some(chosen) = pick_allow_option(&options, false)
             {
                 if let Some(proc) = self.process.as_mut() {
@@ -681,7 +659,14 @@ impl Actor {
                     .and_then(|v| v.as_array())
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(String::from))
+                            .filter_map(|m| {
+                                let id = m.get("id")?.as_str()?.to_string();
+                                let desc = m
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from);
+                                Some((id, desc))
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -742,17 +727,23 @@ impl Actor {
     }
 
     fn select_auth_method(&self) -> Option<String> {
-        if let Some(pref) = &self.ai_config.auth_method
+        if let Some(pref) = &self.provider.auth_method
             && (self.offered_auth_methods.is_empty()
-                || self.offered_auth_methods.iter().any(|m| m == pref))
+                || self.offered_auth_methods.iter().any(|(m, _)| m == pref))
         {
             return Some(pref.clone());
         }
-        self.offered_auth_methods.first().cloned()
+        self.offered_auth_methods.first().map(|(id, _)| id.clone())
     }
 
     fn format_auth_hint(&self, server_message: &str) -> String {
-        let (bin, _) = self.ai_config.resolved_command();
+        if let Some((_, Some(desc))) = self.offered_auth_methods.first()
+            && !desc.trim().is_empty()
+            && self.provider.command != "agy"
+        {
+            return format!("{server_message}\n{desc}, then press F5 to reconnect.");
+        }
+        let bin = &self.provider.command;
         if bin == "agy" {
             format!(
                 "{server_message}\nRun `agy acp --login` in your terminal, then press F5 to reconnect."
@@ -765,15 +756,15 @@ impl Actor {
     }
 }
 
-async fn run_acp_actor(
+pub async fn run_acp_actor(
     cwd: PathBuf,
-    ai_config: AiConfig,
+    provider: ResolvedProvider,
     mut cmd_rx: mpsc::UnboundedReceiver<HarnessCommand>,
     event_tx: mpsc::UnboundedSender<HarnessEvent>,
 ) {
     let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<StdoutMsg>();
     let (stderr_tx, mut stderr_rx) = mpsc::unbounded_channel::<String>();
-    let mut actor = Actor::new(cwd, ai_config, event_tx, stdout_tx, stderr_tx);
+    let mut actor = Actor::new(cwd, provider, event_tx, stdout_tx, stderr_tx);
     let mut watchdog = tokio::time::interval(Duration::from_millis(250));
 
     loop {
@@ -849,14 +840,15 @@ async fn run_acp_actor(
 
 fn spawn_acp_process(
     cwd: &Path,
-    ai_config: &AiConfig,
+    provider: &ResolvedProvider,
     conn_gen: u64,
     stdout_tx: mpsc::UnboundedSender<StdoutMsg>,
     stderr_tx: mpsc::UnboundedSender<String>,
 ) -> Result<AcpProcess> {
-    let (program, args) = ai_config.resolved_command();
-    let mut cmd = Command::new(&program);
-    cmd.args(&args)
+    let program = &provider.command;
+    let args = &provider.args;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -885,7 +877,7 @@ fn spawn_acp_process(
         let mut buf = Vec::with_capacity(4096);
         loop {
             buf.clear();
-            match read_capped_line(&mut reader, &mut buf, MAX_ACP_STDOUT_LINE).await {
+            match read_capped_line(&mut reader, &mut buf, MAX_HARNESS_STDOUT_LINE).await {
                 Ok(0) => {
                     let _ = stdout_tx.send(StdoutMsg::Eof(conn_gen));
                     break;
@@ -910,7 +902,7 @@ fn spawn_acp_process(
             let mut buf = Vec::with_capacity(512);
             loop {
                 buf.clear();
-                match read_capped_line(&mut reader, &mut buf, MAX_ACP_STDERR_LINE).await {
+                match read_capped_line(&mut reader, &mut buf, MAX_HARNESS_STDERR_LINE).await {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let line = String::from_utf8_lossy(&buf)
@@ -928,35 +920,6 @@ fn spawn_acp_process(
         pgid,
         stdin: BufWriter::new(stdin),
     })
-}
-
-async fn read_capped_line<R: AsyncBufReadExt + Unpin>(
-    reader: &mut R,
-    buf: &mut Vec<u8>,
-    max_bytes: usize,
-) -> std::io::Result<usize> {
-    let mut total = 0usize;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(total);
-        }
-        let newline_pos = available.iter().position(|&b| b == b'\n');
-        let consume = match newline_pos {
-            Some(pos) => pos + 1,
-            None => available.len(),
-        };
-        if buf.len() < max_bytes {
-            let remaining = max_bytes - buf.len();
-            let to_copy = consume.min(remaining);
-            buf.extend_from_slice(&available[..to_copy]);
-        }
-        total += consume;
-        reader.consume(consume);
-        if newline_pos.is_some() {
-            return Ok(total);
-        }
-    }
 }
 
 fn build_initialize_request(id: u64) -> Value {
@@ -1035,32 +998,6 @@ pub fn build_permission_response(request_id: Value, option_id: Option<String>) -
     })
 }
 
-fn build_contextual_prompt(user_prompt: &str, ctx: &PostContext) -> String {
-    let mut preamble = format!(
-        "[Galley Publishing Studio Context]\n\
-         You are assisting the author inside Galley while editing the markdown post at:\n\
-         - File: {}\n\
-         - Slug: {}\n\
-         - Frontmatter schema:\n{}\n\
-         Guidelines:\n\
-         - Preserve the author's authentic voice unless asked to change tone.\n\
-         - When asked to edit, restructure, fix grammar, or fill in frontmatter (description/tags), edit the file directly and reply with a concise summary of what you changed.\n\
-         - When asked for ideas, critique, or feedback only, reply concisely without modifying the file.\n\
-         - Keep frontmatter strictly valid according to the schema above.\n",
-        ctx.path.display(),
-        ctx.slug,
-        ctx.frontmatter_schema,
-    );
-
-    if let Some(extra) = &ctx.custom_instructions
-        && !extra.trim().is_empty()
-    {
-        preamble.push_str(&format!("- Author instructions: {}\n", extra.trim()));
-    }
-
-    format!("{preamble}\n[Author request]\n{user_prompt}")
-}
-
 pub fn pick_allow_option(options: &[PermissionOption], always: bool) -> Option<String> {
     let target_kind = if always { "allow_always" } else { "allow_once" };
     if let Some(exact) = options.iter().find(|o| o.kind == target_kind) {
@@ -1109,6 +1046,16 @@ pub fn pick_reject_option(options: &[PermissionOption]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AiConfig;
+    use crate::harness::HarnessHandle;
+
+    fn spawn_mock_acp(
+        ai_cfg: AiConfig,
+    ) -> (HarnessHandle, mpsc::UnboundedReceiver<(u64, HarnessEvent)>) {
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let handle = HarnessHandle::spawn(PathBuf::from("/tmp"), ai_cfg.active_provider(), 1, ev_tx);
+        (handle, ev_rx)
+    }
 
     #[test]
     fn builds_valid_acp_permission_responses() {
@@ -1170,12 +1117,11 @@ for line in sys.stdin:
             args: Some(vec!["-u".into(), "-c".into(), script.into()]),
             ..Default::default()
         };
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-        let handle = AcpHandle::spawn(PathBuf::from("/tmp"), ai_cfg, ev_tx);
+        let (handle, mut ev_rx) = spawn_mock_acp(ai_cfg);
         handle.send(HarnessCommand::Connect);
 
         let mut saw_error = false;
-        while let Ok(Some(ev)) =
+        while let Ok(Some((_, ev))) =
             tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
         {
             if matches!(ev, HarnessEvent::Status(HarnessStatus::Error(_))) {
@@ -1228,12 +1174,11 @@ for line in sys.stdin:
             auto_approve: true, // even with auto_approve, stale s1 permission MUST be cancelled!
             ..Default::default()
         };
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-        let handle = AcpHandle::spawn(PathBuf::from("/tmp"), ai_cfg, ev_tx);
+        let (handle, mut ev_rx) = spawn_mock_acp(ai_cfg);
         handle.send(HarnessCommand::Connect);
 
         // Wait for initial Ready (s1)
-        while let Ok(Some(ev)) =
+        while let Ok(Some((_, ev))) =
             tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
         {
             if matches!(ev, HarnessEvent::Status(HarnessStatus::Ready { .. })) {
@@ -1246,7 +1191,7 @@ for line in sys.stdin:
         let mut saw_ready_2 = false;
         let mut leaked_text = false;
         let mut leaked_perm = false;
-        while let Ok(Some(ev)) =
+        while let Ok(Some((_, ev))) =
             tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
         {
             match ev {
@@ -1346,12 +1291,11 @@ for line in sys.stdin:
             ..Default::default()
         };
 
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-        let handle = AcpHandle::spawn(PathBuf::from("/tmp"), ai_cfg, ev_tx);
+        let (handle, mut ev_rx) = spawn_mock_acp(ai_cfg);
         handle.send(HarnessCommand::Connect);
 
         let mut ready = false;
-        while let Ok(Some(ev)) =
+        while let Ok(Some((_, ev))) =
             tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
         {
             if matches!(ev, HarnessEvent::Status(HarnessStatus::Ready { .. })) {
@@ -1374,7 +1318,7 @@ for line in sys.stdin:
         let mut received_text = String::new();
         let mut saw_perm = false;
         let mut completed = false;
-        while let Ok(Some(ev)) =
+        while let Ok(Some((_, ev))) =
             tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
         {
             match ev {

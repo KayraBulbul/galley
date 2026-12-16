@@ -18,9 +18,10 @@ use crate::content::{
     Post, collect_all_tags, load_all_posts, load_post_with_slug, render_template, save_edited_post,
     save_new_post, sort_posts, trash_post, unique_slug, write_file_atomic,
 };
-use crate::harness::acp::{AcpHandle, pick_allow_option, pick_reject_option};
+use crate::harness::acp::{pick_allow_option, pick_reject_option};
 use crate::harness::{
-    HarnessCommand, HarnessEvent, HarnessStatus, PermissionOption, PostContext,
+    HarnessCommand, HarnessEvent, HarnessHandle, HarnessStatus, PermissionOption, PostContext,
+    TaggedHarnessEvent,
 };
 use crate::preview::{PreviewEvent, PreviewServer, PreviewStatus, open_in_browser};
 use crate::tui::editor::{EditorAction, InlineEditor};
@@ -150,9 +151,10 @@ pub struct App {
     pub preview_tx: mpsc::UnboundedSender<PreviewEvent>,
     pub pending_browser_open: Option<(String, Instant)>,
 
-    // AI Chat (ACP)
+    // AI Chat (multi-provider harness)
     pub chat_open: bool,
-    pub harness: AcpHandle,
+    pub harness: HarnessHandle,
+    pub harness_tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
     pub harness_status: HarnessStatus,
     pub last_agent_name: String,
     pub chat_messages: Vec<ChatMessage>,
@@ -181,16 +183,18 @@ impl App {
     pub fn new(
         project: LoadedProject,
         preview_tx: mpsc::UnboundedSender<PreviewEvent>,
-        harness_tx: mpsc::UnboundedSender<HarnessEvent>,
+        harness_tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
     ) -> Result<Self> {
         let (posts, warnings) = load_all_posts(&project.content_path(), &project.config)?;
         let all_tags = collect_all_tags(&posts);
         let filtered_indices: Vec<usize> = (0..posts.len()).collect();
-        let last_agent_name = project.config.ai.harness.clone();
-        let harness = AcpHandle::spawn(
+        let active_provider = project.config.ai.active_provider();
+        let last_agent_name = active_provider.display_name.clone();
+        let harness = HarnessHandle::spawn(
             project.root.clone(),
-            project.config.ai.clone(),
-            harness_tx,
+            active_provider,
+            1,
+            harness_tx.clone(),
         );
 
         let mut list_state = ListState::default();
@@ -225,6 +229,7 @@ impl App {
             pending_browser_open: None,
             chat_open: false,
             harness,
+            harness_tx,
             harness_status: HarnessStatus::Disconnected,
             last_agent_name,
             chat_messages: Vec::new(),
@@ -453,7 +458,11 @@ impl App {
         }
     }
 
-    pub fn on_harness_event(&mut self, event: HarnessEvent) {
+    pub fn on_harness_event(&mut self, tagged: TaggedHarnessEvent) {
+        let (gen_id, event) = tagged;
+        if gen_id != self.harness.generation {
+            return;
+        }
         match event {
             HarnessEvent::Status(status) => {
                 match &status {
