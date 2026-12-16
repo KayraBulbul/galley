@@ -9,21 +9,24 @@ pub struct InlineEditor {
     pub target_slug: String,
     pub target_path: PathBuf,
     pub loaded_mtime: Option<SystemTime>,
+    pub use_crlf: bool,
     pub lines: Vec<String>,
     /// Current line index (`0..lines.len()`).
     pub row: usize,
     /// Current character (not byte) offset within `lines[row]`.
     pub col: usize,
     pub scroll: u16,
-    /// Set true on keyboard movement/editing so viewport follows cursor; cleared on mouse scroll so mouse panning sticks.
+    /// True after keyboard movement/editing so viewport follows cursor; false after mouse wheel panning.
     pub follow_cursor: bool,
     pub dirty: bool,
+    pub save_conflict: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorAction {
     None,
     Save,
+    ForceSave,
     Cancel,
 }
 
@@ -34,7 +37,11 @@ impl InlineEditor {
         loaded_mtime: Option<SystemTime>,
         content: &str,
     ) -> Self {
-        let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+        let use_crlf = content.contains("\r\n");
+        let normalized = content.replace("\r\n", "\n");
+        // Strip at most ONE final newline so trailing blank lines round-trip identically
+        let stripped = normalized.strip_suffix('\n').unwrap_or(&normalized);
+        let mut lines: Vec<String> = stripped.split('\n').map(|l| l.to_string()).collect();
         if lines.is_empty() {
             lines.push(String::new());
         }
@@ -42,20 +49,21 @@ impl InlineEditor {
             target_slug: slug,
             target_path: path,
             loaded_mtime,
+            use_crlf,
             lines,
             row: 0,
             col: 0,
             scroll: 0,
             follow_cursor: true,
             dirty: false,
+            save_conflict: false,
         }
     }
 
     pub fn text(&self) -> String {
-        let mut out = self.lines.join("\n");
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
+        let sep = if self.use_crlf { "\r\n" } else { "\n" };
+        let mut out = self.lines.join(sep);
+        out.push_str(sep);
         out
     }
 
@@ -63,6 +71,7 @@ impl InlineEditor {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('s') => return EditorAction::Save,
+                KeyCode::Char('f') if self.save_conflict => return EditorAction::ForceSave,
                 KeyCode::Char('a') => {
                     self.col = 0;
                     self.follow_cursor = true;
@@ -92,7 +101,7 @@ impl InlineEditor {
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete_char(),
             KeyCode::Tab => self.insert_str("  "),
-            KeyCode::Char(c) => self.insert_char(c),
+            KeyCode::Char(c) if !c.is_control() => self.insert_char(c),
             _ => {}
         }
 
@@ -100,15 +109,28 @@ impl InlineEditor {
     }
 
     pub fn insert_paste(&mut self, text: &str) {
+        // Strip C0 control chars except `\t` and `\n` so escape sequences / NUL never pollute posts
+        let sanitized: String = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+            .collect();
+        if sanitized.is_empty() {
+            return;
+        }
         self.follow_cursor = true;
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut parts = normalized.split('\n');
-        if let Some(first) = parts.next() {
+        let mut parts = sanitized.split('\n');
+        if let Some(first) = parts.next()
+            && !first.is_empty()
+        {
             self.insert_str(first);
         }
         for part in parts {
             self.insert_newline();
-            self.insert_str(part);
+            if !part.is_empty() {
+                self.insert_str(part);
+            }
         }
     }
 
@@ -179,6 +201,9 @@ impl InlineEditor {
     }
 
     fn insert_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
         let byte_idx = Self::byte_index_at_col(&self.lines[self.row], self.col);
         self.lines[self.row].insert_str(byte_idx, s);
         self.col += s.chars().count();
@@ -230,14 +255,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preserves_crlf_trailing_blank_lines_and_strips_control_chars_on_paste() {
+        let mut ed = InlineEditor::open(
+            "demo".into(),
+            PathBuf::from("demo.md"),
+            None,
+            "a\r\n\r\n",
+        );
+        assert_eq!(ed.text(), "a\r\n\r\n");
+        assert!(!ed.dirty);
+
+        // Empty paste must not mark dirty
+        ed.insert_paste("");
+        assert!(!ed.dirty);
+
+        // Escape/NUL control chars must be stripped from paste
+        ed.insert_paste("x\x00y\x1b[31mz");
+        assert!(ed.dirty);
+        assert!(!ed.lines[0].contains('\x00'));
+        assert!(!ed.lines[0].contains('\x1b'));
+    }
+
+    #[test]
     fn edits_utf8_and_multiline_cleanly() {
         let mut ed = InlineEditor::open(
             "demo".into(),
             PathBuf::from("demo.md"),
             None,
-            "Hello café\nWorld",
+            "Hello café\nWorld\n",
         );
-        ed.col = 10; // end of "Hello café"
+        ed.col = 10;
         ed.insert_char('!');
         assert_eq!(ed.lines[0], "Hello café!");
         ed.insert_newline();

@@ -4,10 +4,10 @@ use ratatui::text::{Line, Span, Text};
 
 use crate::theme::Mocha;
 
-/// Render Markdown into Catppuccin Mocha styled ratatui `Text`.
-pub fn render_markdown(input: &str) -> Text<'static> {
-    // Expand tabs up front because ratatui strips raw control characters like `\t`.
+/// Render Markdown into Catppuccin Mocha styled ratatui `Text`, sized to `max_width` so rules & borders never overflow.
+pub fn render_markdown(input: &str, max_width: u16) -> Text<'static> {
     let expanded = input.replace('\t', "    ");
+    let avail = max_width.saturating_sub(2).max(12) as usize;
 
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -26,7 +26,7 @@ pub fn render_markdown(input: &str) -> Text<'static> {
     let mut code_lang = String::new();
     let mut active_heading: Option<HeadingLevel> = None;
     let mut link_dest: Option<String> = None;
-    let mut active_image: Option<(String, String)> = None; // (url, alt_buf)
+    let mut active_image: Option<(String, String)> = None;
     let mut in_table_head = false;
     let mut table_row_cells: Vec<String> = Vec::new();
     let mut current_cell: Option<String> = None;
@@ -156,8 +156,9 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                         } else {
                             Mocha::SURFACE1
                         };
+                        let rule_len = avail.min(48);
                         lines.push(Line::from(Span::styled(
-                            "─".repeat(48),
+                            "─".repeat(rule_len),
                             Style::default().fg(rule_color),
                         )));
                     }
@@ -180,11 +181,15 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                 }
                 TagEnd::CodeBlock => {
                     in_code_block = false;
-                    let header = if code_lang.is_empty() {
-                        "┌─ code ─────────────────────────────".to_string()
+                    let box_w = avail.min(44);
+                    let label = if code_lang.is_empty() {
+                        "code"
                     } else {
-                        format!("┌─ {code_lang} ─────────────────────────────")
+                        code_lang.as_str()
                     };
+                    let prefix = format!("┌─ {label} ");
+                    let fill = box_w.saturating_sub(prefix.chars().count());
+                    let header = format!("{prefix}{}", "─".repeat(fill));
                     lines.push(Line::from(Span::styled(
                         header,
                         Style::default().fg(Mocha::SAPPHIRE),
@@ -199,7 +204,7 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                         ]));
                     }
                     lines.push(Line::from(Span::styled(
-                        "└────────────────────────────────────",
+                        format!("└{}", "─".repeat(box_w.saturating_sub(1))),
                         Style::default().fg(Mocha::SURFACE2),
                     )));
                     lines.push(Line::default());
@@ -220,9 +225,11 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                     }
                 }
                 TagEnd::TableHead => {
-                    lines.push(render_table_row(&table_row_cells, true));
+                    let cols = table_row_cells.len().max(1);
+                    let col_w = (avail.saturating_sub((cols - 1) * 3) / cols).clamp(6, 18);
+                    lines.push(render_table_row(&table_row_cells, col_w, true));
                     lines.push(Line::from(Span::styled(
-                        "─".repeat(table_row_cells.len().max(1) * 16),
+                        "─".repeat(avail.min(cols * (col_w + 3))),
                         Style::default().fg(Mocha::SURFACE2),
                     )));
                     table_row_cells.clear();
@@ -230,7 +237,9 @@ pub fn render_markdown(input: &str) -> Text<'static> {
                 }
                 TagEnd::TableRow => {
                     if !in_table_head {
-                        lines.push(render_table_row(&table_row_cells, false));
+                        let cols = table_row_cells.len().max(1);
+                        let col_w = (avail.saturating_sub((cols - 1) * 3) / cols).clamp(6, 18);
+                        lines.push(render_table_row(&table_row_cells, col_w, false));
                         table_row_cells.clear();
                     }
                 }
@@ -308,7 +317,7 @@ pub fn render_markdown(input: &str) -> Text<'static> {
             Event::Rule => {
                 flush_line(&mut lines, &mut current_spans, blockquote_depth);
                 lines.push(Line::from(Span::styled(
-                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                    "━".repeat(avail.min(48)),
                     Style::default().fg(Mocha::SURFACE2),
                 )));
                 lines.push(Line::default());
@@ -332,7 +341,7 @@ pub fn render_markdown(input: &str) -> Text<'static> {
     Text::from(lines)
 }
 
-fn render_table_row(cells: &[String], is_header: bool) -> Line<'static> {
+fn render_table_row(cells: &[String], col_w: usize, is_header: bool) -> Line<'static> {
     let style = if is_header {
         Style::default()
             .fg(Mocha::LAVENDER)
@@ -345,7 +354,7 @@ fn render_table_row(cells: &[String], is_header: bool) -> Line<'static> {
         if idx > 0 {
             spans.push(Span::styled(" │ ", Style::default().fg(Mocha::SURFACE2)));
         }
-        spans.push(Span::styled(format!("{cell:<14}"), style));
+        spans.push(Span::styled(format!("{cell:<col_w$}"), style));
     }
     Line::from(spans)
 }
@@ -362,9 +371,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_headings_lists_code_tables_and_images() {
+    fn renders_headings_lists_code_tables_and_images_fitting_narrow_width() {
         let md = "# Title\n\nSome **bold** and `code`.\n\n![alt text](/img.png)\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n> outer\n>> inner\n\n```rust\n\tfn main() {}\n```\n";
-        let text = render_markdown(md);
+        let text = render_markdown(md, 30);
         let joined: String = text
             .lines
             .iter()
@@ -375,5 +384,12 @@ mod tests {
         assert!(joined.contains("    fn main() {}"));
         assert!(joined.contains("▎ ▎ "));
         assert!(joined.contains("│"));
+        // Heading underline must not exceed narrow pane width
+        for line in &text.lines {
+            let s = line.to_string();
+            if s.starts_with('─') {
+                assert!(s.chars().count() <= 30);
+            }
+        }
     }
 }
