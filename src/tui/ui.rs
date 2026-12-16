@@ -76,7 +76,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let mut pills: Vec<Span<'static>> = Vec::new();
 
     if !app.pending_permissions.is_empty() && !app.chat_open {
-        pills.push(Span::styled(" ⚠ AI perm [a] ", theme::pill(Mocha::PEACH)));
+        pills.push(Span::styled(" ⚠ approve [a] ", theme::pill(Mocha::PEACH)));
     } else if app.inline_editor.is_some() {
         pills.push(Span::styled(" ✎ INLINE ", theme::pill(Mocha::PEACH)));
     } else if let Some(post) = app.selected_post()
@@ -111,7 +111,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         }
         HarnessStatus::Connecting => {
             let spin = SPINNER[(app.tick_count as usize) % SPINNER.len()];
-            Span::styled(format!(" {spin} ACP "), theme::pill(Mocha::YELLOW))
+            Span::styled(
+                format!(" {spin} {} ", short_agent_name(&app.harness.provider.id)),
+                theme::pill(Mocha::YELLOW),
+            )
         }
         HarnessStatus::AuthRequired(_) => Span::styled(" ⚠ auth ", theme::pill(Mocha::YELLOW)),
         HarnessStatus::Error(_) => Span::styled(" ✕ AI ", theme::pill(Mocha::RED)),
@@ -942,15 +945,8 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         ""
     };
-    let prompt_title = if layout[2].width >= 48 {
-        " Prompt (Enter · ^P provider · ^R reset · F5) "
-    } else if layout[2].width >= 30 {
-        " Prompt (^P provider) "
-    } else {
-        " Prompt "
-    };
     let input_block = Block::default()
-        .title(Span::styled(prompt_title, theme::muted()))
+        .title(Span::styled(" Prompt ", theme::muted()))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(if focused {
@@ -1820,7 +1816,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("Esc", "cancel"),
             ("^P", "provider"),
             ("^R", "reset"),
-            ("F5", "reconn"),
+            ("F5", "reconnect"),
             ("Tab", "pane"),
         ]
     } else {
