@@ -11,7 +11,7 @@ A keyboard-first Rust TUI publishing studio for local Markdown blogs and devlogs
 - **Auto-detecting `galley init`.** Inspects your repository to detect content directories, frontmatter fields, quoting style, dev server command, port, and routes.
 - **Browse, search, and edit all devlogs.** Filterable sidebar, rendered and raw Markdown preview (headings, code blocks, tables, blockquotes, lists, links, task lists), **inline TUI editor (`i`)**, and **`$EDITOR` handoff (`e`)**.
 - **Managed live browser preview.** Press `o` to start your site's dev server, detect the bound localhost port, and open the exact post URL in your default browser. View logs with `L`. Child process groups are cleaned up on exit or signal.
-- **Multi-provider AI assistant drawer.** Press `a` to chat with **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, **OpenCode (`opencode`)**, or any custom ACP server. Press `P` (or `Ctrl+p` from anywhere) to switch providers and set a model override at runtime. Responses and tool calls stream live, per-turn snapshots are stored on disk, and you can inspect unified diff hunks (`v`) or revert (`u`) with confirmation.
+- **Multi-provider AI assistant drawer.** Press `a` to chat with **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, **OpenCode (`opencode`)**, or any custom ACP server. Press `P` in normal mode (or `Ctrl+p` from the main view or AI drawer) to switch providers and set a model override at runtime. Responses and tool calls stream live, per-turn snapshots are stored on disk, and you can inspect unified diff hunks (`v`) or revert (`u`) with confirmation.
 
 ## Quick start
 
@@ -42,9 +42,9 @@ galley --provider codex --model o4-mini
 | Codex | `codex` | Codex `exec --json` | `codex login` |
 | OpenCode | `opencode` | ACP (`opencode acp`) | `opencode auth login` |
 
-Press `P` in normal mode (or `Ctrl+p` from any pane, including the AI drawer) to open the provider picker. Select a provider, press `Tab` to edit an optional model override, press `Enter` to switch for the current session, or press `Ctrl+s` to save that provider and model as the default in `galley.toml`.
+Press `P` in normal mode (or `Ctrl+p` from the main view or AI drawer; ignored inside forms, modals, and the inline editor) to open the provider picker. Select a provider, press `Tab` to edit an optional model override (`Ctrl+u` clears, arrow keys move cursor), press `Enter` to switch for the current session, or press `Ctrl+s` to save that provider and model to `galley.toml` while keeping your comments and formatting intact.
 
-If an ACP provider requires authentication on first connect, run its login command in your terminal and press `F5` inside the AI drawer to reconnect.
+If an ACP provider requires authentication on first connect, run its login command in your terminal and press `F5` inside the AI drawer to reconnect. ACP providers apply model overrides via `session/set_config_option` (falling back to `session/set_model`), and surface a notice if the server rejects or does not support the override.
 
 To configure defaults, per-provider overrides, or custom ACP servers in `galley.toml`:
 
@@ -52,12 +52,14 @@ To configure defaults, per-provider overrides, or custom ACP servers in `galley.
 [ai]
 harness = "claude"
 model = "sonnet"
-# WARNING: setting auto_approve = true approves ALL agent actions, including file edits and shell commands.
+# WARNING: top-level auto_approve = true applies to ALL providers unless overridden per provider,
+# including bypassing Claude permission prompts and the Codex sandbox.
 auto_approve = false
 system_prompt = "Keep a clear, direct engineering voice."
 
 [ai.providers.codex]
 model = "o4-mini"
+auto_approve = false
 
 [ai.providers.my-agent]
 protocol = "acp"
@@ -65,7 +67,7 @@ command = "my-acp-cli"
 args = ["--stdio"]
 ```
 
-For `claude`, setting `auto_approve = false` uses `--permission-mode acceptEdits`, while `auto_approve = true` uses `--permission-mode bypassPermissions`. For `codex`, `auto_approve = false` uses `--sandbox workspace-write`, while `auto_approve = true` passes `--dangerously-bypass-approvals-and-sandbox`. ACP providers (`agy`, `opencode`, and custom ACP servers) surface interactive permission prompts (`[y]` allow once, `[a]` always, `[n]` reject) when `auto_approve = false`.
+For `claude`, setting `auto_approve = false` uses `--permission-mode acceptEdits`, while `auto_approve = true` uses `--permission-mode bypassPermissions`. For `codex`, `auto_approve = false` uses `--sandbox workspace-write` on the first turn and `-c sandbox_mode="workspace-write"` on resumed turns, while `auto_approve = true` passes `--dangerously-bypass-approvals-and-sandbox`. ACP providers (`agy`, `opencode`, and custom ACP servers) surface interactive permission prompts (`[y]` allow once, `[a]` always, `[n]` reject) when `auto_approve = false`. Setting `[ai.providers.<name>].auto_approve` overrides the top-level setting for that provider.
 
 ## Keybindings
 

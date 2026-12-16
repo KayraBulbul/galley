@@ -13,7 +13,10 @@ use ratatui::widgets::ListState;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::config::{FrontmatterFormat, LoadedProject, ResolvedProvider, write_config};
+use crate::config::{
+    FrontmatterFormat, LoadedProject, ModelUpdate, ResolvedProvider, canonical_provider_id,
+    patch_ai_config_in_toml,
+};
 use crate::content::{
     Post, collect_all_tags, load_all_posts, load_post_with_slug, render_template, save_edited_post,
     save_new_post, sort_posts, trash_post, unique_slug, write_file_atomic,
@@ -73,7 +76,48 @@ pub struct ProviderPickerState {
     pub selected: usize,
     pub editing_model: bool,
     pub model_input: String,
+    pub model_cursor: usize,
     pub error: Option<String>,
+}
+
+impl ProviderPickerState {
+    fn set_model_input(&mut self, value: String) {
+        self.model_cursor = value.chars().count();
+        self.model_input = value;
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        let byte_idx = char_to_byte_idx(&self.model_input, self.model_cursor);
+        self.model_input.insert(byte_idx, ch);
+        self.model_cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.model_cursor == 0 {
+            return;
+        }
+        let end = char_to_byte_idx(&self.model_input, self.model_cursor);
+        let start = char_to_byte_idx(&self.model_input, self.model_cursor - 1);
+        self.model_input.replace_range(start..end, "");
+        self.model_cursor -= 1;
+    }
+
+    fn delete_forward(&mut self) {
+        let len = self.model_input.chars().count();
+        if self.model_cursor >= len {
+            return;
+        }
+        let start = char_to_byte_idx(&self.model_input, self.model_cursor);
+        let end = char_to_byte_idx(&self.model_input, self.model_cursor + 1);
+        self.model_input.replace_range(start..end, "");
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1607,11 +1651,13 @@ impl App {
             .get(selected)
             .and_then(|p| p.model.clone())
             .unwrap_or_default();
+        let model_cursor = model_input.chars().count();
         self.modal = Modal::ProviderPicker(ProviderPickerState {
             providers,
             selected,
             editing_model: false,
             model_input,
+            model_cursor,
             error: None,
         });
     }
@@ -1633,10 +1679,11 @@ impl App {
             KeyCode::Down if !picker.editing_model => {
                 if !picker.providers.is_empty() {
                     picker.selected = (picker.selected + 1) % picker.providers.len();
-                    picker.model_input = picker.providers[picker.selected]
+                    let next_model = picker.providers[picker.selected]
                         .model
                         .clone()
                         .unwrap_or_default();
+                    picker.set_model_input(next_model);
                     picker.error = None;
                 }
             }
@@ -1644,20 +1691,22 @@ impl App {
                 if !picker.providers.is_empty() {
                     picker.selected =
                         (picker.selected + picker.providers.len() - 1) % picker.providers.len();
-                    picker.model_input = picker.providers[picker.selected]
+                    let next_model = picker.providers[picker.selected]
                         .model
                         .clone()
                         .unwrap_or_default();
+                    picker.set_model_input(next_model);
                     picker.error = None;
                 }
             }
             KeyCode::Char('j') if !picker.editing_model => {
                 if !picker.providers.is_empty() {
                     picker.selected = (picker.selected + 1) % picker.providers.len();
-                    picker.model_input = picker.providers[picker.selected]
+                    let next_model = picker.providers[picker.selected]
                         .model
                         .clone()
                         .unwrap_or_default();
+                    picker.set_model_input(next_model);
                     picker.error = None;
                 }
             }
@@ -1665,15 +1714,39 @@ impl App {
                 if !picker.providers.is_empty() {
                     picker.selected =
                         (picker.selected + picker.providers.len() - 1) % picker.providers.len();
-                    picker.model_input = picker.providers[picker.selected]
+                    let next_model = picker.providers[picker.selected]
                         .model
                         .clone()
                         .unwrap_or_default();
+                    picker.set_model_input(next_model);
                     picker.error = None;
                 }
             }
+            KeyCode::Left if picker.editing_model => {
+                picker.model_cursor = picker.model_cursor.saturating_sub(1);
+            }
+            KeyCode::Right if picker.editing_model => {
+                let len = picker.model_input.chars().count();
+                picker.model_cursor = (picker.model_cursor + 1).min(len);
+            }
+            KeyCode::Home if picker.editing_model => {
+                picker.model_cursor = 0;
+            }
+            KeyCode::End if picker.editing_model => {
+                picker.model_cursor = picker.model_input.chars().count();
+            }
+            KeyCode::Char('u')
+                if picker.editing_model && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                picker.set_model_input(String::new());
+                picker.error = None;
+            }
             KeyCode::Backspace if picker.editing_model => {
-                picker.model_input.pop();
+                picker.backspace();
+                picker.error = None;
+            }
+            KeyCode::Delete if picker.editing_model => {
+                picker.delete_forward();
                 picker.error = None;
             }
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1719,7 +1792,7 @@ impl App {
                     && !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !c.is_control() =>
             {
-                picker.model_input.push(c);
+                picker.insert_char(c);
                 picker.error = None;
             }
             _ => {}
@@ -1734,6 +1807,49 @@ impl App {
         model: Option<String>,
         persist_to_config: bool,
     ) -> Result<()> {
+        let target_canon = canonical_provider_id(provider_id);
+        let normalized_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+
+        // Prepare candidate config and persist BEFORE shutting down the active harness so a failed
+        // disk write never kills the running backend or mutates in-memory state.
+        let mut next_ai = self.project.config.ai.clone();
+        next_ai.set_active_provider(&target_canon, ModelUpdate::Set(normalized_model));
+        let next_resolved = next_ai.active_provider();
+
+        if persist_to_config {
+            patch_ai_config_in_toml(&self.project.config_path, &next_ai)?;
+        }
+
+        let model_label = next_resolved
+            .model
+            .as_deref()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+
+        // If the active provider and effective model are unchanged, keep the live session and chat intact.
+        let unchanged = self.harness.provider.id == next_resolved.id
+            && self.harness.provider.model == next_resolved.model
+            && self.harness.provider.command == next_resolved.command
+            && self.harness.provider.args == next_resolved.args;
+        if unchanged {
+            self.project.config.ai = next_ai;
+            let msg = if persist_to_config {
+                format!(
+                    "Saved default AI provider: {}{model_label}",
+                    next_resolved.display_name
+                )
+            } else {
+                format!(
+                    "Already using {}{model_label}",
+                    next_resolved.display_name
+                )
+            };
+            self.set_toast(msg, ToastKind::Info);
+            return Ok(());
+        }
+
         // Shut down previous harness cleanly and finalize any in-flight snapshot
         self.cancel_pending_permissions();
         self.finalize_active_snapshot(false);
@@ -1741,17 +1857,13 @@ impl App {
         self.thought_preview = None;
         self.harness.send(HarnessCommand::Shutdown);
 
-        self.project.config.ai.set_active_provider(provider_id, model);
-        if persist_to_config {
-            write_config(&self.project.config_path, &self.project.config)?;
-        }
+        self.project.config.ai = next_ai;
 
-        let resolved = self.project.config.ai.active_provider();
         let next_gen = self.harness.generation.wrapping_add(1);
-        self.last_agent_name = resolved.display_name.clone();
+        self.last_agent_name = next_resolved.display_name.clone();
         self.harness = HarnessHandle::spawn(
             self.project.root.clone(),
-            resolved.clone(),
+            next_resolved.clone(),
             next_gen,
             self.harness_tx.clone(),
         );
@@ -1762,11 +1874,6 @@ impl App {
             self.harness.send(HarnessCommand::Connect);
         }
 
-        let model_label = resolved
-            .model
-            .as_deref()
-            .map(|m| format!(" ({m})"))
-            .unwrap_or_default();
         let saved_note = if persist_to_config {
             " and saved to galley.toml"
         } else {
@@ -1775,7 +1882,7 @@ impl App {
         self.set_toast(
             format!(
                 "Switched AI provider to {}{model_label}{saved_note}",
-                resolved.display_name
+                next_resolved.display_name
             ),
             ToastKind::Success,
         );
@@ -2023,5 +2130,45 @@ impl App {
         self.preview.stop_sync();
         self.harness.send(HarnessCommand::Shutdown);
         self.should_quit = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::detect_config;
+
+    #[tokio::test]
+    async fn failed_persist_keeps_active_harness_and_noop_switch_keeps_chat() {
+        let cfg = detect_config(&PathBuf::from("/tmp/galley-app-test-nonexistent"));
+        let project = LoadedProject {
+            root: PathBuf::from("/tmp/galley-app-test-nonexistent"),
+            // Nonexistent file causes patch_ai_config_in_toml to fail cleanly.
+            config_path: PathBuf::from("/tmp/galley-app-test-nonexistent/galley.toml"),
+            config: cfg,
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (htx, _hrx) = mpsc::unbounded_channel();
+        let mut app = App::new(project, ptx, htx).unwrap();
+        app.chat_messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: "Keep me".into(),
+        });
+        let initial_gen = app.harness.generation;
+
+        // M3: failed Ctrl+S persist must leave active provider, generation, and chat untouched
+        let err = app.switch_provider("claude", Some("sonnet".into()), true);
+        assert!(err.is_err());
+        assert_eq!(app.harness.provider.id, "agy");
+        assert_eq!(app.project.config.ai.harness, "agy");
+        assert_eq!(app.harness.generation, initial_gen);
+        assert_eq!(app.chat_messages.len(), 1);
+
+        // L8: selecting the already-active provider & model must not reset chat or bump generation
+        app.switch_provider("agy", None, false).unwrap();
+        assert_eq!(app.harness.generation, initial_gen);
+        assert_eq!(app.chat_messages.len(), 1);
+
+        app.quit();
     }
 }

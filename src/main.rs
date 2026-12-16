@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::config::{CONFIG_FILENAME, detect_config, find_config, load_project, write_config};
+use crate::config::{
+    CONFIG_FILENAME, ModelUpdate, detect_config, find_config, load_project, write_config,
+};
 use crate::content::{
     FieldValue, Post, default_field_value, render_template, save_new_post, unique_slug,
 };
@@ -88,10 +90,20 @@ async fn main() -> Result<()> {
         None => {
             let mut project = load_project(&target_dir)?;
             if let Some(provider) = cli.provider {
-                project.config.ai.set_active_provider(&provider, cli.model);
+                let model_update = match cli.model {
+                    Some(m) => ModelUpdate::Set(Some(m)),
+                    None => ModelUpdate::Keep,
+                };
+                project
+                    .config
+                    .ai
+                    .set_active_provider(&provider, model_update);
             } else if let Some(model) = cli.model {
                 let current = project.config.ai.harness.clone();
-                project.config.ai.set_active_provider(&current, Some(model));
+                project
+                    .config
+                    .ai
+                    .set_active_provider(&current, ModelUpdate::Set(Some(model)));
             }
             tui::run(project).await
         }

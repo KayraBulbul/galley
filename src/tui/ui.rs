@@ -1483,6 +1483,17 @@ fn draw_provider_picker_modal(
         .split(inner);
 
     let active_id = &app.harness.provider.id;
+    let inner_w = chunks[0].width as usize;
+    let show_proto = inner_w >= 54;
+    let compact_status = inner_w < 44;
+    let name_col: usize = if show_proto {
+        20
+    } else if compact_status {
+        16
+    } else {
+        19
+    };
+
     let mut rows: Vec<Line<'static>> = Vec::new();
     for (idx, p) in picker.providers.iter().enumerate() {
         let is_selected = idx == picker.selected;
@@ -1490,10 +1501,16 @@ fn draw_provider_picker_modal(
         let marker = if is_selected { "▎" } else { " " };
         let active_mark = if is_active { "* " } else { "  " };
 
-        let status_span = if p.installed {
-            Span::styled("installed", Style::default().fg(Mocha::GREEN))
+        let status_label = match (p.installed, compact_status) {
+            (true, false) => "installed",
+            (false, false) => "not on PATH",
+            (true, true) => "ok",
+            (false, true) => "missing",
+        };
+        let status_fg = if p.installed {
+            Mocha::GREEN
         } else {
-            Span::styled("not on PATH", Style::default().fg(Mocha::OVERLAY1))
+            Mocha::OVERLAY1
         };
 
         let row_bg = if is_selected && !picker.editing_model {
@@ -1515,6 +1532,12 @@ fn draw_provider_picker_modal(
             Style::default().fg(Mocha::OVERLAY1).bg(row_bg)
         };
 
+        let name_text = format!(
+            "{:<width$}",
+            truncate_ellipsis(&p.display_name, name_col.saturating_sub(1)),
+            width = name_col
+        );
+        let mut used_w = 3 + name_col + status_label.len();
         let mut spans = vec![
             Span::styled(
                 marker,
@@ -1530,19 +1553,31 @@ fn draw_provider_picker_modal(
                     .bg(row_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{:<20}", truncate_ellipsis(&p.display_name, 19)), name_style),
-            Span::styled(
-                format!("[{:<11}] ", p.protocol.label()),
-                Style::default().fg(Mocha::SAPPHIRE).bg(row_bg),
-            ),
-            Span::styled(status_span.content.to_string(), status_span.style.bg(row_bg)),
+            Span::styled(name_text, name_style),
         ];
 
-        if let Some(m) = &p.model {
+        if show_proto {
+            let proto = format!("[{:<11}] ", p.protocol.label());
+            used_w += proto.len();
             spans.push(Span::styled(
-                format!("  ({})", truncate_ellipsis(m, 14)),
-                Style::default().fg(Mocha::TEAL).bg(row_bg),
+                proto,
+                Style::default().fg(Mocha::SAPPHIRE).bg(row_bg),
             ));
+        }
+
+        spans.push(Span::styled(
+            status_label,
+            Style::default().fg(status_fg).bg(row_bg),
+        ));
+
+        if let Some(m) = &p.model {
+            let avail = inner_w.saturating_sub(used_w + 4);
+            if avail >= 3 {
+                spans.push(Span::styled(
+                    format!("  ({})", truncate_ellipsis(m, avail)),
+                    Style::default().fg(Mocha::TEAL).bg(row_bg),
+                ));
+            }
         }
 
         rows.push(Line::from(spans));
@@ -1566,24 +1601,33 @@ fn draw_provider_picker_modal(
     } else {
         Style::default().fg(Mocha::SUBTEXT0)
     };
-    let model_cursor = if picker.editing_model { "▌" } else { "" };
     let model_box_style = if picker.editing_model {
         Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE1)
     } else {
         Style::default().fg(Mocha::SUBTEXT1).bg(Mocha::SURFACE0)
     };
-    let model_visible = tail_by_display_width(
-        &picker.model_input,
-        chunks[1].width.saturating_sub(3) as usize,
-    );
-    let model_display = if model_visible.is_empty() && !picker.editing_model {
+    let box_cols = chunks[1].width.saturating_sub(3) as usize;
+    let model_display = if picker.model_input.is_empty() && !picker.editing_model {
         " (provider default)".to_string()
     } else {
-        format!(" {model_visible}{model_cursor}")
+        let rendered = render_input_with_cursor(
+            &picker.model_input,
+            picker.model_cursor,
+            box_cols,
+            picker.editing_model,
+        );
+        format!(" {rendered}")
     };
 
     let model_lines = vec![
-        Line::from(Span::styled("Model override (Tab to edit)", model_label_style)),
+        Line::from(Span::styled(
+            if picker.editing_model {
+                "Model override (Ctrl+U clear, Tab list)"
+            } else {
+                "Model override (Tab to edit)"
+            },
+            model_label_style,
+        )),
         Line::from(Span::styled(model_display, model_box_style)),
     ];
     frame.render_widget(Paragraph::new(Text::from(model_lines)), chunks[1]);
@@ -1961,6 +2005,45 @@ fn tail_by_display_width(s: &str, max_width: usize) -> String {
     rev_chars.into_iter().rev().collect()
 }
 
+fn render_input_with_cursor(
+    s: &str,
+    cursor_char: usize,
+    max_cols: usize,
+    show_cursor: bool,
+) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if !show_cursor {
+        return tail_by_display_width(s, max_cols);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let cursor = cursor_char.min(chars.len());
+    let before: String = chars[..cursor].iter().collect();
+    let after: String = chars[cursor..].iter().collect();
+
+    // Keep the cursor visible within max_cols, allocating trailing space to text after cursor.
+    let after_w = after.width();
+    let before_budget = if after_w < max_cols / 3 {
+        max_cols.saturating_sub(after_w)
+    } else {
+        (max_cols * 2) / 3
+    };
+    let before_vis = tail_by_display_width(&before, before_budget);
+    let rem = max_cols.saturating_sub(before_vis.width());
+    let mut after_vis = String::new();
+    let mut w = 0usize;
+    for ch in after.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > rem {
+            break;
+        }
+        after_vis.push(ch);
+        w += cw;
+    }
+    format!("{before_vis}▌{after_vis}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1985,7 +2068,7 @@ mod tests {
         let (htx, _hrx) = mpsc::unbounded_channel();
         let mut app = App::new(project, ptx, htx).unwrap();
 
-        for &(w, h) in &[(1, 1), (20, 6), (40, 12), (80, 24), (120, 36)] {
+        for &(w, h) in &[(1, 1), (20, 6), (40, 12), (60, 16), (80, 24), (120, 36)] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
 
@@ -2026,6 +2109,28 @@ mod tests {
 
             app.open_provider_picker();
             terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 60 && h >= 16 {
+                let buf = terminal.backend().buffer();
+                let rendered: String = (0..h)
+                    .map(|y| {
+                        (0..w)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    rendered.contains("Claude Code"),
+                    "Provider picker missing Claude Code at {w}x{h}"
+                );
+                assert!(
+                    rendered.contains("installed")
+                        || rendered.contains("not on PATH")
+                        || rendered.contains("ok")
+                        || rendered.contains("missing"),
+                    "Provider picker clipped status at {w}x{h}:\n{rendered}"
+                );
+            }
 
             app.form = Some(PostForm::new_post(&cfg));
             app.modal = Modal::Form(crate::tui::app::FormModalState {
