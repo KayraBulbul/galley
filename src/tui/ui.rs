@@ -1675,7 +1675,7 @@ fn draw_git_publish_modal(
     area: Rect,
 ) {
     let popup_w = ((area.width as u32 * 76) / 100)
-        .clamp(46, 86)
+        .clamp(46, 90)
         .min(area.width.saturating_sub(2) as u32) as u16;
     let file_count = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
     let has_files = file_count > 0;
@@ -1797,9 +1797,9 @@ fn draw_git_publish_modal(
             );
         } else {
             let checked = state.checked_count();
-            let header_text = if inner_w >= 50 {
+            let header_text = if inner_w >= 46 {
                 format!(
-                    "Changed files ({checked}/{} selected · Space toggle · a all)",
+                    "Changed files ({checked}/{} selected · a toggle all)",
                     status.files.len()
                 )
             } else {
@@ -2005,60 +2005,130 @@ fn draw_git_publish_modal(
             .as_ref()
             .is_some_and(|s| s.can_push_existing_commits());
     let can_enter = has_files || push_only;
-    let footer = if chunks[3].width >= 62 {
-        let mut spans = Vec::new();
-        if can_enter {
-            spans.push(Span::styled(" Enter ", theme::key_hint()));
-            spans.push(Span::styled(
-                if push_only { " Push  " } else { " Commit & Push  " },
-                theme::subtext(),
-            ));
+    let w = chunks[3].width;
+    let footer = if has_files && !state.editing_message {
+        let enter_wide = if push_only { " Push  " } else { " Commit & Push  " };
+        let enter_short = if push_only { " Push " } else { " Cmt+Push " };
+        if w >= 87 {
+            Line::from(vec![
+                Span::styled(" Space ", theme::key_hint()),
+                Span::styled(" Toggle  ", theme::subtext()),
+                Span::styled(" a ", theme::key_hint()),
+                Span::styled(" All  ", theme::subtext()),
+                Span::styled(" Enter ", theme::key_hint()),
+                Span::styled(enter_wide, theme::subtext()),
+                Span::styled(" Ctrl+S ", theme::key_hint()),
+                Span::styled(" Commit  ", theme::subtext()),
+                Span::styled(" Tab ", theme::key_hint()),
+                Span::styled(" Msg  ", theme::subtext()),
+                Span::styled(" Esc ", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else if w >= 78 {
+            Line::from(vec![
+                Span::styled(" Space ", theme::key_hint()),
+                Span::styled(" Toggle  ", theme::subtext()),
+                Span::styled(" Enter ", theme::key_hint()),
+                Span::styled(enter_wide, theme::subtext()),
+                Span::styled(" Ctrl+S ", theme::key_hint()),
+                Span::styled(" Commit  ", theme::subtext()),
+                Span::styled(" Tab ", theme::key_hint()),
+                Span::styled(" Msg  ", theme::subtext()),
+                Span::styled(" Esc ", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else if w >= 59 {
+            Line::from(vec![
+                Span::styled("Space", theme::key_hint()),
+                Span::styled(" Toggle  ", theme::subtext()),
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(
+                    if push_only { " Push  " } else { " Cmt+Push  " },
+                    theme::subtext(),
+                ),
+                Span::styled("^S", theme::key_hint()),
+                Span::styled(" Commit  ", theme::subtext()),
+                Span::styled("Tab", theme::key_hint()),
+                Span::styled(" Msg  ", theme::subtext()),
+                Span::styled("Esc", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else if w >= 44 {
+            Line::from(vec![
+                Span::styled("Space", theme::key_hint()),
+                Span::styled(" Toggle ", theme::subtext()),
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(enter_short, theme::subtext()),
+                Span::styled("^S", theme::key_hint()),
+                Span::styled(" Cmt ", theme::subtext()),
+                Span::styled("Esc", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("Spc", theme::key_hint()),
+                Span::styled(" Tgl ", theme::subtext()),
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(enter_short, theme::subtext()),
+                Span::styled("Esc", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
         }
-        if has_files {
-            spans.push(Span::styled(" Ctrl+S ", theme::key_hint()));
-            spans.push(Span::styled(" Commit  ", theme::subtext()));
-            spans.push(Span::styled(" Tab ", theme::key_hint()));
-            spans.push(Span::styled(" Msg  ", theme::subtext()));
+    } else if has_files {
+        // Editing commit message (`Space` types a space, `Tab` returns to file list).
+        if w >= 64 {
+            Line::from(vec![
+                Span::styled(" Enter ", theme::key_hint()),
+                Span::styled(
+                    if push_only { " Push  " } else { " Commit & Push  " },
+                    theme::subtext(),
+                ),
+                Span::styled(" Ctrl+S ", theme::key_hint()),
+                Span::styled(" Commit  ", theme::subtext()),
+                Span::styled(" Tab ", theme::key_hint()),
+                Span::styled(" Files  ", theme::subtext()),
+                Span::styled(" Esc ", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else if w >= 47 {
+            Line::from(vec![
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(
+                    if push_only { " Push " } else { " Commit+Push " },
+                    theme::subtext(),
+                ),
+                Span::styled("^S", theme::key_hint()),
+                Span::styled(" Commit ", theme::subtext()),
+                Span::styled("Tab", theme::key_hint()),
+                Span::styled(" Files ", theme::subtext()),
+                Span::styled("Esc", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else {
+            let mut spans = vec![
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(
+                    if push_only { " Push " } else { " Cmt+Push " },
+                    theme::subtext(),
+                ),
+                Span::styled("^S", theme::key_hint()),
+                Span::styled(" Cmt ", theme::subtext()),
+            ];
+            if w >= 41 {
+                spans.push(Span::styled("Tab", theme::key_hint()));
+                spans.push(Span::styled(" Files ", theme::subtext()));
+            }
+            spans.push(Span::styled("Esc", theme::key_hint()));
+            spans.push(Span::styled(" Close", theme::subtext()));
+            Line::from(spans)
         }
-        spans.push(Span::styled(" Esc ", theme::key_hint()));
-        spans.push(Span::styled(" Close", theme::subtext()));
-        Line::from(spans)
-    } else if chunks[3].width >= 48 {
-        let mut spans = Vec::new();
-        if can_enter {
-            spans.push(Span::styled("Enter", theme::key_hint()));
-            spans.push(Span::styled(
-                if push_only { " Push " } else { " Commit+Push " },
-                theme::subtext(),
-            ));
-        }
-        if has_files {
-            spans.push(Span::styled("^S", theme::key_hint()));
-            spans.push(Span::styled(" Commit ", theme::subtext()));
-            spans.push(Span::styled("Tab", theme::key_hint()));
-            spans.push(Span::styled(" Msg ", theme::subtext()));
-        }
-        spans.push(Span::styled("Esc", theme::key_hint()));
-        spans.push(Span::styled(" Close", theme::subtext()));
-        Line::from(spans)
     } else {
         let mut spans = Vec::new();
         if can_enter {
-            spans.push(Span::styled("Enter", theme::key_hint()));
-            spans.push(Span::styled(
-                if push_only { " Push " } else { " Cmt+Push " },
-                theme::subtext(),
-            ));
+            spans.push(Span::styled(" Enter ", theme::key_hint()));
+            spans.push(Span::styled(" Push  ", theme::subtext()));
         }
-        if has_files {
-            spans.push(Span::styled("^S", theme::key_hint()));
-            spans.push(Span::styled(" Cmt ", theme::subtext()));
-            if chunks[3].width >= 40 {
-                spans.push(Span::styled("Tab", theme::key_hint()));
-                spans.push(Span::styled(" Msg ", theme::subtext()));
-            }
-        }
-        spans.push(Span::styled("Esc", theme::key_hint()));
+        spans.push(Span::styled(" Esc ", theme::key_hint()));
         spans.push(Span::styled(" Close", theme::subtext()));
         Line::from(spans)
     };
@@ -2601,6 +2671,10 @@ mod tests {
                 assert!(
                     rendered.contains("Git Publish"),
                     "Git modal missing title at {w}x{h}"
+                );
+                assert!(
+                    rendered.contains("Space") || rendered.contains("Spc"),
+                    "Git modal missing Space toggle hint at {w}x{h}:\n{rendered}"
                 );
                 assert!(
                     rendered.contains("Close"),
