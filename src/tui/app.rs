@@ -1,11 +1,15 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use ratatui::widgets::ListState;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -33,12 +37,32 @@ pub enum FocusPane {
 pub enum Modal {
     None,
     Form(FormModalState),
-    ConfirmDelete { slug: String, title: String },
-    ConfirmRevert { slug: String, edited_after_ai: bool },
-    ConfirmDiscardInlineEdit { quit_after: bool },
-    Diff { scroll: u16 },
-    ServerLogs { scroll: u16 },
-    Help,
+    ConfirmDelete {
+        path: PathBuf,
+        slug: String,
+        title: String,
+    },
+    ConfirmRevert {
+        path: PathBuf,
+        slug: String,
+        edited_after_ai: bool,
+    },
+    ConfirmDiscardInlineEdit {
+        quit_after: bool,
+    },
+    ConfirmDiscardForm {
+        quit_after: bool,
+    },
+    Diff {
+        scroll: u16,
+    },
+    ServerLogs {
+        scroll: u16,
+        follow: bool,
+    },
+    Help {
+        scroll: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,16 +118,26 @@ pub struct App {
     pub posts: Vec<Post>,
     pub filtered_indices: Vec<usize>,
     pub selected_idx: usize,
+    pub list_state: ListState,
     pub all_tags: Vec<(String, usize)>,
 
     pub focus: FocusPane,
     pub raw_markdown: bool,
     pub preview_scroll: u16,
 
+    // Layout rects & max scroll offsets updated during draw for pointer-aware mouse & clamped scrolling
+    pub posts_area: Cell<Rect>,
+    pub preview_area: Cell<Rect>,
+    pub chat_area: Cell<Rect>,
+    pub max_preview_scroll: Cell<u16>,
+    pub max_diff_scroll: Cell<u16>,
+    pub max_logs_scroll: Cell<u16>,
+    pub max_help_scroll: Cell<u16>,
+
     // Inline markdown editor (toggled with `i`)
     pub inline_editor: Option<InlineEditor>,
 
-    // Sidebar filter
+    // Neovim-style bottom `/` search filter
     pub filter_active: bool,
     pub filter_query: String,
 
@@ -120,6 +154,7 @@ pub struct App {
     pub chat_open: bool,
     pub harness: AcpHandle,
     pub harness_status: HarnessStatus,
+    pub last_agent_name: String,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_input: String,
     pub chat_scroll: u16,
@@ -127,11 +162,11 @@ pub struct App {
     pub last_chat_max_scroll: Cell<u16>,
     pub thought_preview: Option<String>,
     pub pending_permissions: VecDeque<PendingPermission>,
-    pub active_turn_slug: Option<String>,
+    pub active_turn_path: Option<PathBuf>,
     pub cancel_requested_at: Option<Instant>,
 
-    // Pre-AI snapshot stack keyed by slug
-    pub snapshots: HashMap<String, Vec<PostSnapshot>>,
+    // Pre-AI snapshot stack keyed by unique file path
+    pub snapshots: HashMap<PathBuf, Vec<PostSnapshot>>,
 
     // Pending $EDITOR handoff path
     pub pending_editor: Option<PathBuf>,
@@ -151,21 +186,35 @@ impl App {
         let (posts, warnings) = load_all_posts(&project.content_path(), &project.config)?;
         let all_tags = collect_all_tags(&posts);
         let filtered_indices: Vec<usize> = (0..posts.len()).collect();
+        let last_agent_name = project.config.ai.harness.clone();
         let harness = AcpHandle::spawn(
             project.root.clone(),
             project.config.ai.clone(),
             harness_tx,
         );
 
+        let mut list_state = ListState::default();
+        if !filtered_indices.is_empty() {
+            list_state.select(Some(0));
+        }
+
         let mut app = Self {
             project,
             posts,
             filtered_indices,
             selected_idx: 0,
+            list_state,
             all_tags,
             focus: FocusPane::Posts,
             raw_markdown: false,
             preview_scroll: 0,
+            posts_area: Cell::new(Rect::default()),
+            preview_area: Cell::new(Rect::default()),
+            chat_area: Cell::new(Rect::default()),
+            max_preview_scroll: Cell::new(0),
+            max_diff_scroll: Cell::new(0),
+            max_logs_scroll: Cell::new(0),
+            max_help_scroll: Cell::new(0),
             inline_editor: None,
             filter_active: false,
             filter_query: String::new(),
@@ -177,6 +226,7 @@ impl App {
             chat_open: false,
             harness,
             harness_status: HarnessStatus::Disconnected,
+            last_agent_name,
             chat_messages: Vec::new(),
             chat_input: String::new(),
             chat_scroll: 0,
@@ -184,7 +234,7 @@ impl App {
             last_chat_max_scroll: Cell::new(0),
             thought_preview: None,
             pending_permissions: VecDeque::new(),
-            active_turn_slug: None,
+            active_turn_path: None,
             cancel_requested_at: None,
             snapshots: HashMap::new(),
             pending_editor: None,
@@ -207,16 +257,16 @@ impl App {
 
     pub fn selected_snapshot(&self) -> Option<&PostSnapshot> {
         let post = self.selected_post()?;
-        self.snapshots.get(&post.slug)?.last()
+        self.snapshots.get(&post.path)?.last()
     }
 
-    pub fn post_has_diff(&self, slug: &str) -> bool {
-        let Some(snap) = self.snapshots.get(slug).and_then(|s| s.last()) else {
+    pub fn post_has_diff(&self, path: &Path) -> bool {
+        let Some(snap) = self.snapshots.get(path).and_then(|s| s.last()) else {
             return false;
         };
         self.posts
             .iter()
-            .find(|p| p.slug == slug)
+            .find(|p| p.path == path)
             .is_some_and(|p| p.raw != snap.before_raw)
     }
 
@@ -228,28 +278,16 @@ impl App {
         });
     }
 
-    pub fn reload_posts(&mut self, keep_slug: Option<&str>) {
-        let desired_slug = keep_slug
-            .map(|s| s.to_string())
-            .or_else(|| self.selected_post().map(|p| p.slug.clone()));
+    pub fn reload_posts(&mut self, keep_path: Option<&Path>) {
+        let desired_path = keep_path
+            .map(|p| p.to_path_buf())
+            .or_else(|| self.selected_post().map(|p| p.path.clone()));
 
         match load_all_posts(&self.project.content_path(), &self.project.config) {
             Ok((posts, warnings)) => {
                 self.posts = posts;
                 self.all_tags = collect_all_tags(&self.posts);
-                self.apply_filter();
-
-                if let Some(slug) = desired_slug
-                    && let Some(pos) = self
-                        .filtered_indices
-                        .iter()
-                        .position(|&i| self.posts[i].slug == slug)
-                {
-                    self.selected_idx = pos;
-                }
-                if self.selected_idx >= self.filtered_indices.len() {
-                    self.selected_idx = self.filtered_indices.len().saturating_sub(1);
-                }
+                self.apply_filter_preserving(desired_path.as_deref());
                 if let Some(warn) = warnings.first() {
                     self.set_toast(warn.clone(), ToastKind::Warning);
                 }
@@ -260,18 +298,15 @@ impl App {
         }
     }
 
-    pub fn reload_post_by_slug(&mut self, slug: &str) -> bool {
-        let Some(post_idx) = self.posts.iter().position(|p| p.slug == slug) else {
+    pub fn reload_post_by_path(&mut self, path: &Path) -> bool {
+        let Some(post_idx) = self.posts.iter().position(|p| p.path == path) else {
             return false;
         };
-        let path = self.posts[post_idx].path.clone();
+        let slug = self.posts[post_idx].slug.clone();
         let old_raw = self.posts[post_idx].raw.clone();
 
-        if let Ok(reloaded) =
-            load_post_with_slug(&path, slug.to_string(), &self.project.config)
-        {
+        if let Ok(reloaded) = load_post_with_slug(path, slug, &self.project.config) {
             let changed = reloaded.raw != old_raw;
-            // Always update `modified` even when content didn't change so `touch` doesn't loop reads
             self.posts[post_idx] = reloaded;
             if changed {
                 self.all_tags = collect_all_tags(&self.posts);
@@ -282,6 +317,12 @@ impl App {
     }
 
     pub fn apply_filter(&mut self) {
+        let prev_path = self.selected_post().map(|p| p.path.clone());
+        self.apply_filter_preserving(prev_path.as_deref());
+    }
+
+    fn apply_filter_preserving(&mut self, desired_path: Option<&Path>) {
+        let prev_selected = self.selected_post().map(|p| p.path.clone());
         let q = self.filter_query.trim().to_lowercase();
         if q.is_empty() {
             self.filtered_indices = (0..self.posts.len()).collect();
@@ -299,8 +340,27 @@ impl App {
                 .map(|(i, _)| i)
                 .collect();
         }
-        if self.selected_idx >= self.filtered_indices.len() {
+
+        if let Some(target) = desired_path
+            && let Some(pos) = self
+                .filtered_indices
+                .iter()
+                .position(|&i| self.posts[i].path == target)
+        {
+            self.selected_idx = pos;
+        } else if self.selected_idx >= self.filtered_indices.len() {
             self.selected_idx = self.filtered_indices.len().saturating_sub(1);
+        }
+
+        if self.filtered_indices.is_empty() {
+            self.list_state.select(None);
+        } else {
+            self.list_state.select(Some(self.selected_idx));
+        }
+
+        let new_selected = self.selected_post().map(|p| p.path.clone());
+        if new_selected != prev_selected {
+            self.preview_scroll = 0;
         }
     }
 
@@ -314,58 +374,73 @@ impl App {
         }
 
         if let Some(code) = self.preview.poll_exit() {
+            // Never open the browser after the dev server has already failed/exited!
+            self.pending_browser_open = None;
             self.set_toast(
                 format!("Preview server exited (code: {:?})", code),
                 ToastKind::Warning,
             );
         }
 
-        // Fallback if an agent ignores `session/cancel` for > 5 seconds
+        // If an agent ignores `session/cancel` for > 5 seconds, reset the session so UI & actor stay in sync
         if let Some(cancelled_at) = self.cancel_requested_at
             && self.harness_status == HarnessStatus::Thinking
             && cancelled_at.elapsed() >= Duration::from_secs(5)
         {
             self.cancel_requested_at = None;
             self.thought_preview = None;
-            self.pending_permissions.clear();
+            self.cancel_pending_permissions();
             self.finalize_active_snapshot(false);
+            self.harness.send(HarnessCommand::ResetSession);
             self.harness_status = HarnessStatus::Ready {
-                agent_name: self.project.config.ai.harness.clone(),
+                agent_name: self.last_agent_name.clone(),
             };
             self.set_toast(
-                "Cancel timed out — press Ctrl+r to reset session if agent is busy",
+                "Cancel timed out — reset AI session cleanly",
                 ToastKind::Warning,
             );
         }
 
-        // If browser open was waiting for server startup, fall back to default_port after 4s
+        // Only fire browser fallback if the server is STILL starting
         if let Some((slug, started)) = self.pending_browser_open.clone()
             && started.elapsed() >= Duration::from_secs(4)
         {
             self.pending_browser_open = None;
-            let port = self
-                .preview
-                .active_port(self.project.config.preview.default_port);
-            self.open_post_url(&slug, port);
+            if self.preview.is_active() {
+                let port = self
+                    .preview
+                    .active_port(self.project.config.preview.default_port);
+                self.open_post_url(&slug, port);
+            }
         }
 
-        // Poll active post mtime every ~1s (4 ticks at 250ms) when not inline-editing
+        // Poll active post mtime every ~1s when not inline-editing
         if self.inline_editor.is_none()
             && self.tick_count.is_multiple_of(4)
-            && let Some(slug) = self.selected_post().map(|p| p.slug.clone())
-            && let Some(post) = self.posts.iter().find(|p| p.slug == slug)
+            && let Some((path, saved_mtime)) = self
+                .selected_post()
+                .map(|p| (p.path.clone(), p.modified))
         {
-            let disk_mtime = fs::metadata(&post.path).ok().and_then(|m| m.modified().ok());
-            if disk_mtime != post.modified {
-                self.reload_post_by_slug(&slug);
+            let disk_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+            if disk_mtime != saved_mtime {
+                self.reload_post_by_path(&path);
             }
         }
     }
 
     pub fn on_preview_event(&mut self, event: PreviewEvent) {
         match event {
-            PreviewEvent::Log(line) => self.preview.push_log(line),
-            PreviewEvent::PortDetected(port) => {
+            PreviewEvent::Log(gen_id, line) => {
+                if gen_id != self.preview.generation {
+                    return;
+                }
+                self.preview.push_log(line);
+            }
+            PreviewEvent::PortDetected(gen_id, port) => {
+                if gen_id != self.preview.generation || self.preview.status != PreviewStatus::Starting
+                {
+                    return;
+                }
                 self.preview.status = PreviewStatus::Running { port };
                 self.set_toast(
                     format!("Preview server running on http://localhost:{port}"),
@@ -382,6 +457,10 @@ impl App {
         match event {
             HarnessEvent::Status(status) => {
                 match &status {
+                    HarnessStatus::Ready { agent_name } => {
+                        self.last_agent_name = agent_name.clone();
+                        self.cancel_requested_at = None;
+                    }
                     HarnessStatus::AuthRequired(msg) => {
                         self.pending_permissions.clear();
                         self.thought_preview = None;
@@ -456,8 +535,8 @@ impl App {
                     });
                 }
                 self.chat_auto_scroll = true;
-                if let Some(slug) = self.active_turn_slug.clone() {
-                    self.reload_post_by_slug(&slug);
+                if let Some(path) = self.active_turn_path.clone() {
+                    self.reload_post_by_path(&path);
                 }
             }
             HarnessEvent::PermissionRequest {
@@ -473,6 +552,12 @@ impl App {
                     options,
                 });
                 self.chat_auto_scroll = true;
+                if !self.chat_open {
+                    self.set_toast(
+                        "AI is waiting for permission — press [a] to review",
+                        ToastKind::Warning,
+                    );
+                }
             }
             HarnessEvent::TurnComplete { .. } => {
                 self.thought_preview = None;
@@ -491,35 +576,51 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
-        if let Some(ed) = self.inline_editor.as_mut() {
-            ed.insert_paste(text);
-            return;
-        }
-        if matches!(self.modal, Modal::Form(_)) {
-            if let Some(form) = self.form.as_mut() {
+        // Check active modal FIRST so pastes never leak into the inline editor behind a confirmation modal
+        if self.modal != Modal::None {
+            if matches!(self.modal, Modal::Form(_))
+                && let Some(form) = self.form.as_mut()
+            {
                 form.push_str(text);
             }
             return;
         }
+        if let Some(ed) = self.inline_editor.as_mut() {
+            ed.insert_paste(text);
+            return;
+        }
         if self.filter_active {
-            let clean = text.replace(['\r', '\n'], " ");
+            let clean: String = text
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
             self.filter_query.push_str(&clean);
             self.apply_filter();
             return;
         }
         if self.focus == FocusPane::Chat && self.chat_open && self.pending_permissions.is_empty() {
-            let clean = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            let clean: String = text
+                .replace("\r\n", " ")
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
             self.chat_input.push_str(&clean);
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        // Global Ctrl-C quits cleanly, unless the inline editor has unsaved changes
+        // Global Ctrl-C checks for unsaved inline edits or dirty forms before quitting
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if self.inline_editor.as_ref().is_some_and(|e| e.dirty)
-                && !matches!(self.modal, Modal::ConfirmDiscardInlineEdit { .. })
-            {
+            if self.inline_editor.as_ref().is_some_and(|e| e.dirty) {
                 self.modal = Modal::ConfirmDiscardInlineEdit { quit_after: true };
+                return;
+            }
+            if matches!(self.modal, Modal::Form(_))
+                && self.form.as_ref().is_some_and(|f| f.any_dirty())
+            {
+                self.modal = Modal::ConfirmDiscardForm { quit_after: true };
                 return;
             }
             self.quit();
@@ -533,11 +634,10 @@ impl App {
                 self.handle_form_key(key);
                 return;
             }
-            Modal::ConfirmDelete { slug, .. } => {
+            Modal::ConfirmDelete { path, slug, .. } => {
                 match key.code {
-                    // Explicit `y` only — never Enter
                     KeyCode::Char('y') => {
-                        self.confirm_delete_post(&slug);
+                        self.confirm_delete_post(&path, &slug);
                         self.modal = Modal::None;
                     }
                     KeyCode::Char('n') | KeyCode::Esc => {
@@ -547,10 +647,10 @@ impl App {
                 }
                 return;
             }
-            Modal::ConfirmRevert { slug, .. } => {
+            Modal::ConfirmRevert { path, slug, .. } => {
                 match key.code {
                     KeyCode::Char('y') => {
-                        self.execute_revert_snapshot(&slug);
+                        self.execute_revert_snapshot(&path, &slug);
                         self.modal = Modal::None;
                     }
                     KeyCode::Char('n') | KeyCode::Esc => {
@@ -578,7 +678,26 @@ impl App {
                 }
                 return;
             }
+            Modal::ConfirmDiscardForm { quit_after } => {
+                match key.code {
+                    KeyCode::Char('y') => {
+                        self.form = None;
+                        self.modal = Modal::None;
+                        if quit_after {
+                            self.quit();
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Esc => {
+                        self.modal = Modal::Form(FormModalState {
+                            open_editor_after: false,
+                        });
+                    }
+                    _ => {}
+                }
+                return;
+            }
             Modal::Diff { mut scroll } => {
+                let max = self.max_diff_scroll.get();
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') => {
                         self.modal = Modal::None;
@@ -589,34 +708,88 @@ impl App {
                         self.prompt_revert_selected();
                         return;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        scroll = scroll.saturating_add(1).min(max);
+                    }
                     KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
-                    KeyCode::PageDown => scroll = scroll.saturating_add(12),
+                    KeyCode::PageDown => scroll = scroll.saturating_add(12).min(max),
                     KeyCode::PageUp => scroll = scroll.saturating_sub(12),
+                    KeyCode::Char('g') => scroll = 0,
+                    KeyCode::Char('G') => scroll = max,
                     _ => {}
                 }
                 self.modal = Modal::Diff { scroll };
                 return;
             }
-            Modal::ServerLogs { mut scroll } => {
+            Modal::ServerLogs {
+                mut scroll,
+                mut follow,
+            } => {
+                let max = self.max_logs_scroll.get();
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('L') => {
                         self.modal = Modal::None;
                         return;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1),
-                    KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
-                    KeyCode::PageDown => scroll = scroll.saturating_add(12),
-                    KeyCode::PageUp => scroll = scroll.saturating_sub(12),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if follow {
+                            scroll = max;
+                        }
+                        scroll = scroll.saturating_add(1).min(max);
+                        follow = scroll >= max;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if follow {
+                            scroll = max;
+                        }
+                        follow = false;
+                        scroll = scroll.saturating_sub(1);
+                    }
+                    KeyCode::PageDown => {
+                        if follow {
+                            scroll = max;
+                        }
+                        scroll = scroll.saturating_add(12).min(max);
+                        follow = scroll >= max;
+                    }
+                    KeyCode::PageUp => {
+                        if follow {
+                            scroll = max;
+                        }
+                        follow = false;
+                        scroll = scroll.saturating_sub(12);
+                    }
+                    KeyCode::Char('g') => {
+                        follow = false;
+                        scroll = 0;
+                    }
+                    KeyCode::Char('G') => {
+                        follow = true;
+                        scroll = max;
+                    }
                     _ => {}
                 }
-                self.modal = Modal::ServerLogs { scroll };
+                self.modal = Modal::ServerLogs { scroll, follow };
                 return;
             }
-            Modal::Help => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?')) {
-                    self.modal = Modal::None;
+            Modal::Help { mut scroll } => {
+                let max = self.max_help_scroll.get();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
+                        self.modal = Modal::None;
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        scroll = scroll.saturating_add(1).min(max);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown => scroll = scroll.saturating_add(10).min(max),
+                    KeyCode::PageUp => scroll = scroll.saturating_sub(10),
+                    KeyCode::Char('g') => scroll = 0,
+                    KeyCode::Char('G') => scroll = max,
+                    _ => {}
                 }
+                self.modal = Modal::Help { scroll };
                 return;
             }
         }
@@ -627,7 +800,7 @@ impl App {
             return;
         }
 
-        // Sidebar filter input mode
+        // Neovim-style bottom `/` filter input mode (with live Up/Down selection!)
         if self.filter_active {
             match key.code {
                 KeyCode::Esc => {
@@ -638,11 +811,15 @@ impl App {
                 KeyCode::Enter => {
                     self.filter_active = false;
                 }
+                KeyCode::Down => self.select_next_post(),
+                KeyCode::Up => self.select_prev_post(),
                 KeyCode::Backspace => {
                     self.filter_query.pop();
                     self.apply_filter();
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+                {
                     self.filter_query.push(c);
                     self.apply_filter();
                 }
@@ -658,16 +835,27 @@ impl App {
         }
 
         // Standard workspace keybindings
+        let max_prev = self.max_preview_scroll.get();
         match key.code {
             KeyCode::Char('q') => self.quit(),
-            KeyCode::Char('?') => self.modal = Modal::Help,
+            KeyCode::Char('?') => self.modal = Modal::Help { scroll: 0 },
             KeyCode::Tab => self.cycle_focus(),
             KeyCode::BackTab => self.cycle_focus_reverse(),
+            KeyCode::Esc => {
+                // Esc in normal mode clears any active filter!
+                if !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                    self.apply_filter();
+                    self.set_toast("Cleared search filter", ToastKind::Info);
+                }
+            }
 
             // Navigation
             KeyCode::Char('j') | KeyCode::Down => match self.focus {
                 FocusPane::Posts => self.select_next_post(),
-                FocusPane::Preview => self.preview_scroll = self.preview_scroll.saturating_add(2),
+                FocusPane::Preview => {
+                    self.preview_scroll = self.preview_scroll.saturating_add(2).min(max_prev);
+                }
                 FocusPane::Chat => {}
             },
             KeyCode::Char('k') | KeyCode::Up => match self.focus {
@@ -676,20 +864,21 @@ impl App {
                 FocusPane::Chat => {}
             },
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.preview_scroll = self.preview_scroll.saturating_add(12);
+                self.preview_scroll = self.preview_scroll.saturating_add(12).min(max_prev);
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.preview_scroll = self.preview_scroll.saturating_sub(12);
             }
             KeyCode::PageDown => {
-                self.preview_scroll = self.preview_scroll.saturating_add(12);
+                self.preview_scroll = self.preview_scroll.saturating_add(12).min(max_prev);
             }
             KeyCode::PageUp => {
                 self.preview_scroll = self.preview_scroll.saturating_sub(12);
             }
             KeyCode::Char('g') => self.preview_scroll = 0,
+            KeyCode::Char('G') => self.preview_scroll = max_prev,
 
-            // Filtering
+            // Filtering (Neovim-style bottom bar)
             KeyCode::Char('/') => {
                 self.focus = FocusPane::Posts;
                 self.filter_active = true;
@@ -708,6 +897,8 @@ impl App {
                     self.modal = Modal::Form(FormModalState {
                         open_editor_after: false,
                     });
+                } else {
+                    self.set_toast("No post selected", ToastKind::Warning);
                 }
             }
             KeyCode::Char('i') => {
@@ -716,14 +907,19 @@ impl App {
             KeyCode::Char('e') | KeyCode::Enter => {
                 if let Some(post) = self.selected_post() {
                     self.pending_editor = Some(post.path.clone());
+                } else {
+                    self.set_toast("No post selected", ToastKind::Warning);
                 }
             }
             KeyCode::Char('d') => {
                 if let Some(post) = self.selected_post() {
                     self.modal = Modal::ConfirmDelete {
+                        path: post.path.clone(),
                         slug: post.slug.clone(),
                         title: post.title(),
                     };
+                } else {
+                    self.set_toast("No post selected", ToastKind::Warning);
                 }
             }
 
@@ -734,17 +930,24 @@ impl App {
             }
             KeyCode::Char('p') => self.toggle_preview_server(),
             KeyCode::Char('o') => self.open_selected_in_browser(),
-            KeyCode::Char('L') => self.modal = Modal::ServerLogs { scroll: 0 },
+            KeyCode::Char('L') => {
+                self.modal = Modal::ServerLogs {
+                    scroll: self.max_logs_scroll.get(),
+                    follow: true,
+                };
+            }
 
             // AI drawer & diff/revert
-            KeyCode::Char('a') => self.toggle_chat_drawer(),
+            KeyCode::Char('a') => self.toggle_or_focus_chat_drawer(),
             KeyCode::Char('v') => {
                 if let Some(post) = self.selected_post() {
-                    if self.post_has_diff(&post.slug) {
+                    if self.post_has_diff(&post.path) {
                         self.modal = Modal::Diff { scroll: 0 };
                     } else {
                         self.set_toast("No AI edits to diff for this post yet", ToastKind::Info);
                     }
+                } else {
+                    self.set_toast("No post selected", ToastKind::Warning);
                 }
             }
             KeyCode::Char('u') => self.prompt_revert_selected(),
@@ -758,12 +961,44 @@ impl App {
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         if self.modal != Modal::None {
-            if let Modal::Diff { scroll } | Modal::ServerLogs { scroll } = &mut self.modal {
-                match mouse.kind {
-                    MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3),
-                    MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
-                    _ => {}
+            match &mut self.modal {
+                Modal::Diff { scroll } => {
+                    let max = self.max_diff_scroll.get();
+                    match mouse.kind {
+                        MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3).min(max),
+                        MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
+                        _ => {}
+                    }
                 }
+                Modal::ServerLogs { scroll, follow } => {
+                    let max = self.max_logs_scroll.get();
+                    match mouse.kind {
+                        MouseEventKind::ScrollDown => {
+                            if *follow {
+                                *scroll = max;
+                            }
+                            *scroll = scroll.saturating_add(3).min(max);
+                            *follow = *scroll >= max;
+                        }
+                        MouseEventKind::ScrollUp => {
+                            if *follow {
+                                *scroll = max;
+                            }
+                            *follow = false;
+                            *scroll = scroll.saturating_sub(3);
+                        }
+                        _ => {}
+                    }
+                }
+                Modal::Help { scroll } => {
+                    let max = self.max_help_scroll.get();
+                    match mouse.kind {
+                        MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3).min(max),
+                        MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -783,22 +1018,70 @@ impl App {
             return;
         }
 
+        let col = mouse.column;
+        let row = mouse.row;
+        let in_rect = |r: Rect| {
+            col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+        };
+
+        let posts_r = self.posts_area.get();
+        let preview_r = self.preview_area.get();
+        let chat_r = self.chat_area.get();
+
+        // Pointer-based click to focus pane and select devlog rows
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            if in_rect(posts_r) {
+                self.focus = FocusPane::Posts;
+                // Inner rows start at posts_r.y + 1; each ListItem is 2 lines tall
+                if row > posts_r.y && row + 1 < posts_r.y + posts_r.height {
+                    let rel_y = (row - posts_r.y - 1) as usize;
+                    let clicked_idx = self.list_state.offset() + rel_y / 2;
+                    if clicked_idx < self.filtered_indices.len() && clicked_idx != self.selected_idx
+                    {
+                        self.selected_idx = clicked_idx;
+                        self.list_state.select(Some(clicked_idx));
+                        self.preview_scroll = 0;
+                    }
+                }
+            } else if in_rect(preview_r) {
+                self.focus = FocusPane::Preview;
+            } else if self.chat_open && in_rect(chat_r) {
+                self.focus = FocusPane::Chat;
+            }
+            return;
+        }
+
+        // Pointer-based mouse wheel scrolling (scrolls pane under cursor, not just focused pane)
+        let target_pane = if in_rect(posts_r) {
+            FocusPane::Posts
+        } else if in_rect(preview_r) {
+            FocusPane::Preview
+        } else if self.chat_open && in_rect(chat_r) {
+            FocusPane::Chat
+        } else {
+            self.focus
+        };
+
+        let max_prev = self.max_preview_scroll.get();
         match mouse.kind {
-            MouseEventKind::ScrollDown => match self.focus {
+            MouseEventKind::ScrollDown => match target_pane {
                 FocusPane::Posts => self.select_next_post(),
-                FocusPane::Preview => self.preview_scroll = self.preview_scroll.saturating_add(3),
+                FocusPane::Preview => {
+                    self.preview_scroll = self.preview_scroll.saturating_add(3).min(max_prev);
+                }
                 FocusPane::Chat => {
                     if self.chat_auto_scroll {
                         self.chat_scroll = self.last_chat_max_scroll.get();
                         self.chat_auto_scroll = false;
                     }
-                    self.chat_scroll = self
-                        .chat_scroll
-                        .saturating_add(3)
-                        .min(self.last_chat_max_scroll.get());
+                    let max = self.last_chat_max_scroll.get();
+                    self.chat_scroll = self.chat_scroll.saturating_add(3).min(max);
+                    if self.chat_scroll >= max {
+                        self.chat_auto_scroll = true;
+                    }
                 }
             },
-            MouseEventKind::ScrollUp => match self.focus {
+            MouseEventKind::ScrollUp => match target_pane {
                 FocusPane::Posts => self.select_prev_post(),
                 FocusPane::Preview => self.preview_scroll = self.preview_scroll.saturating_sub(3),
                 FocusPane::Chat => {
@@ -818,7 +1101,6 @@ impl App {
             self.set_toast("No post selected", ToastKind::Warning);
             return;
         };
-        // Read fresh content from disk so inline editor is never stale
         let raw = fs::read_to_string(&post.path).unwrap_or_else(|_| post.raw.clone());
         let mtime = fs::metadata(&post.path).ok().and_then(|m| m.modified().ok());
         self.inline_editor = Some(InlineEditor::open(post.slug, post.path, mtime, &raw));
@@ -838,7 +1120,16 @@ impl App {
                     self.inline_editor = None;
                 }
             }
-            EditorAction::Save => {
+            EditorAction::Save | EditorAction::ForceSave => {
+                let force = matches!(
+                    key.code,
+                    KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL)
+                );
+                if !ed.dirty {
+                    self.inline_editor = None;
+                    self.set_toast("No changes to save", ToastKind::Info);
+                    return;
+                }
                 let target_path = ed.target_path.clone();
                 let target_slug = ed.target_slug.clone();
                 let expected_mtime = ed.loaded_mtime;
@@ -847,9 +1138,10 @@ impl App {
                 let current_mtime = fs::metadata(&target_path)
                     .ok()
                     .and_then(|m| m.modified().ok());
-                if expected_mtime.is_some() && current_mtime != expected_mtime {
+                if !force && expected_mtime.is_some() && current_mtime != expected_mtime {
+                    ed.save_conflict = true;
                     self.set_toast(
-                        "File changed on disk while editing! Press Esc to discard or reload first.",
+                        "File changed on disk! Press Ctrl+F to overwrite or Esc to discard.",
                         ToastKind::Error,
                     );
                     return;
@@ -858,7 +1150,7 @@ impl App {
                 match write_file_atomic(&target_path, &text) {
                     Ok(()) => {
                         self.inline_editor = None;
-                        self.reload_posts(Some(&target_slug));
+                        self.reload_posts(Some(&target_path));
                         self.set_toast(format!("Saved {target_slug}"), ToastKind::Success);
                     }
                     Err(err) => {
@@ -881,20 +1173,15 @@ impl App {
                 self.modal = Modal::None;
             }
             KeyCode::Right if form.is_on_list_field() => {
-                // Right arrow inserts top tag suggestion anytime
                 form.apply_tag_suggestion(&self.all_tags);
             }
-            KeyCode::Tab => {
-                // Only intercept Tab when user has typed a non-empty tag prefix; otherwise always move forward!
-                if form.has_active_tag_fragment()
-                    && !form.tag_suggestions(&self.all_tags).is_empty()
-                    && !key.modifiers.contains(KeyModifiers::SHIFT)
-                {
-                    form.apply_tag_suggestion(&self.all_tags);
-                } else {
-                    form.next_field();
-                }
+            KeyCode::Char(' ')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && form.is_on_list_field() =>
+            {
+                form.apply_tag_suggestion(&self.all_tags);
             }
+            // Tab ALWAYS moves to the next field (use Right or Ctrl+Space for tag autocomplete)
+            KeyCode::Tab => form.next_field(),
             KeyCode::BackTab => form.prev_field(),
             KeyCode::Down => form.next_field(),
             KeyCode::Up => form.prev_field(),
@@ -930,6 +1217,8 @@ impl App {
         }
 
         let field_values = form.to_field_values();
+        let dirty_keys = form.dirty_key_set();
+
         match form.mode {
             FormMode::NewPost => {
                 let desired = form.desired_slug();
@@ -974,6 +1263,7 @@ impl App {
                     present_keys: HashSet::new(),
                     raw_frontmatter: None,
                     detected_format: Some(self.project.config.frontmatter.format),
+                    use_crlf: false,
                     body,
                     raw: String::new(),
                     modified: None,
@@ -983,7 +1273,7 @@ impl App {
                     Ok(_) => {
                         self.modal = Modal::None;
                         self.filter_query.clear();
-                        self.reload_posts(Some(&slug));
+                        self.reload_posts(Some(&path));
                         self.preview_scroll = 0;
                         self.set_toast(format!("Created {slug}.{ext}"), ToastKind::Success);
                         if open_editor_after {
@@ -1002,7 +1292,15 @@ impl App {
                     return;
                 };
 
-                // Concurrent write guard: ensure file wasn't modified externally since form opened
+                if dirty_keys.is_empty() {
+                    self.modal = Modal::None;
+                    self.set_toast("No metadata changes", ToastKind::Info);
+                    if open_editor_after {
+                        self.pending_editor = Some(target_path);
+                    }
+                    return;
+                }
+
                 let current_mtime = fs::metadata(&target_path)
                     .ok()
                     .and_then(|m| m.modified().ok());
@@ -1023,26 +1321,19 @@ impl App {
                 let mut updated = original.clone();
                 updated.fields = field_values;
 
-                match save_edited_post(&original, &updated, &self.project.config) {
+                match save_edited_post(&original, &updated, &dirty_keys, &self.project.config) {
                     Ok(_) => {
                         let slug = updated.slug.clone();
                         if let Ok(reloaded) = load_post_with_slug(
                             &target_path,
-                            slug.clone(),
+                            slug,
                             &self.project.config,
                         ) {
                             self.posts[post_idx] = reloaded;
                         }
                         sort_posts(&mut self.posts, &self.project.config);
                         self.all_tags = collect_all_tags(&self.posts);
-                        self.apply_filter();
-                        if let Some(pos) = self
-                            .filtered_indices
-                            .iter()
-                            .position(|&i| self.posts[i].slug == slug)
-                        {
-                            self.selected_idx = pos;
-                        }
+                        self.apply_filter_preserving(Some(&target_path));
                         self.modal = Modal::None;
                         self.set_toast("Saved frontmatter metadata", ToastKind::Success);
                         if open_editor_after {
@@ -1059,7 +1350,16 @@ impl App {
     }
 
     fn handle_chat_key(&mut self, key: KeyEvent) {
-        // Inline permission approval takes priority (never bind Enter as approve!)
+        // Allow cycling panes even when a permission is pending so user can inspect the post first
+        if key.code == KeyCode::Tab {
+            self.cycle_focus();
+            return;
+        }
+        if key.code == KeyCode::BackTab {
+            self.cycle_focus_reverse();
+            return;
+        }
+
         if let Some(perm) = self.pending_permissions.front().cloned() {
             match key.code {
                 KeyCode::Char('y') => {
@@ -1082,7 +1382,7 @@ impl App {
                             option_id: Some(chosen),
                         });
                     } else {
-                        self.set_toast("Agent offered no allow option", ToastKind::Warning);
+                        self.set_toast("Agent offered no allow-always option", ToastKind::Warning);
                     }
                     return;
                 }
@@ -1101,27 +1401,30 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
-                if self.harness_status == HarnessStatus::Thinking {
-                    self.cancel_requested_at = Some(Instant::now());
+                if matches!(
+                    self.harness_status,
+                    HarnessStatus::Thinking | HarnessStatus::Connecting
+                ) {
+                    if self.harness_status == HarnessStatus::Thinking {
+                        self.cancel_requested_at = Some(Instant::now());
+                    }
                     self.harness.send(HarnessCommand::Cancel);
-                    self.set_toast("Cancelling AI turn...", ToastKind::Info);
+                    self.set_toast("Cancelling AI request...", ToastKind::Info);
                 } else {
                     self.focus = FocusPane::Preview;
                 }
             }
-            KeyCode::Tab => self.cycle_focus(),
-            KeyCode::BackTab => self.cycle_focus_reverse(),
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.chat_messages.clear();
                 self.thought_preview = None;
-                self.pending_permissions.clear();
+                self.cancel_pending_permissions();
                 self.finalize_active_snapshot(false);
                 self.cancel_requested_at = None;
                 self.harness.send(HarnessCommand::ResetSession);
                 self.set_toast("Started a fresh AI session", ToastKind::Info);
             }
             KeyCode::F(5) => {
-                self.pending_permissions.clear();
+                self.cancel_pending_permissions();
                 self.finalize_active_snapshot(false);
                 self.cancel_requested_at = None;
                 self.harness.send(HarnessCommand::Connect);
@@ -1151,10 +1454,19 @@ impl App {
             KeyCode::Enter => {
                 self.send_chat_prompt();
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
                 self.chat_input.push(c);
             }
             _ => {}
+        }
+    }
+
+    fn cancel_pending_permissions(&mut self) {
+        while let Some(perm) = self.pending_permissions.pop_front() {
+            self.harness.send(HarnessCommand::RespondPermission {
+                request_id: perm.request_id,
+                option_id: None,
+            });
         }
     }
 
@@ -1167,6 +1479,13 @@ impl App {
             HarnessStatus::Thinking => {
                 self.set_toast(
                     "Wait for the current response or press Esc to cancel",
+                    ToastKind::Warning,
+                );
+                return;
+            }
+            HarnessStatus::Connecting => {
+                self.set_toast(
+                    "Still connecting to ACP harness — try again in a moment",
                     ToastKind::Warning,
                 );
                 return;
@@ -1186,16 +1505,15 @@ impl App {
             return;
         };
 
-        // Read snapshot directly from disk so we never snapshot stale in-memory state
         let disk_raw = fs::read_to_string(&post.path).unwrap_or_else(|_| post.raw.clone());
         self.snapshots
-            .entry(post.slug.clone())
+            .entry(post.path.clone())
             .or_default()
             .push(PostSnapshot {
                 before_raw: disk_raw,
                 after_raw: None,
             });
-        self.active_turn_slug = Some(post.slug.clone());
+        self.active_turn_path = Some(post.path.clone());
 
         self.chat_input.clear();
         self.chat_messages.push(ChatMessage {
@@ -1236,7 +1554,12 @@ impl App {
         lines.join("\n")
     }
 
-    fn toggle_chat_drawer(&mut self) {
+    fn toggle_or_focus_chat_drawer(&mut self) {
+        if self.chat_open && self.focus != FocusPane::Chat {
+            // If already open in background, focus it instead of unexpectedly closing it
+            self.focus = FocusPane::Chat;
+            return;
+        }
         self.chat_open = !self.chat_open;
         if self.chat_open {
             self.focus = FocusPane::Chat;
@@ -1319,22 +1642,21 @@ impl App {
     }
 
     fn finalize_active_snapshot(&mut self, notify_on_change: bool) {
-        let Some(slug) = self.active_turn_slug.take() else {
+        let Some(path) = self.active_turn_path.take() else {
             return;
         };
-        self.reload_post_by_slug(&slug);
-        if let Some(post) = self.posts.iter().find(|p| p.slug == slug) {
+        self.reload_post_by_path(&path);
+        if let Some(post) = self.posts.iter().find(|p| p.path == path) {
+            let slug = post.slug.clone();
             let current_raw = post.raw.clone();
-            if let Some(stack) = self.snapshots.get_mut(&slug)
+            if let Some(stack) = self.snapshots.get_mut(&path)
                 && let Some(top) = stack.last_mut()
             {
                 if current_raw != top.before_raw {
                     top.after_raw = Some(current_raw);
                     if notify_on_change {
                         self.set_toast(
-                            format!(
-                                "AI updated {slug} — press [v] for diff or [u] to revert"
-                            ),
+                            format!("AI updated {slug} — press [v] for diff or [u] to revert"),
                             ToastKind::Success,
                         );
                     }
@@ -1347,39 +1669,46 @@ impl App {
 
     fn prompt_revert_selected(&mut self) {
         let Some(post) = self.selected_post().cloned() else {
+            self.set_toast("No post selected", ToastKind::Warning);
             return;
         };
-        let Some(snap) = self.snapshots.get(&post.slug).and_then(|s| s.last()) else {
+        if self.harness_status == HarnessStatus::Thinking
+            && self.active_turn_path.as_deref() == Some(post.path.as_path())
+        {
+            self.set_toast(
+                "Wait for AI turn to finish (or press Esc in chat) before reverting",
+                ToastKind::Warning,
+            );
+            return;
+        }
+        let Some(snap) = self.snapshots.get(&post.path).and_then(|s| s.last()) else {
             self.set_toast("No AI snapshot to revert for this post", ToastKind::Info);
             return;
         };
         let disk_raw = fs::read_to_string(&post.path).unwrap_or_else(|_| post.raw.clone());
-        // If `after_raw` wasn't recorded (e.g. turn interrupted/in-flight), warn whenever disk differs from `before_raw`
         let edited_after_ai = match snap.after_raw.as_deref() {
             Some(after) => disk_raw != after,
             None => disk_raw != snap.before_raw,
         };
         self.modal = Modal::ConfirmRevert {
+            path: post.path,
             slug: post.slug,
             edited_after_ai,
         };
     }
 
-    fn execute_revert_snapshot(&mut self, slug: &str) {
-        let Some(post) = self.posts.iter().find(|p| p.slug == slug).cloned() else {
-            return;
-        };
-        let Some(stack) = self.snapshots.get_mut(slug) else {
+    fn execute_revert_snapshot(&mut self, path: &Path, slug: &str) {
+        let Some(stack) = self.snapshots.get_mut(path) else {
             return;
         };
         let Some(snap) = stack.pop() else {
             return;
         };
 
-        match write_file_atomic(&post.path, &snap.before_raw) {
+        match write_file_atomic(path, &snap.before_raw) {
             Ok(()) => {
-                self.reload_post_by_slug(slug);
-                let remaining = self.snapshots.get(slug).map(|s| s.len()).unwrap_or(0);
+                self.reload_post_by_path(path);
+                let remaining = self.snapshots.get(path).map(|s| s.len()).unwrap_or(0);
                 let msg = if remaining > 0 {
                     format!("Reverted last AI turn on {slug} ({remaining} older snapshot(s) left)")
                 } else {
@@ -1388,28 +1717,25 @@ impl App {
                 self.set_toast(msg, ToastKind::Success);
             }
             Err(err) => {
-                self.snapshots.entry(slug.to_string()).or_default().push(snap);
+                self.snapshots.entry(path.to_path_buf()).or_default().push(snap);
                 self.set_toast(format!("Failed to revert: {err}"), ToastKind::Error);
             }
         }
     }
 
-    fn confirm_delete_post(&mut self, slug: &str) {
-        if let Some(post) = self.posts.iter().find(|p| p.slug == slug) {
-            let path = post.path.clone();
-            match trash_post(&self.project.root, &path, slug) {
-                Ok(dest) => {
-                    self.snapshots.remove(slug);
-                    self.reload_posts(None);
-                    self.preview_scroll = 0;
-                    let rel = dest
-                        .strip_prefix(&self.project.root)
-                        .unwrap_or(&dest)
-                        .display();
-                    self.set_toast(format!("Moved {slug} to {rel}"), ToastKind::Info);
-                }
-                Err(err) => self.set_toast(err.to_string(), ToastKind::Error),
+    fn confirm_delete_post(&mut self, path: &Path, slug: &str) {
+        match trash_post(&self.project.root, path, slug) {
+            Ok(dest) => {
+                self.snapshots.remove(path);
+                self.reload_posts(None);
+                self.preview_scroll = 0;
+                let rel = dest
+                    .strip_prefix(&self.project.root)
+                    .unwrap_or(&dest)
+                    .display();
+                self.set_toast(format!("Moved {slug} to {rel}"), ToastKind::Info);
             }
+            Err(err) => self.set_toast(err.to_string(), ToastKind::Error),
         }
     }
 
@@ -1417,16 +1743,24 @@ impl App {
         if self.filtered_indices.is_empty() {
             return;
         }
-        self.selected_idx = (self.selected_idx + 1).min(self.filtered_indices.len() - 1);
-        self.preview_scroll = 0;
+        let next = (self.selected_idx + 1).min(self.filtered_indices.len() - 1);
+        if next != self.selected_idx {
+            self.selected_idx = next;
+            self.list_state.select(Some(next));
+            self.preview_scroll = 0;
+        }
     }
 
     fn select_prev_post(&mut self) {
         if self.filtered_indices.is_empty() {
             return;
         }
-        self.selected_idx = self.selected_idx.saturating_sub(1);
-        self.preview_scroll = 0;
+        let prev = self.selected_idx.saturating_sub(1);
+        if prev != self.selected_idx {
+            self.selected_idx = prev;
+            self.list_state.select(Some(prev));
+            self.preview_scroll = 0;
+        }
     }
 
     fn cycle_focus(&mut self) {

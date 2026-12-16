@@ -96,7 +96,6 @@ pub async fn run(project: LoadedProject) -> Result<()> {
     let (harness_tx, mut harness_rx) = mpsc::unbounded_channel();
     let mut app = App::new(project, preview_tx, harness_tx)?;
 
-    // Install panic hook so a panic never leaves the user's terminal corrupted
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal_raw();
@@ -121,6 +120,8 @@ async fn event_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
 
     #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(unix)]
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -132,10 +133,20 @@ async fn event_loop(
             break;
         }
 
-        // Handle $EDITOR handoff cleanly by suspending TUI, running editor off the async worker, and always reloading
+        // Handle $EDITOR handoff cleanly:
+        // 1) Drop EventStream AND drain crossterm's stale mio wake token (`poll(0)`) so `terminal.clear()`
+        //    never fails with "cursor position could not be read within a normal duration" after Neovim `:q`!
+        // 2) Always re-clear & force full repaint on BOTH Ok and Err paths so failed launches never leave a blank screen.
         if let Some(editor_path) = app.pending_editor.take() {
             drop(events);
-            let editor_res = launch_editor(terminal, editor_path).await;
+            let _ = crossterm::event::poll(Duration::ZERO);
+
+            let editor_res = launch_editor(editor_path).await;
+
+            // Drain any residual tty replies/wakes before resetting ratatui's back buffer
+            let _ = crossterm::event::poll(Duration::ZERO);
+            force_full_repaint(terminal);
+
             // Always reload posts even if editor returned non-zero (e.g. `:w` then `:cq`)
             app.reload_posts(None);
             match editor_res {
@@ -148,7 +159,7 @@ async fn event_loop(
 
         #[cfg(unix)]
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = sigint.recv() => {
                 app.quit();
                 break;
             }
@@ -202,6 +213,17 @@ async fn event_loop(
     Ok(())
 }
 
+/// Reset ratatui's back buffer so the next `draw()` paints every cell (even if `cursor::position()` fails).
+fn force_full_repaint(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
+    if terminal.clear().is_err() {
+        // Fallback: recreate the terminal handle so ratatui starts with a blank back buffer
+        if let Ok(fresh) = Terminal::new(CrosstermBackend::new(io::stdout())) {
+            *terminal = fresh;
+            let _ = terminal.clear();
+        }
+    }
+}
+
 fn dispatch_crossterm_event(
     app: &mut App,
     maybe_event: Option<Result<Event, io::Error>>,
@@ -225,17 +247,11 @@ fn dispatch_crossterm_event(
     }
 }
 
-async fn launch_editor(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    path: PathBuf,
-) -> Result<()> {
+async fn launch_editor(path: PathBuf) -> Result<()> {
     restore_terminal_raw();
     let _restore = EditorRestoreGuard;
 
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "nvim".to_string());
-
+    let editor = resolve_editor_command();
     let parts = split_shell_words(&editor);
     let bin = parts
         .first()
@@ -253,24 +269,40 @@ async fn launch_editor(
     .await
     .context("Editor task panicked")??;
 
-    drop(_restore);
-    terminal.clear()?;
-
     if !status.success() {
-        anyhow::bail!("Editor exited with status {status}");
+        anyhow::bail!("Editor exited ({status})");
     }
     Ok(())
 }
 
-/// Minimal POSIX-style word splitter supporting single and double quotes for `$EDITOR`.
+fn resolve_editor_command() -> String {
+    std::env::var("VISUAL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| "nvim".to_string())
+}
+
+/// POSIX-style word splitter supporting single quotes, double quotes, and backslash escapes for `$EDITOR`.
 fn split_shell_words(input: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
 
     for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
         match ch {
+            '\\' if !in_single => escaped = true,
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             c if c.is_whitespace() && !in_single && !in_double => {
@@ -292,13 +324,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn splits_quoted_editor_paths() {
+    fn splits_quoted_and_escaped_editor_paths() {
         assert_eq!(
             split_shell_words("\"/Applications/Visual Studio Code.app/bin/code\" --wait"),
-            vec![
-                "/Applications/Visual Studio Code.app/bin/code",
-                "--wait"
-            ]
+            vec!["/Applications/Visual Studio Code.app/bin/code", "--wait"]
+        );
+        assert_eq!(
+            split_shell_words("/path/my\\ ed/ed.sh --flag"),
+            vec!["/path/my ed/ed.sh", "--flag"]
         );
         assert_eq!(split_shell_words("nvim -u NONE"), vec!["nvim", "-u", "NONE"]);
     }

@@ -1,10 +1,11 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap,
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::FieldKind;
 use crate::content::{DiffTag, compute_diff_hunks};
@@ -21,12 +22,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     frame.render_widget(Block::default().style(theme::base()), area);
 
+    // Graceful guard on ultra-tiny terminals so header/footer never collapse into garbage
+    if area.width < 30 || area.height < 8 {
+        let msg = Paragraph::new(format!(
+            "galley\nTerminal too small ({}×{})\nNeed ≥ 30×8",
+            area.width, area.height
+        ))
+        .alignment(Alignment::Center)
+        .style(theme::muted())
+        .wrap(Wrap { trim: true });
+        frame.render_widget(msg, area);
+        return;
+    }
+
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // Header bar
-            Constraint::Min(10),   // Main workspace
-            Constraint::Length(1), // Footer / status bar
+            Constraint::Min(0),    // Main workspace
+            Constraint::Length(1), // Footer / Neovim-style `/` search / toast bar
         ])
         .split(area);
 
@@ -38,121 +52,144 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.modal.clone() {
         Modal::None => {}
         Modal::Form(_) => draw_form_modal(frame, app, area),
-        Modal::ConfirmDelete { slug, title } => draw_delete_modal(frame, &slug, &title, area),
+        Modal::ConfirmDelete { slug, title, .. } => draw_delete_modal(frame, &slug, &title, area),
         Modal::ConfirmRevert {
             slug,
             edited_after_ai,
+            ..
         } => draw_revert_modal(frame, &slug, edited_after_ai, area),
         Modal::ConfirmDiscardInlineEdit { quit_after } => {
-            draw_discard_inline_modal(frame, quit_after, area)
+            draw_discard_modal(frame, "Unsaved Inline Edits", "inline edits", quit_after, area)
+        }
+        Modal::ConfirmDiscardForm { quit_after } => {
+            draw_discard_modal(frame, "Unsaved Form", "metadata form changes", quit_after, area)
         }
         Modal::Diff { scroll } => draw_diff_modal(frame, app, scroll, area),
-        Modal::ServerLogs { scroll } => draw_logs_modal(frame, app, scroll, area),
-        Modal::Help => draw_help_modal(frame, area),
+        Modal::ServerLogs { scroll, follow } => draw_logs_modal(frame, app, scroll, follow, area),
+        Modal::Help { scroll } => draw_help_modal(frame, app, scroll, area),
     }
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
-    let mut left_spans = vec![
-        Span::styled(" galley ", theme::pill(Mocha::MAUVE)),
-        Span::raw(" "),
-        Span::styled(
-            app.project.config.site.name.clone(),
-            Style::default()
-                .fg(Mocha::TEXT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  ({} posts)", app.posts.len()),
-            theme::muted(),
-        ),
-    ];
+    // Build prioritized right pills; drop lower-priority pills when width is tight
+    let mut pills: Vec<Span<'static>> = Vec::new();
 
-    if let Some(post) = app.selected_post() {
-        left_spans.push(Span::styled("  │  ", Style::default().fg(Mocha::SURFACE2)));
-        left_spans.push(Span::styled(
-            format!("{}.{}", post.slug, app.project.config.site.extension),
-            Style::default().fg(Mocha::SAPPHIRE),
-        ));
-    }
-
-    let mut right_spans: Vec<Span<'static>> = Vec::new();
-
-    if app.inline_editor.is_some() {
-        right_spans.push(Span::styled(" ✎ INLINE EDIT ", theme::pill(Mocha::PEACH)));
-        right_spans.push(Span::raw(" "));
+    if !app.pending_permissions.is_empty() && !app.chat_open {
+        pills.push(Span::styled(" ⚠ AI perm [a] ", theme::pill(Mocha::PEACH)));
+    } else if app.inline_editor.is_some() {
+        pills.push(Span::styled(" ✎ INLINE ", theme::pill(Mocha::PEACH)));
     } else if let Some(post) = app.selected_post()
-        && app.post_has_diff(&post.slug)
+        && app.post_has_diff(&post.path)
     {
-        right_spans.push(Span::styled(" Δ AI edited [v] ", theme::pill(Mocha::TEAL)));
-        right_spans.push(Span::raw(" "));
+        pills.push(Span::styled(" Δ AI [v] ", theme::pill(Mocha::TEAL)));
     }
 
-    match &app.preview.status {
+    let preview_pill = match &app.preview.status {
         PreviewStatus::Running { port } => {
-            right_spans.push(Span::styled(
-                format!(" ● :{port} "),
-                theme::pill(Mocha::GREEN),
-            ));
+            Span::styled(format!(" ● :{port} "), theme::pill(Mocha::GREEN))
         }
         PreviewStatus::Starting => {
             let spin = SPINNER[(app.tick_count as usize) % SPINNER.len()];
-            right_spans.push(Span::styled(
-                format!(" {spin} starting "),
-                theme::pill(Mocha::YELLOW),
-            ));
+            Span::styled(format!(" {spin} dev "), theme::pill(Mocha::YELLOW))
         }
-        PreviewStatus::Failed(_) => {
-            right_spans.push(Span::styled(" ✕ preview err ", theme::pill(Mocha::RED)));
-        }
-        PreviewStatus::Stopped => {
-            right_spans.push(Span::styled(
-                " ○ preview off ",
-                Style::default().fg(Mocha::OVERLAY1).bg(Mocha::SURFACE0),
-            ));
-        }
-    }
+        PreviewStatus::Failed(_) => Span::styled(" ✕ dev ", theme::pill(Mocha::RED)),
+        PreviewStatus::Stopped => Span::styled(
+            " ○ dev ",
+            Style::default().fg(Mocha::OVERLAY1).bg(Mocha::SURFACE0),
+        ),
+    };
 
-    right_spans.push(Span::raw(" "));
-
-    match &app.harness_status {
-        HarnessStatus::Ready { agent_name } => {
-            right_spans.push(Span::styled(
-                format!(" ✦ {} ", short_agent_name(agent_name)),
-                theme::pill(Mocha::LAVENDER),
-            ));
-        }
+    let ai_pill = match &app.harness_status {
+        HarnessStatus::Ready { agent_name } => Span::styled(
+            format!(" ✦ {} ", short_agent_name(agent_name)),
+            theme::pill(Mocha::LAVENDER),
+        ),
         HarnessStatus::Thinking => {
             let spin = SPINNER[(app.tick_count as usize) % SPINNER.len()];
-            right_spans.push(Span::styled(
-                format!(" {spin} AI thinking "),
-                theme::pill(Mocha::PEACH),
-            ));
+            Span::styled(format!(" {spin} AI "), theme::pill(Mocha::PEACH))
         }
         HarnessStatus::Connecting => {
             let spin = SPINNER[(app.tick_count as usize) % SPINNER.len()];
-            right_spans.push(Span::styled(
-                format!(" {spin} ACP... "),
-                theme::pill(Mocha::YELLOW),
-            ));
+            Span::styled(format!(" {spin} ACP "), theme::pill(Mocha::YELLOW))
         }
-        HarnessStatus::AuthRequired(_) => {
-            right_spans.push(Span::styled(" ⚠ AI auth ", theme::pill(Mocha::YELLOW)));
+        HarnessStatus::AuthRequired(_) => Span::styled(" ⚠ auth ", theme::pill(Mocha::YELLOW)),
+        HarnessStatus::Error(_) => Span::styled(" ✕ AI ", theme::pill(Mocha::RED)),
+        HarnessStatus::Disconnected => Span::styled(
+            format!(" ✦ {} ", short_agent_name(&app.project.config.ai.harness)),
+            Style::default().fg(Mocha::OVERLAY1).bg(Mocha::SURFACE0),
+        ),
+    };
+
+    // Prioritize AI pill + status pills over preview pill on narrow terminals
+    let max_right = (area.width as usize) / 2;
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    let mut right_w = 0usize;
+
+    // Candidate order: special status pills, preview pill, AI pill — keep AI always if possible
+    let mut candidates = Vec::new();
+    candidates.extend(pills);
+    candidates.push(preview_pill);
+    candidates.push(ai_pill);
+
+    // Try adding all; if over budget, drop preview pill first, then older status pills
+    let total_w: usize = candidates.iter().map(|s| s.width()).sum::<usize>()
+        + candidates.len().saturating_sub(1);
+    if total_w <= max_right {
+        for (i, p) in candidates.into_iter().enumerate() {
+            if i > 0 {
+                right_spans.push(Span::raw(" "));
+                right_w += 1;
+            }
+            right_w += p.width();
+            right_spans.push(p);
         }
-        HarnessStatus::Error(_) => {
-            right_spans.push(Span::styled(" ✕ AI err ", theme::pill(Mocha::RED)));
-        }
-        HarnessStatus::Disconnected => {
-            right_spans.push(Span::styled(
-                format!(" ✦ {} ", app.project.config.ai.harness),
-                Style::default().fg(Mocha::OVERLAY1).bg(Mocha::SURFACE0),
+    } else if let Some(last) = candidates.pop() {
+        right_w = last.width().min(max_right);
+        right_spans.push(last);
+    }
+
+    let left_budget = (area.width as usize).saturating_sub(right_w + 1);
+    let mut left_spans = vec![Span::styled(" galley ", theme::pill(Mocha::MAUVE))];
+    let mut used = 8usize;
+
+    let site_name = sanitize_single_line(&app.project.config.site.name);
+    if left_budget > used + 4 {
+        let name_budget = (left_budget - used - 1).min(24);
+        let name_str = truncate_ellipsis(&site_name, name_budget);
+        left_spans.push(Span::raw(" "));
+        used += 1 + name_str.width();
+        left_spans.push(Span::styled(
+            name_str,
+            Style::default()
+                .fg(Mocha::TEXT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let count_str = format!(" ({})", app.posts.len());
+    if used + count_str.width() <= left_budget {
+        used += count_str.width();
+        left_spans.push(Span::styled(count_str, theme::muted()));
+    }
+
+    if let Some(post) = app.selected_post()
+        && left_budget > used + 8
+    {
+        let sep = " │ ";
+        let fname = format!("{}.{}", post.slug, app.project.config.site.extension);
+        let rem = left_budget.saturating_sub(used + sep.width());
+        if rem >= 4 {
+            left_spans.push(Span::styled(sep, Style::default().fg(Mocha::SURFACE2)));
+            left_spans.push(Span::styled(
+                truncate_ellipsis(&fname, rem),
+                Style::default().fg(Mocha::SAPPHIRE),
             ));
         }
     }
 
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length(56)])
+        .constraints([Constraint::Min(10), Constraint::Length(right_w as u16)])
         .split(area);
 
     frame.render_widget(
@@ -161,7 +198,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     );
     frame.render_widget(
         Paragraph::new(Line::from(right_spans))
-            .alignment(ratatui::layout::Alignment::Right)
+            .alignment(Alignment::Right)
             .style(theme::surface()),
         chunks[1],
     );
@@ -184,6 +221,14 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
             .split(area)
     };
 
+    app.posts_area.set(columns[0]);
+    app.preview_area.set(columns[1]);
+    if app.chat_open && columns.len() > 2 {
+        app.chat_area.set(columns[2]);
+    } else {
+        app.chat_area.set(Rect::default());
+    }
+
     draw_posts_sidebar(frame, app, columns[0]);
     if app.inline_editor.is_some() {
         draw_inline_editor_pane(frame, app, columns[1]);
@@ -195,18 +240,31 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn draw_posts_sidebar(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_posts_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == FocusPane::Posts && app.inline_editor.is_none();
-    let title = format!(" Devlogs ({}/{}) ", app.filtered_indices.len(), app.posts.len());
+
+    let count_part = format!("({}/{})", app.filtered_indices.len(), app.posts.len());
+    let mut title_spans = vec![Span::styled(
+        format!(" Devlogs {count_part} "),
+        if focused {
+            theme::title_focused()
+        } else {
+            theme::title_unfocused()
+        },
+    )];
+
+    // When a search filter is committed (not currently typing in bottom bar), show a crisp pill on the border!
+    if !app.filter_query.is_empty() && !app.filter_active {
+        let max_q = (area.width as usize).saturating_sub(20).max(4);
+        let q_short = truncate_ellipsis(&app.filter_query, max_q);
+        title_spans.push(Span::styled(
+            format!(" /{q_short} "),
+            theme::pill(Mocha::PEACH),
+        ));
+    }
+
     let block = Block::default()
-        .title(Span::styled(
-            title,
-            if focused {
-                theme::title_focused()
-            } else {
-                theme::title_unfocused()
-            },
-        ))
+        .title(Line::from(title_spans))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(if focused {
@@ -219,69 +277,42 @@ fn draw_posts_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let show_filter = app.filter_active || !app.filter_query.is_empty();
-    let (filter_area, list_area) = if show_filter {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(inner);
-        (Some(split[0]), split[1])
-    } else {
-        (None, inner)
-    };
-
-    if let Some(f_area) = filter_area {
-        let cursor = if app.filter_active { "▌" } else { "" };
-        let filter_line = Line::from(vec![
-            Span::styled(
-                " / ",
-                Style::default()
-                    .fg(Mocha::MAUVE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{}{cursor}", app.filter_query),
-                Style::default().fg(Mocha::TEXT),
-            ),
-        ]);
-        frame.render_widget(
-            Paragraph::new(filter_line).style(Style::default().bg(Mocha::SURFACE0)),
-            f_area,
-        );
-    }
-
     if app.filtered_indices.is_empty() {
         let empty_msg = if app.posts.is_empty() {
-            "No posts yet.\nPress [n] to create one."
+            "No devlogs yet.\nPress [n] to create one."
         } else {
-            "No matching posts.\nPress [Esc] to clear filter."
+            "No matching devlogs.\nPress [Esc] to clear filter."
         };
         frame.render_widget(
             Paragraph::new(empty_msg)
                 .style(theme::muted())
                 .wrap(Wrap { trim: true }),
-            list_area,
+            inner,
         );
         return;
     }
 
+    let row_budget = inner.width.saturating_sub(3) as usize;
     let items: Vec<ListItem> = app
         .filtered_indices
         .iter()
         .map(|&idx| {
             let post = &app.posts[idx];
-            let modified_dot = if app.post_has_diff(&post.slug) {
+            let has_diff = app.post_has_diff(&post.path);
+            let modified_dot = if has_diff {
                 Span::styled("● ", Style::default().fg(Mocha::TEAL))
             } else {
                 Span::raw("  ")
             };
 
+            let title_clean = sanitize_single_line(&post.title());
+            let title_fit = truncate_ellipsis(&title_clean, row_budget.saturating_sub(1));
             let title_line = Line::from(vec![
                 modified_dot,
-                Span::styled(post.title(), Style::default().fg(Mocha::TEXT)),
+                Span::styled(title_fit, Style::default().fg(Mocha::TEXT)),
             ]);
 
-            let date = post.date();
+            let date_short = shorten_date(&post.date());
             let tags_preview = post
                 .tags()
                 .into_iter()
@@ -290,17 +321,19 @@ fn draw_posts_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                 .join(", ");
 
             let mut meta_spans = vec![Span::raw("  ")];
-            if !date.is_empty() {
-                meta_spans.push(Span::styled(date, Style::default().fg(Mocha::OVERLAY1)));
+            let mut meta_rem = row_budget.saturating_sub(1);
+            if !date_short.is_empty() && meta_rem > 0 {
+                let d_fit = truncate_ellipsis(&date_short, meta_rem);
+                meta_rem = meta_rem.saturating_sub(d_fit.width());
+                meta_spans.push(Span::styled(d_fit, Style::default().fg(Mocha::OVERLAY1)));
             }
-            if !tags_preview.is_empty() {
-                if !post.date().is_empty() {
+            if !tags_preview.is_empty() && meta_rem > 4 {
+                if !date_short.is_empty() {
                     meta_spans.push(Span::styled(" · ", Style::default().fg(Mocha::SURFACE2)));
+                    meta_rem = meta_rem.saturating_sub(3);
                 }
-                meta_spans.push(Span::styled(
-                    tags_preview,
-                    Style::default().fg(Mocha::TEAL),
-                ));
+                let t_fit = truncate_ellipsis(&sanitize_single_line(&tags_preview), meta_rem);
+                meta_spans.push(Span::styled(t_fit, Style::default().fg(Mocha::TEAL)));
             }
             let meta_line = Line::from(meta_spans);
 
@@ -308,14 +341,20 @@ fn draw_posts_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let mut state = ListState::default();
-    state.select(Some(app.selected_idx));
+    app.list_state.select(Some(app.selected_idx));
 
     let list = List::new(items)
         .highlight_style(theme::selected_row())
         .highlight_symbol("▎");
 
-    frame.render_stateful_widget(list, list_area, &mut state);
+    frame.render_stateful_widget(list, inner, &mut app.list_state);
+}
+
+/// Visual cell item mapping each character in a logical editor line to its display string & width.
+struct VisualAtom {
+    char_idx: usize,
+    display: String,
+    width: usize,
 }
 
 fn draw_inline_editor_pane(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -324,8 +363,13 @@ fn draw_inline_editor_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let dirty_mark = if ed.dirty { "● " } else { "" };
+    let conflict_hint = if ed.save_conflict {
+        " · Ctrl+F Overwrite"
+    } else {
+        ""
+    };
     let title = format!(
-        " {dirty_mark}Editing {} (Ln {}, Col {}) · Ctrl+S Save · Esc Cancel ",
+        " {dirty_mark}Editing {} (Ln {}, Col {}) · Ctrl+S Save{conflict_hint} · Esc Cancel ",
         ed.target_slug,
         ed.row + 1,
         ed.col + 1
@@ -333,7 +377,7 @@ fn draw_inline_editor_pane(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let block = Block::default()
         .title(Span::styled(
-            title,
+            truncate_ellipsis(&title, area.width.saturating_sub(2) as usize),
             Style::default()
                 .fg(Mocha::PEACH)
                 .add_modifier(Modifier::BOLD),
@@ -346,30 +390,71 @@ fn draw_inline_editor_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // Visual soft-wrapping so long markdown paragraphs never clip off the right edge
-    const GUTTER_W: usize = 7; // "1234 │ "
-    let text_w = (inner.width as usize).saturating_sub(GUTTER_W).max(8);
+    if inner.width < 4 || inner.height == 0 {
+        return;
+    }
+
+    let line_num_digits = ed.lines.len().max(1).to_string().len().max(3);
+    let gutter_w = line_num_digits + 3; // "{num} │ "
+    let text_w = (inner.width as usize).saturating_sub(gutter_w).max(1);
 
     let mut visual_lines: Vec<Line<'static>> = Vec::new();
     let mut cursor_visual_row: usize = 0;
 
     for (line_idx, line_text) in ed.lines.iter().enumerate() {
         let is_cursor_line = line_idx == ed.row;
-        let chars: Vec<char> = line_text.chars().collect();
-        let total_chars = chars.len();
-        let cursor_col = ed.col.min(total_chars);
+        let char_count = line_text.chars().count();
+        let cursor_col = ed.col.min(char_count);
 
-        // Split logical line into wrapped chunks of `text_w` chars (always at least 1 chunk)
-        let mut chunk_start = 0usize;
-        let mut chunk_idx = 0usize;
-        loop {
-            let chunk_end = (chunk_start + text_w).min(total_chars);
-            let is_last_chunk = chunk_end == total_chars;
-
-            let gutter_str = if chunk_idx == 0 {
-                format!("{:>4} │ ", line_idx + 1)
+        // Expand each char into a VisualAtom with accurate display width (`\t` -> 4 spaces, wide CJK/emoji -> 2 cols)
+        let mut atoms: Vec<VisualAtom> = Vec::with_capacity(char_count + 1);
+        for (ci, ch) in line_text.chars().enumerate() {
+            if ch == '\t' {
+                atoms.push(VisualAtom {
+                    char_idx: ci,
+                    display: "    ".to_string(),
+                    width: 4,
+                });
             } else {
-                "     │ ".to_string()
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                atoms.push(VisualAtom {
+                    char_idx: ci,
+                    display: ch.to_string(),
+                    width: w,
+                });
+            }
+        }
+        // Synthetic end-of-line atom so cursor at `col == char_count` always wraps cleanly onto the next row if full!
+        let eol_idx = char_count;
+
+        // Partition atoms into display-width-bounded visual rows
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        let mut cur_row: Vec<usize> = Vec::new();
+        let mut cur_w = 0usize;
+
+        for (ai, atom) in atoms.iter().enumerate() {
+            let aw = atom.width;
+            if cur_w > 0 && cur_w + aw > text_w {
+                rows.push(std::mem::take(&mut cur_row));
+                cur_w = 0;
+            }
+            cur_row.push(ai);
+            cur_w += aw;
+        }
+        // If cursor is at EOL and current row is already completely full, give EOL its own visual row so cursor stays visible!
+        let cursor_at_eol = is_cursor_line && cursor_col == eol_idx;
+        let eol_needs_new_row = cursor_at_eol && !cur_row.is_empty() && cur_w >= text_w;
+        rows.push(cur_row);
+        if eol_needs_new_row {
+            rows.push(Vec::new());
+        }
+
+        let total_rows = rows.len();
+        for (r_idx, atom_indices) in rows.into_iter().enumerate() {
+            let gutter_str = if r_idx == 0 {
+                format!("{:>width$} │ ", line_idx + 1, width = line_num_digits)
+            } else {
+                format!("{} │ ", " ".repeat(line_num_digits))
             };
             let gutter_style = if is_cursor_line {
                 Style::default()
@@ -380,54 +465,51 @@ fn draw_inline_editor_pane(frame: &mut Frame, app: &mut App, area: Rect) {
             };
 
             let mut spans = vec![Span::styled(gutter_str, gutter_style)];
-
-            let cursor_in_chunk = is_cursor_line
-                && cursor_col >= chunk_start
-                && (cursor_col < chunk_end || (is_last_chunk && cursor_col == chunk_end));
-
-            if cursor_in_chunk {
-                cursor_visual_row = visual_lines.len();
-                let rel = cursor_col - chunk_start;
-                let before: String = chars[chunk_start..chunk_start + rel].iter().collect();
-                let cursor_char = chars
-                    .get(chunk_start + rel)
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| " ".to_string());
-                let after: String = if chunk_start + rel < chunk_end {
-                    chars[chunk_start + rel + 1..chunk_end].iter().collect()
-                } else {
-                    String::new()
-                };
-
-                spans.push(Span::styled(
-                    before,
-                    Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0),
-                ));
-                spans.push(Span::styled(
-                    cursor_char,
-                    Style::default().fg(Mocha::CRUST).bg(Mocha::PEACH),
-                ));
-                spans.push(Span::styled(
-                    after,
-                    Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0),
-                ));
+            let normal_bg = if is_cursor_line {
+                Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0)
             } else {
-                let seg: String = chars[chunk_start..chunk_end].iter().collect();
-                let seg_style = if is_cursor_line {
-                    Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE0)
+                Style::default().fg(Mocha::TEXT)
+            };
+            let cursor_style = Style::default().fg(Mocha::CRUST).bg(Mocha::PEACH);
+
+            let mut before = String::new();
+            let mut cursor_str: Option<String> = None;
+            let mut after = String::new();
+
+            for &ai in &atom_indices {
+                let atom = &atoms[ai];
+                if is_cursor_line && atom.char_idx == cursor_col {
+                    cursor_visual_row = visual_lines.len();
+                    // If cursor lands on a zero-width combining mark, render a highlighted space so it's visible!
+                    let shown = if atom.width == 0 {
+                        " ".to_string()
+                    } else {
+                        atom.display.clone()
+                    };
+                    cursor_str = Some(shown);
+                } else if cursor_str.is_some() {
+                    after.push_str(&atom.display);
                 } else {
-                    Style::default().fg(Mocha::TEXT)
-                };
-                spans.push(Span::styled(seg, seg_style));
+                    before.push_str(&atom.display);
+                }
+            }
+
+            if cursor_at_eol && r_idx + 1 == total_rows {
+                cursor_visual_row = visual_lines.len();
+                cursor_str = Some(" ".to_string());
+            }
+
+            if !before.is_empty() {
+                spans.push(Span::styled(before, normal_bg));
+            }
+            if let Some(c) = cursor_str {
+                spans.push(Span::styled(c, cursor_style));
+            }
+            if !after.is_empty() {
+                spans.push(Span::styled(after, normal_bg));
             }
 
             visual_lines.push(Line::from(spans));
-
-            if is_last_chunk {
-                break;
-            }
-            chunk_start = chunk_end;
-            chunk_idx += 1;
         }
     }
 
@@ -478,13 +560,19 @@ fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(block, area);
 
     let Some(post) = app.selected_post() else {
+        app.max_preview_scroll.set(0);
         frame.render_widget(
-            Paragraph::new("Select or create a post ([n]) to preview it here.")
-                .style(theme::muted()),
+            Paragraph::new("Select or create a devlog ([n]) to preview it here.")
+                .style(theme::muted())
+                .wrap(Wrap { trim: true }),
             inner,
         );
         return;
     };
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     if app.raw_markdown {
         let raw_lines: Vec<Line<'static>> = post
@@ -497,31 +585,28 @@ fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
                         format!("{:>3} │ ", idx + 1),
                         Style::default().fg(Mocha::SURFACE2),
                     ),
-                    Span::styled(line.to_string(), Style::default().fg(Mocha::TEXT)),
+                    Span::styled(line.replace('\t', "    "), Style::default().fg(Mocha::TEXT)),
                 ])
             })
             .collect();
 
-        let para = Paragraph::new(Text::from(raw_lines))
-            .wrap(Wrap { trim: false })
-            .scroll((app.preview_scroll, 0));
-        frame.render_widget(para, inner);
+        let para = Paragraph::new(Text::from(raw_lines)).wrap(Wrap { trim: false });
+        let total = para.line_count(inner.width);
+        let max_scroll = total
+            .saturating_sub(inner.height as usize)
+            .min(u16::MAX as usize) as u16;
+        app.max_preview_scroll.set(max_scroll);
+        frame.render_widget(para.scroll((app.preview_scroll.min(max_scroll), 0)), inner);
         return;
     }
 
-    // Rendered mode: compact frontmatter header card + rendered markdown body
+    // Rendered mode: dynamically sized frontmatter card + dedicated 1-row divider + width-aware Markdown body
     let has_desc = !post.description().trim().is_empty();
     let has_tags = !post.tags().is_empty();
-    let meta_height = 2 + u16::from(has_desc) + u16::from(has_tags) + 1;
-
-    let split = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(meta_height), Constraint::Min(3)])
-        .split(inner);
 
     let mut meta_lines = vec![
         Line::from(Span::styled(
-            post.title(),
+            sanitize_single_line(&post.title()),
             Style::default()
                 .fg(Mocha::MAUVE)
                 .add_modifier(Modifier::BOLD),
@@ -550,7 +635,7 @@ fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
 
     if has_desc {
         meta_lines.push(Line::from(Span::styled(
-            post.description(),
+            sanitize_single_line(&post.description()),
             Style::default()
                 .fg(Mocha::SUBTEXT1)
                 .add_modifier(Modifier::ITALIC),
@@ -560,27 +645,50 @@ fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
     if has_tags {
         let mut tag_spans = Vec::new();
         for tag in post.tags() {
-            tag_spans.push(Span::styled(format!(" #{tag} "), theme::tag_chip()));
+            tag_spans.push(Span::styled(
+                format!(" #{} ", sanitize_single_line(&tag)),
+                theme::tag_chip(),
+            ));
             tag_spans.push(Span::raw(" "));
         }
         meta_lines.push(Line::from(tag_spans));
     }
 
-    meta_lines.push(Line::from(Span::styled(
-        "─".repeat(split[0].width.saturating_sub(1) as usize),
-        Style::default().fg(Mocha::SURFACE1),
-    )));
+    let meta_para = Paragraph::new(Text::from(meta_lines)).wrap(Wrap { trim: true });
+    let needed_meta_h = meta_para.line_count(inner.width).min(u16::MAX as usize) as u16;
+    let max_meta_h = (inner.height / 2).max(2);
+    let meta_h = needed_meta_h.min(max_meta_h);
 
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(meta_h),
+            Constraint::Length(1), // Dedicated divider so it is never pushed off
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    frame.render_widget(meta_para, split[0]);
     frame.render_widget(
-        Paragraph::new(Text::from(meta_lines)).wrap(Wrap { trim: true }),
-        split[0],
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(split[1].width as usize),
+            Style::default().fg(Mocha::SURFACE1),
+        ))),
+        split[1],
     );
 
-    let rendered = render_markdown(&post.body);
-    let body_para = Paragraph::new(rendered)
-        .wrap(Wrap { trim: false })
-        .scroll((app.preview_scroll, 0));
-    frame.render_widget(body_para, split[1]);
+    let rendered = render_markdown(&post.body, split[2].width);
+    let body_para = Paragraph::new(rendered).wrap(Wrap { trim: false });
+    let total = body_para.line_count(split[2].width.max(1));
+    let max_scroll = total
+        .saturating_sub(split[2].height as usize)
+        .min(u16::MAX as usize) as u16;
+    app.max_preview_scroll.set(max_scroll);
+
+    frame.render_widget(
+        body_para.scroll((app.preview_scroll.min(max_scroll), 0)),
+        split[2],
+    );
 }
 
 fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
@@ -606,207 +714,236 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let perm_height = if !app.pending_permissions.is_empty() {
-        4
-    } else {
-        0
-    };
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(4),              // Transcript
-            Constraint::Length(perm_height), // Permission bar (if any)
-            Constraint::Length(3),           // Input box
-        ])
-        .split(inner);
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if app.chat_messages.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Ask AI to improve structure, tighten prose, fix typos, or suggest tags/description.",
-            theme::muted(),
-        )));
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "Examples:",
-            Style::default()
-                .fg(Mocha::LAVENDER)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(Span::styled(
-            " • Tighten the intro and add clearer headings",
-            theme::subtext(),
-        )));
-        lines.push(Line::from(Span::styled(
-            " • Write a punchy description and suggest tags",
-            theme::subtext(),
-        )));
-        lines.push(Line::from(Span::styled(
-            " • Review this post without editing it yet",
-            theme::subtext(),
-        )));
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "Snapshots are saved before each AI turn (Tab out, then [v] diff / [u] revert).",
-            theme::muted(),
-        )));
-    } else {
-        for msg in &app.chat_messages {
-            match &msg.role {
-                ChatRole::User => {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            "you ",
-                            Style::default()
-                                .fg(Mocha::BLUE)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(msg.content.clone(), Style::default().fg(Mocha::TEXT)),
-                    ]));
-                    lines.push(Line::default());
-                }
-                ChatRole::Assistant => {
-                    lines.push(Line::from(Span::styled(
-                        "assistant",
-                        Style::default()
-                            .fg(Mocha::MAUVE)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                    let md = render_markdown(&msg.content);
-                    lines.extend(md.lines);
-                    lines.push(Line::default());
-                }
-                ChatRole::Tool { status, .. } => {
-                    let status_color = match status.as_str() {
-                        "completed" => Mocha::GREEN,
-                        "failed" | "error" => Mocha::RED,
-                        _ => Mocha::YELLOW,
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled("⚙ ", Style::default().fg(status_color)),
-                        Span::styled(msg.content.clone(), Style::default().fg(Mocha::SUBTEXT0)),
-                        Span::styled(format!(" [{status}]"), Style::default().fg(status_color)),
-                    ]));
-                }
-                ChatRole::System => {
-                    for l in msg.content.lines() {
-                        lines.push(Line::from(Span::styled(
-                            l.to_string(),
-                            Style::default().fg(Mocha::PEACH),
-                        )));
-                    }
-                    lines.push(Line::default());
-                }
-            }
-        }
+    if inner.width < 6 || inner.height < 3 {
+        return;
     }
 
-    if app.harness_status == HarnessStatus::Thinking {
-        let spin = SPINNER[(app.tick_count as usize) % SPINNER.len()];
-        let detail = app
-            .thought_preview
-            .as_deref()
-            .map(|t| t.replace('\n', " "))
-            .unwrap_or_else(|| "Thinking...".to_string());
-        lines.push(Line::from(vec![
-            Span::styled(format!("{spin} "), Style::default().fg(Mocha::PEACH)),
-            Span::styled(
-                detail,
-                Style::default()
-                    .fg(Mocha::OVERLAY1)
-                    .add_modifier(Modifier::ITALIC),
-            ),
-        ]));
-    }
-
-    let total_lines = word_wrapped_line_count(&lines, layout[0].width.max(1));
-    let transcript = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
-    let max_scroll = total_lines
-        .saturating_sub(layout[0].height as usize)
-        .min(u16::MAX as usize) as u16;
-    app.last_chat_max_scroll.set(max_scroll);
-
-    let scroll = if app.chat_auto_scroll {
-        max_scroll
-    } else {
-        app.chat_scroll.min(max_scroll)
-    };
-
-    frame.render_widget(transcript.scroll((scroll, 0)), layout[0]);
-
-    if let Some(perm) = app.pending_permissions.front() {
+    // Build permission bar first so we know its exact wrapped height and prioritize it over transcript
+    let perm_widget_and_h = app.pending_permissions.front().map(|perm| {
         let queue_suffix = if app.pending_permissions.len() > 1 {
-            format!(" (+{} more)", app.pending_permissions.len() - 1)
+            format!(" (+{})", app.pending_permissions.len() - 1)
         } else {
             String::new()
         };
-        let perm_block = Block::default()
-            .title(Span::styled(
-                format!(" Permission Required{queue_suffix} "),
-                theme::warning_style(),
-            ))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Mocha::PEACH))
-            .style(Style::default().bg(Mocha::MANTLE));
-
-        let allow_once_label = perm
-            .options
-            .iter()
-            .find(|o| o.kind == "allow_once")
-            .map(|o| o.name.as_str())
-            .unwrap_or("Allow once");
-        let allow_always_label = perm
-            .options
-            .iter()
-            .find(|o| o.kind == "allow_always")
-            .map(|o| o.name.as_str())
-            .unwrap_or("Always");
-        let reject_label = perm
-            .options
-            .iter()
-            .find(|o| o.kind.starts_with("reject"))
-            .map(|o| o.name.as_str())
-            .unwrap_or("Reject");
-
-        let perm_text = vec![
-            Line::from(Span::styled(
-                format!("{} ({})", perm.title, perm.kind),
-                Style::default().fg(Mocha::TEXT),
-            )),
+        let compact = inner.width < 34;
+        let opts_line = if compact {
+            Line::from(vec![
+                Span::styled("[y]", theme::success_style()),
+                Span::raw("/"),
+                Span::styled("[a]", Style::default().fg(Mocha::BLUE).add_modifier(Modifier::BOLD)),
+                Span::raw("/"),
+                Span::styled("[n]", theme::error_style()),
+            ])
+        } else {
+            let allow_once_label = perm
+                .options
+                .iter()
+                .find(|o| o.kind == "allow_once")
+                .map(|o| o.name.as_str())
+                .unwrap_or("Allow");
+            let allow_always_label = perm
+                .options
+                .iter()
+                .find(|o| o.kind == "allow_always")
+                .map(|o| o.name.as_str())
+                .unwrap_or("Always");
+            let reject_label = perm
+                .options
+                .iter()
+                .find(|o| o.kind.starts_with("reject"))
+                .map(|o| o.name.as_str())
+                .unwrap_or("Reject");
             Line::from(vec![
                 Span::styled("[y] ", theme::success_style()),
-                Span::styled(
-                    format!("{allow_once_label}  "),
-                    Style::default().fg(Mocha::SUBTEXT1),
-                ),
+                Span::styled(format!("{allow_once_label} "), Style::default().fg(Mocha::SUBTEXT1)),
                 Span::styled(
                     "[a] ",
                     Style::default()
                         .fg(Mocha::BLUE)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!("{allow_always_label}  "),
-                    Style::default().fg(Mocha::SUBTEXT1),
-                ),
+                Span::styled(format!("{allow_always_label} "), Style::default().fg(Mocha::SUBTEXT1)),
                 Span::styled("[n] ", theme::error_style()),
                 Span::styled(reject_label.to_string(), Style::default().fg(Mocha::SUBTEXT1)),
-            ]),
+            ])
+        };
+
+        let perm_lines = vec![
+            Line::from(Span::styled(
+                format!("{} ({})", perm.title, perm.kind),
+                Style::default().fg(Mocha::TEXT),
+            )),
+            opts_line,
         ];
-        frame.render_widget(Paragraph::new(perm_text).block(perm_block), layout[1]);
+        let perm_para = Paragraph::new(perm_lines).wrap(Wrap { trim: true });
+        let content_h = perm_para
+            .line_count(inner.width.saturating_sub(2).max(1))
+            .min(6) as u16;
+        let total_h = (content_h + 2).min(inner.height.saturating_sub(3).max(3));
+        (perm_para, queue_suffix, total_h)
+    });
+
+    let perm_height = perm_widget_and_h
+        .as_ref()
+        .map(|(_, _, h)| *h)
+        .unwrap_or(0);
+
+    // Give permission bar and prompt box priority over transcript (`Min(0)`) on short terminals
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(0),              // Transcript
+            Constraint::Length(perm_height), // Permission bar (if any)
+            Constraint::Length(3),           // Prompt input box
+        ])
+        .split(inner);
+
+    if layout[0].height > 0 {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if app.chat_messages.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "Ask AI to improve structure, tighten prose, fix typos, or suggest tags/description.",
+                theme::muted(),
+            )));
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Examples:",
+                Style::default()
+                    .fg(Mocha::LAVENDER)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                " • Tighten the intro and add clearer headings",
+                theme::subtext(),
+            )));
+            lines.push(Line::from(Span::styled(
+                " • Write a punchy description and suggest tags",
+                theme::subtext(),
+            )));
+            lines.push(Line::from(Span::styled(
+                " • Review this post without editing it yet",
+                theme::subtext(),
+            )));
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Snapshots are saved before each AI turn (Tab out, then [v] diff / [u] revert).",
+                theme::muted(),
+            )));
+        } else {
+            for msg in &app.chat_messages {
+                match &msg.role {
+                    ChatRole::User => {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                "you ",
+                                Style::default()
+                                    .fg(Mocha::BLUE)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(msg.content.clone(), Style::default().fg(Mocha::TEXT)),
+                        ]));
+                        lines.push(Line::default());
+                    }
+                    ChatRole::Assistant => {
+                        lines.push(Line::from(Span::styled(
+                            "assistant",
+                            Style::default()
+                                .fg(Mocha::MAUVE)
+                                .add_modifier(Modifier::BOLD),
+                        )));
+                        let md = render_markdown(&msg.content, layout[0].width);
+                        lines.extend(md.lines);
+                        lines.push(Line::default());
+                    }
+                    ChatRole::Tool { status, .. } => {
+                        let status_color = match status.as_str() {
+                            "completed" => Mocha::GREEN,
+                            "failed" | "error" => Mocha::RED,
+                            _ => Mocha::YELLOW,
+                        };
+                        lines.push(Line::from(vec![
+                            Span::styled("⚙ ", Style::default().fg(status_color)),
+                            Span::styled(msg.content.clone(), Style::default().fg(Mocha::SUBTEXT0)),
+                            Span::styled(format!(" [{status}]"), Style::default().fg(status_color)),
+                        ]));
+                    }
+                    ChatRole::System => {
+                        for l in msg.content.lines() {
+                            lines.push(Line::from(Span::styled(
+                                l.to_string(),
+                                Style::default().fg(Mocha::PEACH),
+                            )));
+                        }
+                        lines.push(Line::default());
+                    }
+                }
+            }
+        }
+
+        if app.harness_status == HarnessStatus::Thinking {
+            let spin = SPINNER[(app.tick_count as usize) % SPINNER.len()];
+            let detail = app
+                .thought_preview
+                .as_deref()
+                .map(|t| t.replace('\n', " "))
+                .unwrap_or_else(|| "Thinking...".to_string());
+            lines.push(Line::from(vec![
+                Span::styled(format!("{spin} "), Style::default().fg(Mocha::PEACH)),
+                Span::styled(
+                    detail,
+                    Style::default()
+                        .fg(Mocha::OVERLAY1)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+        }
+
+        // Exact ratatui wrapped line count (accurate for CJK, emoji, and English word boundaries!)
+        let transcript = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+        let total_lines = transcript.line_count(layout[0].width.max(1));
+        let max_scroll = total_lines
+            .saturating_sub(layout[0].height as usize)
+            .min(u16::MAX as usize) as u16;
+        app.last_chat_max_scroll.set(max_scroll);
+
+        // Keep empty-state instructions anchored at top (0); auto-scroll live conversation to bottom!
+        let scroll = if app.chat_messages.is_empty() {
+            0
+        } else if app.chat_auto_scroll {
+            max_scroll
+        } else {
+            app.chat_scroll.min(max_scroll)
+        };
+
+        frame.render_widget(transcript.scroll((scroll, 0)), layout[0]);
     }
 
+    if let Some((perm_para, queue_suffix, _)) = perm_widget_and_h {
+        let perm_block = Block::default()
+            .title(Span::styled(
+                format!(" Permission{queue_suffix} "),
+                theme::warning_style(),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Mocha::PEACH))
+            .style(Style::default().bg(Mocha::MANTLE));
+        frame.render_widget(perm_para.block(perm_block), layout[1]);
+    }
+
+    // Horizontally scrolling prompt input so the end of what you're typing and the `▌` cursor are ALWAYS visible!
     let cursor = if focused && app.pending_permissions.is_empty() {
         "▌"
     } else {
         ""
     };
+    let prompt_title = if layout[2].width >= 42 {
+        " Prompt (Enter · Ctrl+r reset · F5) "
+    } else {
+        " Prompt "
+    };
     let input_block = Block::default()
-        .title(Span::styled(
-            " Prompt (Enter send · Ctrl+r reset · F5 reconnect) ",
-            theme::muted(),
-        ))
+        .title(Span::styled(prompt_title, theme::muted()))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(if focused {
@@ -816,10 +953,12 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
         })
         .style(Style::default().bg(Mocha::MANTLE));
 
+    let prompt_inner_w = layout[2].width.saturating_sub(2) as usize;
+    let visible_input = tail_by_display_width(&app.chat_input, prompt_inner_w.saturating_sub(1));
+
     frame.render_widget(
-        Paragraph::new(format!("{}{cursor}", app.chat_input))
+        Paragraph::new(format!("{visible_input}{cursor}"))
             .style(Style::default().fg(Mocha::TEXT))
-            .wrap(Wrap { trim: false })
             .block(input_block),
         layout[2],
     );
@@ -830,7 +969,7 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let popup = centered_rect(66, 76, area);
+    let popup = centered_rect(68, 78, area);
     frame.render_widget(Clear, popup);
 
     let title = match form.mode {
@@ -848,19 +987,34 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    let err_h = if form.error.is_some() { 1 } else { 0 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(2)])
+        .constraints([
+            Constraint::Min(2),
+            Constraint::Length(err_h), // Pinned error row so validation errors are NEVER off-screen
+            Constraint::Length(1),     // Pinned responsive footer
+        ])
         .split(inner);
 
+    let content_w = chunks[0].width.max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut focused_line_y: usize = 0;
+    let mut focused_visual_y: usize = 0;
+    let mut focused_visual_h: usize = 2;
+    let mut running_visual_y: usize = 0;
+
+    let push_counted = |lines: &mut Vec<Line<'static>>, running_y: &mut usize, line: Line<'static>| {
+        let rows = Paragraph::new(line.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(content_w)
+            .max(1);
+        *running_y += rows;
+        lines.push(line);
+    };
 
     for (idx, field) in form.fields.iter().enumerate() {
         let active = idx == form.focused;
-        if active {
-            focused_line_y = lines.len();
-        }
+        let start_y = running_visual_y;
         let req = if field.spec.required { "*" } else { "" };
         let label_style = if active {
             Style::default()
@@ -870,10 +1024,11 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Mocha::SUBTEXT0)
         };
 
-        lines.push(Line::from(Span::styled(
-            format!("{}{req}", field.spec.name),
-            label_style,
-        )));
+        push_counted(
+            &mut lines,
+            &mut running_visual_y,
+            Line::from(Span::styled(format!("{}{req}", field.spec.name), label_style)),
+        );
 
         let val_display = if field.spec.kind == FieldKind::Bool {
             let check = if field.bool_val {
@@ -892,17 +1047,16 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::default().fg(Mocha::SUBTEXT1).bg(Mocha::SURFACE0)
         };
-        lines.push(Line::from(Span::styled(val_display, box_style)));
+        push_counted(
+            &mut lines,
+            &mut running_visual_y,
+            Line::from(Span::styled(val_display, box_style)),
+        );
 
         if active && field.spec.kind == FieldKind::List {
             let suggestions = form.tag_suggestions(&app.all_tags);
             if !suggestions.is_empty() {
-                let hint = if form.has_active_tag_fragment() {
-                    " Tab/→ insert: "
-                } else {
-                    " → insert: "
-                };
-                let mut spans = vec![Span::styled(hint, theme::muted())];
+                let mut spans = vec![Span::styled(" → / Ctrl+Space: ", theme::muted())];
                 for (si, s) in suggestions.iter().enumerate() {
                     let chip_style = if si == 0 {
                         theme::pill(Mocha::TEAL)
@@ -912,17 +1066,20 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
                     spans.push(Span::styled(format!(" {s} "), chip_style));
                     spans.push(Span::raw(" "));
                 }
-                lines.push(Line::from(spans));
+                push_counted(&mut lines, &mut running_visual_y, Line::from(spans));
             }
         }
-        lines.push(Line::default());
+
+        if active {
+            focused_visual_y = start_y;
+            focused_visual_h = (running_visual_y - start_y).max(2);
+        }
+        push_counted(&mut lines, &mut running_visual_y, Line::default());
     }
 
     if form.mode == FormMode::NewPost {
         let active = form.is_on_slug();
-        if active {
-            focused_line_y = lines.len();
-        }
+        let start_y = running_visual_y;
         let label_style = if active {
             Style::default()
                 .fg(Mocha::MAUVE)
@@ -930,7 +1087,11 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::default().fg(Mocha::SUBTEXT0)
         };
-        lines.push(Line::from(Span::styled("slug (filename)", label_style)));
+        push_counted(
+            &mut lines,
+            &mut running_visual_y,
+            Line::from(Span::styled("slug (filename)", label_style)),
+        );
         let cursor = if active { "▌" } else { "" };
         let preview_slug = if form.slug.is_empty() {
             form.desired_slug()
@@ -942,27 +1103,26 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::default().fg(Mocha::SAPPHIRE).bg(Mocha::SURFACE0)
         };
-        lines.push(Line::from(Span::styled(
-            format!(
-                " {}{cursor}.{}",
-                preview_slug, app.project.config.site.extension
-            ),
-            box_style,
-        )));
+        push_counted(
+            &mut lines,
+            &mut running_visual_y,
+            Line::from(Span::styled(
+                format!(
+                    " {}{cursor}.{}",
+                    preview_slug, app.project.config.site.extension
+                ),
+                box_style,
+            )),
+        );
+        if active {
+            focused_visual_y = start_y;
+            focused_visual_h = (running_visual_y - start_y).max(2);
+        }
     }
 
-    if let Some(err) = &form.error {
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            format!(" ✕ {err}"),
-            theme::error_style(),
-        )));
-    }
-
-    // Keep focused field scrolled into view on shorter terminals
     let view_h = chunks[0].height as usize;
-    let form_scroll = if focused_line_y + 3 > view_h {
-        (focused_line_y + 3 - view_h).min(u16::MAX as usize) as u16
+    let form_scroll = if focused_visual_y + focused_visual_h > view_h {
+        (focused_visual_y + focused_visual_h - view_h).min(u16::MAX as usize) as u16
     } else {
         0
     };
@@ -974,15 +1134,36 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
         chunks[0],
     );
 
-    let footer = Line::from(vec![
-        Span::styled(" Ctrl+S ", theme::key_hint()),
-        Span::styled(" Save   ", theme::subtext()),
-        Span::styled(" Ctrl+E ", theme::key_hint()),
-        Span::styled(" Save & $EDITOR   ", theme::subtext()),
-        Span::styled(" Esc ", theme::key_hint()),
-        Span::styled(" Cancel", theme::subtext()),
-    ]);
-    frame.render_widget(Paragraph::new(footer), chunks[1]);
+    if let Some(err) = &form.error {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_ellipsis(&format!(" ✕ {err}"), chunks[1].width as usize),
+                theme::error_style(),
+            ))),
+            chunks[1],
+        );
+    }
+
+    let footer = if chunks[2].width >= 56 {
+        Line::from(vec![
+            Span::styled(" Ctrl+S ", theme::key_hint()),
+            Span::styled(" Save  ", theme::subtext()),
+            Span::styled(" Ctrl+E ", theme::key_hint()),
+            Span::styled(" Save+$EDITOR  ", theme::subtext()),
+            Span::styled(" Esc ", theme::key_hint()),
+            Span::styled(" Cancel", theme::subtext()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("^S", theme::key_hint()),
+            Span::styled(" Save ", theme::subtext()),
+            Span::styled("^E", theme::key_hint()),
+            Span::styled(" Edit ", theme::subtext()),
+            Span::styled("Esc", theme::key_hint()),
+            Span::styled(" Cancel", theme::subtext()),
+        ])
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[2]);
 }
 
 fn draw_diff_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
@@ -991,7 +1172,7 @@ fn draw_diff_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
 
     let block = Block::default()
         .title(Span::styled(
-            " AI Edit Diff  ([u] Revert · [j/k] Scroll · [Esc] Close) ",
+            " AI Edit Diff  ([u] Revert · [j/k/g/G] Scroll · [Esc] Close) ",
             theme::title_focused(),
         ))
         .borders(Borders::ALL)
@@ -1003,6 +1184,7 @@ fn draw_diff_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     frame.render_widget(block, popup);
 
     let (Some(post), Some(snap)) = (app.selected_post(), app.selected_snapshot()) else {
+        app.max_diff_scroll.set(0);
         frame.render_widget(
             Paragraph::new("No diff available.").style(theme::muted()),
             inner,
@@ -1012,6 +1194,7 @@ fn draw_diff_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
 
     let diff_lines = compute_diff_hunks(&snap.before_raw, &post.raw);
     if diff_lines.is_empty() {
+        app.max_diff_scroll.set(0);
         frame.render_widget(
             Paragraph::new("No differences from pre-AI snapshot.").style(theme::muted()),
             inner,
@@ -1029,35 +1212,38 @@ fn draw_diff_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             )),
             DiffTag::Insert => Line::from(Span::styled(
-                format!("+ {}", d.content),
+                format!("+ {}", d.content.replace('\t', "    ")),
                 Style::default().fg(Mocha::GREEN).bg(Mocha::SURFACE0),
             )),
             DiffTag::Delete => Line::from(Span::styled(
-                format!("- {}", d.content),
+                format!("- {}", d.content.replace('\t', "    ")),
                 Style::default().fg(Mocha::RED).bg(Mocha::SURFACE0),
             )),
             DiffTag::Equal => Line::from(Span::styled(
-                format!("  {}", d.content),
+                format!("  {}", d.content.replace('\t', "    ")),
                 Style::default().fg(Mocha::OVERLAY1),
             )),
         })
         .collect();
 
-    frame.render_widget(
-        Paragraph::new(Text::from(rendered))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        inner,
-    );
+    let para = Paragraph::new(Text::from(rendered)).wrap(Wrap { trim: false });
+    let total = para.line_count(inner.width.max(1));
+    let max_scroll = total
+        .saturating_sub(inner.height as usize)
+        .min(u16::MAX as usize) as u16;
+    app.max_diff_scroll.set(max_scroll);
+
+    frame.render_widget(para.scroll((scroll.min(max_scroll), 0)), inner);
 }
 
-fn draw_logs_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
-    let popup = centered_rect(80, 75, area);
+fn draw_logs_modal(frame: &mut Frame, app: &App, scroll: u16, follow: bool, area: Rect) {
+    let popup = centered_rect(82, 76, area);
     frame.render_widget(Clear, popup);
 
+    let follow_badge = if follow { " [LIVE] " } else { "" };
     let block = Block::default()
         .title(Span::styled(
-            " Preview Server Logs  ([j/k] Scroll · [Esc] Close) ",
+            format!(" Preview Server Logs{follow_badge} ([j/k/g/G] · [Esc] Close) "),
             theme::title_focused(),
         ))
         .borders(Borders::ALL)
@@ -1069,6 +1255,7 @@ fn draw_logs_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     frame.render_widget(block, popup);
 
     if app.preview.logs.is_empty() {
+        app.max_logs_scroll.set(0);
         frame.render_widget(
             Paragraph::new("No server output yet. Press [p] to start the dev server.")
                 .style(theme::muted()),
@@ -1084,32 +1271,69 @@ fn draw_logs_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(Mocha::SUBTEXT1))))
         .collect();
 
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        inner,
-    );
+    let para = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let total = para.line_count(inner.width.max(1));
+    let max_scroll = total
+        .saturating_sub(inner.height as usize)
+        .min(u16::MAX as usize) as u16;
+    app.max_logs_scroll.set(max_scroll);
+
+    let eff_scroll = if follow {
+        max_scroll
+    } else {
+        scroll.min(max_scroll)
+    };
+
+    frame.render_widget(para.scroll((eff_scroll, 0)), inner);
 }
 
-fn draw_delete_modal(frame: &mut Frame, slug: &str, title: &str, area: Rect) {
-    let popup = centered_fixed_height(56, 9, area);
+fn draw_confirm_dialog(
+    frame: &mut Frame,
+    title: &str,
+    border_color: ratatui::style::Color,
+    title_style: Style,
+    body_lines: Vec<Line<'static>>,
+    buttons: Line<'static>,
+    area: Rect,
+) {
+    let target_w = ((area.width as u32 * 64) / 100)
+        .clamp(36, 72)
+        .min(area.width.saturating_sub(2) as u32) as u16;
+    let inner_w = target_w.saturating_sub(2).max(1);
+    let body_para = Paragraph::new(Text::from(body_lines)).wrap(Wrap { trim: true });
+    let body_h = body_para.line_count(inner_w).min(u16::MAX as usize) as u16;
+    // Borders (2) + body + spacer (1) + pinned buttons row (1)
+    let popup_h = (body_h + 4).min(area.height.saturating_sub(2)).max(5);
+
+    let popup = centered_exact(target_w, popup_h, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
-        .title(Span::styled(" Move Post to Trash ", theme::error_style()))
+        .title(Span::styled(format!(" {title} "), title_style))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Mocha::RED))
+        .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(Mocha::MANTLE));
 
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let lines = vec![
-        Line::default(),
+    // Pin the buttons row at the bottom so `[y]` / `[n]` can NEVER be clipped by long wrapped text!
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+
+    frame.render_widget(body_para, split[0]);
+    frame.render_widget(Paragraph::new(buttons), split[1]);
+}
+
+fn draw_delete_modal(frame: &mut Frame, slug: &str, title: &str, area: Rect) {
+    let short_title = truncate_ellipsis(&sanitize_single_line(title), 44);
+    let short_slug = truncate_ellipsis(slug, 32);
+    let body = vec![
         Line::from(Span::styled(
-            format!("Move \"{title}\" ({slug}) to .galley/trash/?"),
+            format!("Move \"{short_title}\" ({short_slug}) to .galley/trash/?"),
             Style::default()
                 .fg(Mocha::TEXT)
                 .add_modifier(Modifier::BOLD),
@@ -1118,136 +1342,118 @@ fn draw_delete_modal(frame: &mut Frame, slug: &str, title: &str, area: Rect) {
             "You can recover it later from .galley/trash/.",
             theme::muted(),
         )),
-        Line::default(),
-        Line::from(vec![
-            Span::styled(" [y] ", theme::pill(Mocha::RED)),
-            Span::styled(" Move to trash   ", theme::subtext()),
-            Span::styled(" [n / Esc] ", theme::key_hint()),
-            Span::styled(" Cancel", theme::subtext()),
-        ]),
     ];
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    let buttons = Line::from(vec![
+        Span::styled(" [y] ", theme::pill(Mocha::RED)),
+        Span::styled(" Trash  ", theme::subtext()),
+        Span::styled(" [n/Esc] ", theme::key_hint()),
+        Span::styled(" Cancel", theme::subtext()),
+    ]);
+    draw_confirm_dialog(
+        frame,
+        "Move Post to Trash",
+        Mocha::RED,
+        theme::error_style(),
+        body,
+        buttons,
+        area,
+    );
 }
 
 fn draw_revert_modal(frame: &mut Frame, slug: &str, edited_after_ai: bool, area: Rect) {
-    let popup = centered_fixed_height(60, 10, area);
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .title(Span::styled(" Confirm Revert ", theme::warning_style()))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Mocha::PEACH))
-        .style(Style::default().bg(Mocha::MANTLE));
-
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
-    let mut lines = vec![
-        Line::default(),
-        Line::from(Span::styled(
-            format!("Revert \"{slug}\" to the snapshot taken before the last AI turn?"),
-            Style::default()
-                .fg(Mocha::TEXT)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ];
-
+    let short_slug = truncate_ellipsis(slug, 36);
+    let mut body = vec![Line::from(Span::styled(
+        format!("Revert \"{short_slug}\" to the pre-AI snapshot?"),
+        Style::default()
+            .fg(Mocha::TEXT)
+            .add_modifier(Modifier::BOLD),
+    ))];
     if edited_after_ai {
-        lines.push(Line::from(Span::styled(
-            "⚠ Warning: this file was manually edited AFTER the AI turn. Reverting will discard those manual edits!",
+        body.push(Line::from(Span::styled(
+            "⚠ File changed after the AI turn — reverting will overwrite manual edits!",
             theme::error_style(),
         )));
     } else {
-        lines.push(Line::from(Span::styled(
-            "This restores the exact file content from before the AI turn.",
+        body.push(Line::from(Span::styled(
+            "Restores the exact file content from before the last AI turn.",
             theme::muted(),
         )));
     }
-
-    lines.push(Line::default());
-    lines.push(Line::from(vec![
+    let buttons = Line::from(vec![
         Span::styled(" [y] ", theme::pill(Mocha::PEACH)),
-        Span::styled(" Revert   ", theme::subtext()),
-        Span::styled(" [n / Esc] ", theme::key_hint()),
+        Span::styled(" Revert  ", theme::subtext()),
+        Span::styled(" [n/Esc] ", theme::key_hint()),
         Span::styled(" Cancel", theme::subtext()),
-    ]));
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    ]);
+    draw_confirm_dialog(
+        frame,
+        "Confirm Revert",
+        Mocha::PEACH,
+        theme::warning_style(),
+        body,
+        buttons,
+        area,
+    );
 }
 
-fn draw_discard_inline_modal(frame: &mut Frame, quit_after: bool, area: Rect) {
-    let popup = centered_fixed_height(52, 8, area);
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .title(Span::styled(" Unsaved Inline Edits ", theme::warning_style()))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Mocha::PEACH))
-        .style(Style::default().bg(Mocha::MANTLE));
-
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
+fn draw_discard_modal(
+    frame: &mut Frame,
+    title: &str,
+    what: &str,
+    quit_after: bool,
+    area: Rect,
+) {
     let prompt = if quit_after {
-        "Discard unsaved inline edits and quit?"
+        format!("Discard unsaved {what} and quit?")
     } else {
-        "Discard unsaved inline edits?"
+        format!("Discard unsaved {what}?")
     };
     let action_label = if quit_after {
-        " Discard & quit   "
+        " Discard & quit  "
     } else {
-        " Discard   "
+        " Discard  "
     };
-
-    let lines = vec![
-        Line::default(),
-        Line::from(Span::styled(
-            prompt,
-            Style::default()
-                .fg(Mocha::TEXT)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::default(),
-        Line::from(vec![
-            Span::styled(" [y] ", theme::pill(Mocha::RED)),
-            Span::styled(action_label, theme::subtext()),
-            Span::styled(" [n / Esc] ", theme::key_hint()),
-            Span::styled(" Keep editing", theme::subtext()),
-        ]),
-    ];
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    let body = vec![Line::from(Span::styled(
+        prompt,
+        Style::default()
+            .fg(Mocha::TEXT)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    let buttons = Line::from(vec![
+        Span::styled(" [y] ", theme::pill(Mocha::RED)),
+        Span::styled(action_label, theme::subtext()),
+        Span::styled(" [n/Esc] ", theme::key_hint()),
+        Span::styled(" Keep editing", theme::subtext()),
+    ]);
+    draw_confirm_dialog(
+        frame,
+        title,
+        Mocha::PEACH,
+        theme::warning_style(),
+        body,
+        buttons,
+        area,
+    );
 }
 
-fn draw_help_modal(frame: &mut Frame, area: Rect) {
-    let popup = centered_rect(70, 80, area);
+fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
+    let popup = centered_rect(74, 82, area);
     frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .title(Span::styled(" Galley Keybindings ", theme::title_focused()))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused())
-        .style(Style::default().bg(Mocha::MANTLE));
-
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
 
     let bindings = [
         ("Navigation", ""),
         ("j / k / ↑ / ↓", "Move selection or scroll preview"),
-        ("PgUp / PgDn / g", "Scroll preview by page / jump to top"),
+        ("PgUp / PgDn / g / G", "Page scroll / jump top or bottom"),
         ("Ctrl+d / Ctrl+u", "Scroll preview down / up faster"),
         ("Tab / Shift+Tab", "Cycle pane focus (Devlogs → Preview → AI)"),
-        ("/", "Filter devlogs by title, slug, or tag"),
+        ("/  (Esc to clear)", "Filter devlogs in bottom bar (↑↓ selects live)"),
+        ("Mouse wheel / click", "Scroll pane under cursor / click to focus"),
         ("", ""),
         ("Writing & Metadata", ""),
         ("n", "Create new post (schema form + template)"),
-        ("m", "Edit frontmatter metadata (Ctrl+S save, Ctrl+E save+$EDITOR)"),
-        ("i", "Edit post inline inside Galley (Ctrl+S save, Esc cancel)"),
+        ("m", "Edit frontmatter (Ctrl+S save, Ctrl+E save+$EDITOR)"),
+        ("→ / Ctrl+Space", "Insert tag suggestion in metadata form"),
+        ("i", "Edit post inline (Ctrl+S save, Esc cancel)"),
         ("e / Enter", "Open selected post in $EDITOR (Neovim/etc.)"),
         ("r", "Toggle Rendered Markdown / Raw Markdown"),
         ("d", "Move selected post to .galley/trash/"),
@@ -1256,10 +1462,10 @@ fn draw_help_modal(frame: &mut Frame, area: Rect) {
         ("Browser Preview", ""),
         ("o", "Open post in default browser (auto-starts dev server)"),
         ("p", "Start / stop local dev server"),
-        ("L", "Inspect preview server logs"),
+        ("L", "Inspect preview server logs (j/k/g/G)"),
         ("", ""),
         ("AI Assistant (ACP)", ""),
-        ("a", "Toggle & focus AI chat drawer"),
+        ("a", "Open/focus AI chat drawer (or close when focused)"),
         ("v", "Inspect unified diff hunks of AI edits"),
         ("u", "Revert last AI turn (with confirmation)"),
         ("Ctrl+r (in chat)", "Start a fresh AI session"),
@@ -1285,7 +1491,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect) {
             } else {
                 Line::from(vec![
                     Span::styled(
-                        format!("{k:<18}"),
+                        format!("{k:<20}"),
                         Style::default()
                             .fg(Mocha::LAVENDER)
                             .add_modifier(Modifier::BOLD),
@@ -1296,78 +1502,171 @@ fn draw_help_modal(frame: &mut Frame, area: Rect) {
         })
         .collect();
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let inner_w = popup.width.saturating_sub(2).max(1);
+    let inner_h = popup.height.saturating_sub(2).max(1);
+    let para = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let total = para.line_count(inner_w);
+    let max_scroll = total
+        .saturating_sub(inner_h as usize)
+        .min(u16::MAX as usize) as u16;
+    app.max_help_scroll.set(max_scroll);
+
+    let clamped = scroll.min(max_scroll);
+    let scroll_hint = if clamped < max_scroll {
+        " ↓ more (j/k) "
+    } else if max_scroll > 0 {
+        " (j/k scroll) "
+    } else {
+        " "
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" Galley Keybindings{scroll_hint}· [Esc] Close "),
+            theme::title_focused(),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_focused())
+        .style(Style::default().bg(Mocha::MANTLE));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    frame.render_widget(para.scroll((clamped, 0)), inner);
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let hints = if app.inline_editor.is_some() {
+    // Neovim-style bottom `/` search bar! Completely eliminates blending with the Devlogs list.
+    if app.filter_active {
+        let right_hint = if area.width >= 56 {
+            " Enter keep · Esc clear · ↑↓ move "
+        } else {
+            " Enter/Esc "
+        };
+        let right_w = right_hint.width().min((area.width as usize) / 2);
+        let left_w = (area.width as usize).saturating_sub(right_w);
+
+        let visible_query = tail_by_display_width(&app.filter_query, left_w.saturating_sub(5));
+        let left = Line::from(vec![
+            Span::styled(" / ", theme::pill(Mocha::MAUVE)),
+            Span::raw(" "),
+            Span::styled(
+                format!("{visible_query}▌"),
+                Style::default().fg(Mocha::TEXT),
+            ),
+        ]);
+
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(right_w as u16)])
+            .split(area);
+
+        frame.render_widget(
+            Paragraph::new(left).style(Style::default().bg(Mocha::CRUST)),
+            chunks[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled(right_hint, theme::muted()))
+                .alignment(Alignment::Right)
+                .style(Style::default().bg(Mocha::CRUST)),
+            chunks[1],
+        );
+        return;
+    }
+
+    let hints: Vec<(&str, &str)> = if app.inline_editor.is_some() {
         vec![
-            ("Ctrl+s", "save"),
+            ("^S", "save"),
             ("Esc", "cancel"),
-            ("Arrows", "move"),
+            ("↑↓←→", "move"),
             ("PgUp/Dn", "scroll"),
         ]
     } else if app.focus == FocusPane::Chat && app.chat_open {
         vec![
             ("Enter", "send"),
-            ("Esc", "cancel/unfocus"),
-            ("Ctrl+r", "reset"),
-            ("F5", "reconnect"),
+            ("Esc", "cancel"),
+            ("^R", "reset"),
+            ("F5", "reconn"),
             ("Tab", "pane"),
         ]
     } else {
         vec![
             ("n", "new"),
             ("i", "inline"),
-            ("e", "$EDITOR"),
+            ("e", "edit"),
             ("m", "meta"),
-            ("o", "browser"),
+            ("/", "find"),
+            ("o", "web"),
             ("a", "AI"),
             ("?", "help"),
             ("q", "quit"),
         ]
     };
 
-    let mut left = Vec::new();
+    let (left_area, toast_area) = if let Some(toast) = &app.toast {
+        let toast_w = (toast.text.width() + 3).min((area.width as usize) * 55 / 100);
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(12), Constraint::Length(toast_w as u16)])
+            .split(area);
+        (chunks[0], Some((chunks[1], toast)))
+    } else {
+        // Give hints the FULL footer width when there is no toast!
+        (area, None)
+    };
+
+    // Pack hints cleanly until width budget is reached (always reserving `?` and `q` if possible)
+    let budget = left_area.width as usize;
+    let mut left_spans = Vec::new();
+    let mut used = 0usize;
     for (k, label) in hints {
-        left.push(Span::styled(
+        let piece_w = k.width() + 2 + label.width() + 2;
+        if used + piece_w > budget {
+            break;
+        }
+        left_spans.push(Span::styled(
             format!(" {k} "),
             Style::default()
                 .fg(Mocha::CRUST)
                 .bg(Mocha::SURFACE2)
                 .add_modifier(Modifier::BOLD),
         ));
-        left.push(Span::styled(
+        left_spans.push(Span::styled(
             format!(" {label} "),
             Style::default().fg(Mocha::SUBTEXT0),
         ));
+        used += piece_w;
     }
 
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(30), Constraint::Percentage(40)])
-        .split(area);
-
     frame.render_widget(
-        Paragraph::new(Line::from(left)).style(theme::surface()),
-        chunks[0],
+        Paragraph::new(Line::from(left_spans)).style(theme::surface()),
+        left_area,
     );
 
-    if let Some(toast) = &app.toast {
+    if let Some((t_area, toast)) = toast_area {
         let style = match toast.kind {
             ToastKind::Info => Style::default().fg(Mocha::SAPPHIRE),
             ToastKind::Success => theme::success_style(),
             ToastKind::Warning => theme::warning_style(),
             ToastKind::Error => theme::error_style(),
         };
+        let avail = t_area.width.saturating_sub(3) as usize;
+        // Truncate from the LEFT on long toasts so the actionable suffix ("press [v] for diff...") stays visible!
+        let shown = if toast.text.width() > avail {
+            format!("…{}", tail_by_display_width(&toast.text, avail.saturating_sub(1)))
+        } else {
+            toast.text.clone()
+        };
+        let line = Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Mocha::SURFACE2)),
+            Span::styled(format!("{shown} "), style),
+        ]);
         frame.render_widget(
-            Paragraph::new(Span::styled(format!("{} ", toast.text), style))
-                .alignment(ratatui::layout::Alignment::Right)
+            Paragraph::new(line)
+                .alignment(Alignment::Right)
                 .style(theme::surface()),
-            chunks[1],
+            t_area,
         );
-    } else {
-        frame.render_widget(Paragraph::new("").style(theme::surface()), chunks[1]);
     }
 }
 
@@ -1391,26 +1690,12 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-fn centered_fixed_height(percent_x: u16, height: u16, area: Rect) -> Rect {
-    let h = height.min(area.height.saturating_sub(2)).max(1);
-    let top_pad = area.height.saturating_sub(h) / 2;
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(top_pad),
-            Constraint::Length(h),
-            Constraint::Min(0),
-        ])
-        .split(area);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vertical[1])[1]
+fn centered_exact(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width).max(1);
+    let h = height.min(area.height).max(1);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
 }
 
 fn short_agent_name(name: &str) -> String {
@@ -1418,48 +1703,66 @@ fn short_agent_name(name: &str) -> String {
     if lower.contains("antigravity") {
         "agy".to_string()
     } else {
-        name.chars().take(12).collect()
+        truncate_ellipsis(name, 10)
     }
 }
 
-/// Count lines after word-boundary wrapping (matching ratatui's `Wrap { trim: false }`).
-fn word_wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
-    let max_w = width.max(1) as usize;
-    let mut total = 0usize;
-    for line in lines {
-        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        if text.is_empty() {
-            total += 1;
-            continue;
-        }
-        let mut cur_w = 0usize;
-        let mut line_rows = 1usize;
-        for word in text.split_inclusive(char::is_whitespace) {
-            let word_w = word.chars().count();
-            if cur_w == 0 {
-                if word_w > max_w {
-                    let extra = (word_w - 1) / max_w;
-                    line_rows += extra;
-                    cur_w = word_w - extra * max_w;
-                } else {
-                    cur_w = word_w;
-                }
-            } else if cur_w + word_w <= max_w {
-                cur_w += word_w;
-            } else {
-                line_rows += 1;
-                if word_w > max_w {
-                    let extra = (word_w - 1) / max_w;
-                    line_rows += extra;
-                    cur_w = word_w - extra * max_w;
-                } else {
-                    cur_w = word_w;
-                }
-            }
-        }
-        total += line_rows;
+fn sanitize_single_line(s: &str) -> String {
+    s.replace('\t', "  ").replace(['\r', '\n'], " ")
+}
+
+fn shorten_date(d: &str) -> String {
+    if d.len() >= 10 && d.as_bytes().get(4) == Some(&b'-') && d.as_bytes().get(7) == Some(&b'-') {
+        d[..10].to_string()
+    } else {
+        d.to_string()
     }
-    total
+}
+
+fn truncate_ellipsis(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if s.width() <= max_width {
+        return s.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    let limit = max_width - 1;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw > limit {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Return the trailing slice of `s` that fits within `max_width` display columns.
+fn tail_by_display_width(s: &str, max_width: usize) -> String {
+    if max_width == 0 || s.is_empty() {
+        return String::new();
+    }
+    if s.width() <= max_width {
+        return s.to_string();
+    }
+    let mut rev_chars: Vec<char> = Vec::new();
+    let mut w = 0usize;
+    for ch in s.chars().rev() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw > max_width {
+            break;
+        }
+        rev_chars.push(ch);
+        w += cw;
+    }
+    rev_chars.into_iter().rev().collect()
 }
 
 #[cfg(test)]
@@ -1475,7 +1778,7 @@ mod tests {
     use crate::tui::form::PostForm;
 
     #[tokio::test]
-    async fn renders_workspace_chat_inline_editor_and_modals_without_panicking() {
+    async fn renders_matrix_of_sizes_and_modals_without_clipping_buttons_or_panicking() {
         let cfg = detect_config(&PathBuf::from("/tmp/galley-ui-test-nonexistent"));
         let project = LoadedProject {
             root: PathBuf::from("/tmp/galley-ui-test-nonexistent"),
@@ -1486,37 +1789,51 @@ mod tests {
         let (htx, _hrx) = mpsc::unbounded_channel();
         let mut app = App::new(project, ptx, htx).unwrap();
 
-        let backend = TestBackend::new(120, 36);
-        let mut terminal = Terminal::new(backend).unwrap();
+        for &(w, h) in &[(1, 1), (20, 6), (40, 12), (80, 24), (120, 36)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
 
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
+            app.modal = Modal::None;
+            app.chat_open = false;
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
 
-        app.chat_open = true;
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
+            app.filter_active = true;
+            app.filter_query = "rust".into();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            app.filter_active = false;
 
-        app.modal = Modal::Help;
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
+            app.chat_open = true;
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
 
-        app.modal = Modal::ConfirmRevert {
-            slug: "demo".into(),
-            edited_after_ai: true,
-        };
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
+            app.modal = Modal::Help { scroll: 0 };
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
 
-        app.form = Some(PostForm::new_post(&cfg));
-        app.modal = Modal::Form(crate::tui::app::FormModalState {
-            open_editor_after: false,
-        });
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
+            app.modal = Modal::ConfirmRevert {
+                path: PathBuf::from("/tmp/demo.md"),
+                slug: "demo-very-long-post-slug-name".into(),
+                edited_after_ai: true,
+            };
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 60 && h >= 14 {
+                let buf = terminal.backend().buffer();
+                let rendered: String = (0..h)
+                    .map(|y| {
+                        (0..w)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(rendered.contains("[y]"), "Revert [y] button missing at {w}x{h}");
+                assert!(rendered.contains("[n/Esc]"), "Revert [n/Esc] button missing at {w}x{h}");
+            }
 
-        // Short terminal safety check
-        let small_backend = TestBackend::new(60, 14);
-        let mut small_term = Terminal::new(small_backend).unwrap();
-        app.modal = Modal::ConfirmDelete {
-            slug: "demo".into(),
-            title: "Demo".into(),
-        };
-        small_term.draw(|f| draw(f, &mut app)).unwrap();
+            app.form = Some(PostForm::new_post(&cfg));
+            app.modal = Modal::Form(crate::tui::app::FormModalState {
+                open_editor_after: false,
+            });
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+        }
 
         app.quit();
     }
