@@ -143,8 +143,15 @@ async fn event_loop(
 
             let editor_res = launch_editor(editor_path).await;
 
-            // Drain any residual tty replies/wakes before resetting ratatui's back buffer
-            let _ = crossterm::event::poll(Duration::ZERO);
+            // Drain any residual tty replies/keys and any SIGINT pressed inside $EDITOR
+            while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+                let _ = crossterm::event::read();
+            }
+            #[cfg(unix)]
+            {
+                use futures::FutureExt;
+                let _ = sigint.recv().now_or_never();
+            }
             force_full_repaint(terminal);
 
             // Always reload posts even if editor returned non-zero (e.g. `:w` then `:cq`)

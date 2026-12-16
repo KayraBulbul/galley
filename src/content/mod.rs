@@ -294,7 +294,10 @@ pub fn parse_post_str(
     modified: Option<SystemTime>,
     config: &GalleyConfig,
 ) -> Post {
-    let use_crlf = raw.contains("\r\n");
+    // Detect CRLF by the file's primary line ending (first newline) so one stray CRLF in a code sample doesn't convert an LF file.
+    let use_crlf = raw
+        .find('\n')
+        .is_some_and(|i| i > 0 && raw.as_bytes()[i - 1] == b'\r');
     let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let normalized = without_bom.replace("\r\n", "\n");
     let (detected_format, raw_fm, body) = split_frontmatter(&normalized);
@@ -393,7 +396,18 @@ pub fn serialize_post_surgical(
         }
         (FrontmatterFormat::Toml, None) => patch_toml_frontmatter("", &changed_fields)?,
         (FrontmatterFormat::Yaml, Some(existing_yaml)) => {
-            patch_yaml_frontmatter(existing_yaml, &changed_fields, config.frontmatter.quote_strings)
+            let patched = patch_yaml_frontmatter(
+                existing_yaml,
+                &changed_fields,
+                config.frontmatter.quote_strings,
+            );
+            if config.frontmatter.quote_strings == QuoteMode::Auto
+                && serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&patched).is_err()
+                && serde_yaml_ng::from_str::<serde_yaml_ng::Value>(existing_yaml).is_ok()
+            {
+                bail!("Patched YAML frontmatter would be invalid; refusing to overwrite");
+            }
+            patched
         }
         (FrontmatterFormat::Yaml, None) => {
             patch_yaml_frontmatter("", &changed_fields, config.frontmatter.quote_strings)
@@ -482,16 +496,22 @@ fn patch_yaml_frontmatter(
         while i < lines.len() {
             if let Some(after_colon) = match_yaml_top_level_key(&lines[i], &spec.name) {
                 let value_part = strip_yaml_inline_comment(after_colon).trim();
-                let allow_flush_list = value_part.is_empty();
+                // Allow flush-left `- ` list items when value is empty, a YAML tag (`!!seq`), or an anchor (`&a`)
+                let allow_flush_list = value_part.is_empty()
+                    || value_part.starts_with("!!")
+                    || value_part.starts_with('&');
 
                 let mut end = i + 1;
                 while end < lines.len() {
                     let next = &lines[end];
                     if is_yaml_continuation_line(next, allow_flush_list) {
                         end += 1;
-                    } else if next.trim().is_empty() {
+                    } else if next.trim().is_empty() || next.trim_start().starts_with('#') {
                         let mut probe = end + 1;
-                        while probe < lines.len() && lines[probe].trim().is_empty() {
+                        while probe < lines.len()
+                            && (lines[probe].trim().is_empty()
+                                || lines[probe].trim_start().starts_with('#'))
+                        {
                             probe += 1;
                         }
                         if probe < lines.len()
@@ -1146,6 +1166,47 @@ mod tests {
         assert_eq!(reparsed.title(), "Updated\\Title");
         assert!(out.contains("date = 2026-12-16\n"));
         assert!(out.contains("[taxonomies]\ntags = [\"rust\", \"zola\"]"));
+    }
+
+    #[test]
+    fn surgical_yaml_roundtrip_preserves_nested_blocks_comments_and_quotes() {
+        let cfg = detect_config(Path::new("/tmp/none"));
+        let raw = "\u{feff}---\n# Keep this comment\ntitle: \"Rust: a story\"\ndate: 2026-12-16\ntags: rust, ratatui\nauthor:\n  name: Kay\n  url: https://example.com\naliases:\n  - /old\n  - /older\n---\n\n## Hello\n\nBody text.\n";
+        let orig = parse_post_str("hello".into(), PathBuf::from("hello.md"), raw, None, &cfg);
+        assert_eq!(orig.title(), "Rust: a story");
+        let mut updated = orig.clone();
+        updated.fields[3].1 = FieldValue::List(vec!["rust".into(), "tui".into()]);
+        let out = serialize_post_surgical(Some(&orig), &updated, None, &cfg).unwrap();
+        assert!(!out.starts_with('\u{feff}'));
+        assert!(out.contains("# Keep this comment\n"));
+        assert!(out.contains("title: \"Rust: a story\"\n"));
+        assert!(out.contains("tags: rust, tui\n"));
+        assert!(out.contains("author:\n  name: Kay\n  url: https://example.com\n"));
+        assert!(out.contains("aliases:\n  - /old\n  - /older\n"));
+        assert!(!out.contains("description:"));
+    }
+
+    #[test]
+    fn surgical_yaml_handles_comments_and_tags_before_flush_lists_and_quoting_modes() {
+        let mut cfg = detect_config(Path::new("/tmp/none"));
+        let raw = "---\ntitle: Old\ndate: 2026-12-16\ntags: !!seq\n# my tags\n- rust\n- go\ndescription: |\n  First para.\n\n  Second para.\n---\n\nHi\n";
+        let orig = parse_post_str("p".into(), PathBuf::from("p.md"), raw, None, &cfg);
+        let mut updated = orig.clone();
+        updated.fields[0].1 = FieldValue::Text("Rust: a story".into());
+        updated.fields[2].1 = FieldValue::Text("Short summary".into());
+        updated.fields[3].1 = FieldValue::List(vec!["rust".into(), "tui".into()]);
+
+        cfg.frontmatter.quote_strings = QuoteMode::Auto;
+        let auto_out = serialize_post_surgical(Some(&orig), &updated, None, &cfg).unwrap();
+        assert!(auto_out.contains("title: \"Rust: a story\"\n"));
+        assert!(!auto_out.contains("- rust"));
+        assert!(!auto_out.contains("Second para"));
+        let fm_block = auto_out.split("---\n").nth(1).unwrap();
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(fm_block).is_ok());
+
+        cfg.frontmatter.quote_strings = QuoteMode::Never;
+        let never_out = serialize_post_surgical(Some(&orig), &updated, None, &cfg).unwrap();
+        assert!(never_out.contains("title: Rust: a story\n"));
     }
 
     #[test]

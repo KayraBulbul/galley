@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -41,10 +41,10 @@ pub enum PreviewStatus {
 
 pub struct PreviewServer {
     child: Option<Child>,
-    /// Retained even after the leader process exits so surviving grandchildren in the group are still killed.
+    /// Retained while any group member is alive so surviving grandchildren are still killed.
     pgid: Option<u32>,
-    /// Process groups currently in their SIGTERM grace window; force-killed on `stop_sync`.
-    draining_pgids: Vec<u32>,
+    /// Process groups currently in their SIGTERM grace window; pruned as soon as each drain finishes.
+    draining_pgids: Arc<Mutex<Vec<u32>>>,
     pub generation: u64,
     pub status: PreviewStatus,
     pub logs: Vec<String>,
@@ -55,7 +55,7 @@ impl PreviewServer {
         Self {
             child: None,
             pgid: None,
-            draining_pgids: Vec::new(),
+            draining_pgids: Arc::new(Mutex::new(Vec::new())),
             generation: 0,
             status: PreviewStatus::Stopped,
             logs: Vec::new(),
@@ -94,7 +94,6 @@ impl PreviewServer {
         self.logs.clear();
         self.generation = self.generation.wrapping_add(1);
         let gen_id = self.generation;
-        self.status = PreviewStatus::Starting;
 
         let port_regex = match &cfg.port_regex {
             Some(custom) => Some(Regex::new(custom).context("Invalid preview.port_regex")?),
@@ -111,10 +110,17 @@ impl PreviewServer {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to launch preview command '{}'", cfg.command))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                self.status = PreviewStatus::Failed(err.to_string());
+                return Err(err).with_context(|| {
+                    format!("Failed to launch preview command '{}'", cfg.command)
+                });
+            }
+        };
 
+        self.status = PreviewStatus::Starting;
         self.pgid = child.id();
         let port_found = Arc::new(AtomicBool::new(false));
 
@@ -137,13 +143,18 @@ impl PreviewServer {
         Ok(())
     }
 
-    /// Poll child exit without blocking. Keeps `pgid` intact so surviving grandchildren can still be killed.
+    /// Poll child exit without blocking. Prunes `pgid` once the entire process group is empty.
     pub fn poll_exit(&mut self) -> Option<Option<i32>> {
         let child = self.child.as_mut()?;
         match child.try_wait() {
             Ok(Some(status)) => {
                 let code = status.code();
                 self.child = None;
+                if let Some(pgid) = self.pgid
+                    && !process_group_alive(pgid)
+                {
+                    self.pgid = None;
+                }
                 self.status = if status.success() {
                     PreviewStatus::Stopped
                 } else {
@@ -161,9 +172,11 @@ impl PreviewServer {
         let child = self.child.take();
 
         if let Some(pgid) = pgid {
-            // Send SIGTERM to the entire process group (even if the leader already exited)
             signal_process_group(pgid, false);
-            self.draining_pgids.push(pgid);
+            if let Ok(mut guard) = self.draining_pgids.lock() {
+                guard.push(pgid);
+            }
+            let draining = Arc::clone(&self.draining_pgids);
             tokio::spawn(async move {
                 if let Some(mut c) = child {
                     let _ = tokio::time::timeout(
@@ -175,9 +188,12 @@ impl PreviewServer {
                 } else {
                     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                 }
-                // Always probe & force-kill surviving grandchildren that trapped SIGTERM
                 if process_group_alive(pgid) {
                     signal_process_group(pgid, true);
+                }
+                // Prune PGID once drained so a recycled PGID is never signalled later on quit!
+                if let Ok(mut guard) = draining.lock() {
+                    guard.retain(|&p| p != pgid);
                 }
             });
         } else if let Some(mut child) = child {
@@ -189,7 +205,11 @@ impl PreviewServer {
     /// Synchronous cleanup safe to invoke from Drop / shutdown paths (always escalates to SIGKILL for any surviving group member).
     pub fn stop_sync(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        let mut pgids = std::mem::take(&mut self.draining_pgids);
+        let mut pgids = self
+            .draining_pgids
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
         if let Some(pgid) = self.pgid.take() {
             pgids.push(pgid);
         }

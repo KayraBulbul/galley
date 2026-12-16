@@ -186,6 +186,8 @@ impl Actor {
     }
 
     async fn fail_and_cleanup(&mut self, message: String) {
+        // Bump conn_gen first so any already-buffered stdout lines from the dead process are dropped.
+        self.conn_gen = self.conn_gen.wrapping_add(1);
         if let Some(mut p) = self.process.take() {
             p.shutdown_async().await;
         }
@@ -440,9 +442,9 @@ impl Actor {
             return;
         }
 
-        // Require matching sessionId when we have an active session so stale updates never leak across resets.
+        // Drop ALL updates while `session_id` is None (e.g. during ResetSession) or when sessionId does not match!
         let notif_sid = msg.pointer("/params/sessionId").and_then(|v| v.as_str());
-        if self.session_id.is_some() && notif_sid != self.session_id.as_deref() {
+        if self.session_id.is_none() || notif_sid != self.session_id.as_deref() {
             return;
         }
 
@@ -511,8 +513,9 @@ impl Actor {
         };
 
         if method == "session/request_permission" {
+            // Cancel any permission request arriving while no session is active or belonging to an old session!
             let req_sid = msg.pointer("/params/sessionId").and_then(|v| v.as_str());
-            if self.session_id.is_some() && req_sid != self.session_id.as_deref() {
+            if self.session_id.is_none() || req_sid != self.session_id.as_deref() {
                 if let Some(proc) = self.process.as_mut() {
                     let _ = proc
                         .send_json(&build_permission_response(request_id, None))
@@ -1184,6 +1187,85 @@ for line in sys.stdin:
         }
         handle.send(HarnessCommand::Shutdown);
         assert!(saw_error, "Missing sessionId must transition to Error cleanly");
+    }
+
+    #[tokio::test]
+    async fn stale_session_traffic_during_reset_is_dropped_and_cancelled() {
+        let script = r#"
+import json, sys, time
+session_count = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        session_count += 1
+        if session_count == 1:
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"s1"}}), flush=True)
+        else:
+            # Before replying with s2, emit stale s1 chunk + permission request while session_id is None!
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "method":"session/update",
+                "params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LEAKED"}}}
+            }), flush=True)
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":777,
+                "method":"session/request_permission",
+                "params":{"sessionId":"s1","toolCall":{"title":"Stale edit","kind":"edit"},"options":[{"optionId":"a1","name":"Allow","kind":"allow_once"}]}
+            }), flush=True)
+            # Galley must cancel the stale permission immediately
+            resp = json.loads(sys.stdin.readline())
+            assert resp["id"] == 777
+            assert resp["result"]["outcome"]["outcome"] == "cancelled"
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"s2"}}), flush=True)
+"#;
+        let ai_cfg = AiConfig {
+            harness: "mock".into(),
+            command: Some("python3".into()),
+            args: Some(vec!["-u".into(), "-c".into(), script.into()]),
+            auth_method: None,
+            auto_approve: true, // even with auto_approve, stale s1 permission MUST be cancelled!
+            system_prompt: None,
+        };
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let handle = AcpHandle::spawn(PathBuf::from("/tmp"), ai_cfg, ev_tx);
+        handle.send(HarnessCommand::Connect);
+
+        // Wait for initial Ready (s1)
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
+        {
+            if matches!(ev, HarnessEvent::Status(HarnessStatus::Ready { .. })) {
+                break;
+            }
+        }
+
+        // Trigger ResetSession; wait for Ready (s2) and assert zero leaks
+        handle.send(HarnessCommand::ResetSession);
+        let mut saw_ready_2 = false;
+        let mut leaked_text = false;
+        let mut leaked_perm = false;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
+        {
+            match ev {
+                HarnessEvent::AssistantChunk(_) => leaked_text = true,
+                HarnessEvent::PermissionRequest { .. } => leaked_perm = true,
+                HarnessEvent::Status(HarnessStatus::Ready { .. }) => {
+                    saw_ready_2 = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.send(HarnessCommand::Shutdown);
+        assert!(saw_ready_2, "ResetSession should complete cleanly to s2");
+        assert!(!leaked_text, "Stale s1 text leaked during ResetSession");
+        assert!(!leaked_perm, "Stale s1 permission leaked during ResetSession");
     }
 
     #[tokio::test]

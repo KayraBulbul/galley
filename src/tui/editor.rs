@@ -10,6 +10,7 @@ pub struct InlineEditor {
     pub target_path: PathBuf,
     pub loaded_mtime: Option<SystemTime>,
     pub use_crlf: bool,
+    pub ends_with_newline: bool,
     pub lines: Vec<String>,
     /// Current line index (`0..lines.len()`).
     pub row: usize,
@@ -37,9 +38,11 @@ impl InlineEditor {
         loaded_mtime: Option<SystemTime>,
         content: &str,
     ) -> Self {
-        let use_crlf = content.contains("\r\n");
+        let use_crlf = content
+            .find('\n')
+            .is_some_and(|i| i > 0 && content.as_bytes()[i - 1] == b'\r');
+        let ends_with_newline = content.ends_with('\n');
         let normalized = content.replace("\r\n", "\n");
-        // Strip at most ONE final newline so trailing blank lines round-trip identically
         let stripped = normalized.strip_suffix('\n').unwrap_or(&normalized);
         let mut lines: Vec<String> = stripped.split('\n').map(|l| l.to_string()).collect();
         if lines.is_empty() {
@@ -50,6 +53,7 @@ impl InlineEditor {
             target_path: path,
             loaded_mtime,
             use_crlf,
+            ends_with_newline,
             lines,
             row: 0,
             col: 0,
@@ -63,7 +67,9 @@ impl InlineEditor {
     pub fn text(&self) -> String {
         let sep = if self.use_crlf { "\r\n" } else { "\n" };
         let mut out = self.lines.join(sep);
-        out.push_str(sep);
+        if self.ends_with_newline {
+            out.push_str(sep);
+        }
         out
     }
 
