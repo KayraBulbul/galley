@@ -114,7 +114,7 @@ async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     preview_rx: &mut mpsc::UnboundedReceiver<crate::preview::PreviewEvent>,
-    harness_rx: &mut mpsc::UnboundedReceiver<crate::harness::HarnessEvent>,
+    harness_rx: &mut mpsc::UnboundedReceiver<crate::harness::TaggedHarnessEvent>,
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));

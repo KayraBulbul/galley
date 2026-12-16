@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::config::{CONFIG_FILENAME, detect_config, find_config, load_project, write_config};
+use crate::config::{
+    CONFIG_FILENAME, ModelUpdate, detect_config, find_config, load_project, write_config,
+};
 use crate::content::{
     FieldValue, Post, default_field_value, render_template, save_new_post, unique_slug,
 };
@@ -26,6 +28,14 @@ struct Cli {
     /// Path inside your site repository (defaults to current directory)
     #[arg(short, long, global = true)]
     dir: Option<PathBuf>,
+
+    /// Override the configured AI provider (agy, claude, codex, opencode, or custom)
+    #[arg(long)]
+    provider: Option<String>,
+
+    /// Override the model passed to the AI provider
+    #[arg(long)]
+    model: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -78,7 +88,23 @@ async fn main() -> Result<()> {
             description.as_deref(),
         ),
         None => {
-            let project = load_project(&target_dir)?;
+            let mut project = load_project(&target_dir)?;
+            if let Some(provider) = cli.provider {
+                let model_update = match cli.model {
+                    Some(m) => ModelUpdate::Set(Some(m)),
+                    None => ModelUpdate::Keep,
+                };
+                project
+                    .config
+                    .ai
+                    .set_active_provider(&provider, model_update);
+            } else if let Some(model) = cli.model {
+                let current = project.config.ai.harness.clone();
+                project
+                    .config
+                    .ai
+                    .set_active_provider(&current, ModelUpdate::Set(Some(model)));
+            }
             tui::run(project).await
         }
     }
