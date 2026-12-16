@@ -212,7 +212,7 @@ pub async fn run_claude_actor(
                     HarnessCommand::SendPrompt { text, context } => {
                         if running.is_some() {
                             let _ = event_tx.send(HarnessEvent::Error(
-                                "A Claude turn is already running. Wait for completion or press Esc to cancel."
+                                "A Claude turn is already running. Wait for completion or press Ctrl+X to stop."
                                     .to_string(),
                             ));
                             continue;

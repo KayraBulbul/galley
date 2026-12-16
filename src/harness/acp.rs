@@ -379,7 +379,7 @@ impl Actor {
                 }
                 ActorState::InTurn => {
                     let _ = self.event_tx.send(HarnessEvent::Error(
-                        "An AI turn is already running — wait for completion or press Esc to cancel."
+                        "An AI turn is already running. Wait for completion or press Ctrl+X to stop."
                             .to_string(),
                     ));
                 }

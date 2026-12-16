@@ -1469,7 +1469,7 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Char('n') | KeyCode::Esc => {
+                KeyCode::Char('n') => {
                     self.pending_permissions.pop_front();
                     let reject = pick_reject_option(&perm.options);
                     self.harness.send(HarnessCommand::RespondPermission {
@@ -1478,12 +1478,21 @@ impl App {
                     });
                     return;
                 }
+                KeyCode::Esc => {
+                    self.chat_open = false;
+                    self.focus = FocusPane::Preview;
+                    return;
+                }
                 _ => return,
             }
         }
 
         match key.code {
             KeyCode::Esc => {
+                self.chat_open = false;
+                self.focus = FocusPane::Preview;
+            }
+            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if matches!(
                     self.harness_status,
                     HarnessStatus::Thinking | HarnessStatus::Connecting
@@ -1492,10 +1501,9 @@ impl App {
                         self.cancel_requested_at = Some(Instant::now());
                     }
                     self.harness.send(HarnessCommand::Cancel);
-                    self.set_toast("Cancelling AI request...", ToastKind::Info);
+                    self.set_toast("Stopping AI request...", ToastKind::Info);
                 } else {
-                    self.chat_open = false;
-                    self.focus = FocusPane::Preview;
+                    self.set_toast("No active AI request to stop", ToastKind::Info);
                 }
             }
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1568,7 +1576,7 @@ impl App {
         match &self.harness_status {
             HarnessStatus::Thinking => {
                 self.set_toast(
-                    "Wait for the current response or press Esc to cancel",
+                    "Wait for the current response or press Ctrl+X to stop",
                     ToastKind::Warning,
                 );
                 return;
@@ -2015,7 +2023,7 @@ impl App {
             && self.active_turn_path.as_deref() == Some(post.path.as_path())
         {
             self.set_toast(
-                "Wait for AI turn to finish (or press Esc in chat) before reverting",
+                "Wait for AI turn to finish (or press Ctrl+X in chat) before reverting",
                 ToastKind::Warning,
             );
             return;
@@ -2190,6 +2198,20 @@ mod tests {
         assert_ne!(app.focus, FocusPane::Chat);
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert!(!app.chat_open);
+
+        // Esc closes the drawer even while Thinking without cancelling the active turn;
+        // Ctrl+X stops the running turn.
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.harness_status = HarnessStatus::Thinking;
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.chat_open);
+        assert_eq!(app.focus, FocusPane::Preview);
+        assert!(app.cancel_requested_at.is_none());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(app.chat_open);
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.cancel_requested_at.is_some());
 
         app.quit();
     }

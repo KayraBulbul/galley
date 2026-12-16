@@ -1699,7 +1699,8 @@ fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         ("u", "Revert last AI turn (with confirmation)"),
         ("Ctrl+r (in chat)", "Start a fresh AI session"),
         ("F5 (in chat)", "Reconnect to ACP harness"),
-        ("Esc (in chat)", "Cancel streaming turn or close AI drawer"),
+        ("Esc (in chat)", "Close AI drawer (keeps background turn running)"),
+        ("Ctrl+x (in chat)", "Stop / cancel active AI turn"),
         ("q / Ctrl+c", "Quit cleanly (stops server & ACP process)"),
     ];
 
@@ -1811,22 +1812,21 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("PgUp/Dn", "scroll"),
         ]
     } else if app.focus == FocusPane::Chat && app.chat_open {
-        let esc_label = if matches!(
+        let mut chat_hints = vec![("Enter", "send")];
+        if matches!(
             app.harness_status,
             HarnessStatus::Thinking | HarnessStatus::Connecting
         ) {
-            "cancel"
-        } else {
-            "close"
-        };
-        vec![
-            ("Enter", "send"),
-            ("Esc", esc_label),
+            chat_hints.push(("^X", "stop"));
+        }
+        chat_hints.extend([
+            ("Esc", "close"),
             ("^P", "provider"),
             ("^R", "reset"),
             ("F5", "reconnect"),
             ("Tab", "pane"),
-        ]
+        ]);
+        chat_hints
     } else {
         vec![
             ("n", "new"),
