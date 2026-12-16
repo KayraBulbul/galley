@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -12,7 +13,10 @@ use crate::config::AiConfig;
 use crate::harness::{
     HarnessCommand, HarnessEvent, HarnessStatus, PermissionOption, PostContext,
 };
-use crate::preview::signal_process_group;
+use crate::preview::{process_group_alive, signal_process_group};
+
+const MAX_ACP_STDOUT_LINE: usize = 8 * 1024 * 1024; // 8 MiB safety cap
+const MAX_ACP_STDERR_LINE: usize = 16 * 1024; // 16 KiB safety cap
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActorState {
@@ -40,7 +44,7 @@ enum PendingRequest {
 
 struct AcpProcess {
     child: Child,
-    pid: Option<u32>,
+    pgid: Option<u32>,
     stdin: BufWriter<ChildStdin>,
 }
 
@@ -53,27 +57,36 @@ impl AcpProcess {
         Ok(())
     }
 
-    fn shutdown(&mut self) {
-        if let Ok(Some(_)) = self.child.try_wait() {
-            self.pid = None;
-            return;
-        }
-        if let Some(pid) = self.pid.take() {
-            signal_process_group(pid, false);
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            if !matches!(self.child.try_wait(), Ok(Some(_))) {
-                signal_process_group(pid, true);
-                let _ = self.child.start_kill();
+    async fn shutdown_async(&mut self) {
+        let _ = self.child.try_wait();
+        if let Some(pgid) = self.pgid.take() {
+            signal_process_group(pgid, false);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if process_group_alive(pgid) {
+                signal_process_group(pgid, true);
             }
-        } else {
-            let _ = self.child.start_kill();
         }
+        let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
+    }
+
+    fn shutdown_sync(&mut self) {
+        let _ = self.child.try_wait();
+        if let Some(pgid) = self.pgid.take() {
+            signal_process_group(pgid, false);
+            std::thread::sleep(Duration::from_millis(80));
+            if process_group_alive(pgid) {
+                signal_process_group(pgid, true);
+            }
+        }
+        let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
     }
 }
 
 impl Drop for AcpProcess {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown_sync();
     }
 }
 
@@ -97,6 +110,12 @@ impl AcpHandle {
     }
 }
 
+enum StdoutMsg {
+    Line(u64, String),
+    Eof(u64),
+    Err(u64, String),
+}
+
 struct Actor {
     cwd: PathBuf,
     ai_config: AiConfig,
@@ -118,12 +137,6 @@ struct Actor {
     tried_auth: bool,
     queued_prompt: Option<(String, PostContext)>,
     stderr_tail: Vec<String>,
-}
-
-enum StdoutMsg {
-    Line(u64, String),
-    Eof(u64),
-    Err(u64, String),
 }
 
 impl Actor {
@@ -172,9 +185,26 @@ impl Actor {
         }
     }
 
+    async fn fail_and_cleanup(&mut self, message: String) {
+        if let Some(mut p) = self.process.take() {
+            p.shutdown_async().await;
+        }
+        self.session_id = None;
+        self.active_slug = None;
+        self.pending.clear();
+        self.queued_prompt = None;
+        self.state = ActorState::Failed;
+        let _ = self
+            .event_tx
+            .send(HarnessEvent::TurnComplete { stop_reason: None });
+        let _ = self
+            .event_tx
+            .send(HarnessEvent::Status(HarnessStatus::Error(message)));
+    }
+
     async fn connect(&mut self, initial_prompt: Option<(String, PostContext)>) {
         if let Some(mut p) = self.process.take() {
-            p.shutdown();
+            p.shutdown_async().await;
         }
         self.conn_gen = self.conn_gen.wrapping_add(1);
         let conn_gen = self.conn_gen;
@@ -203,6 +233,7 @@ impl Actor {
                 let id = self.alloc_id();
                 let req = build_initialize_request(id);
                 if let Err(err) = proc.send_json(&req).await {
+                    proc.shutdown_async().await;
                     self.state = ActorState::Failed;
                     self.queued_prompt = None;
                     let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Error(
@@ -246,10 +277,8 @@ impl Actor {
         let req = build_session_new_request(id, &self.cwd);
         if let Some(proc) = self.process.as_mut() {
             if let Err(err) = proc.send_json(&req).await {
-                self.state = ActorState::Failed;
-                let _ = self.event_tx.send(HarnessEvent::Error(format!(
-                    "Failed to start ACP session: {err}"
-                )));
+                self.fail_and_cleanup(format!("Failed to start ACP session: {err}"))
+                    .await;
                 return;
             }
             if pending_prompt.is_some() {
@@ -264,7 +293,8 @@ impl Actor {
 
     async fn dispatch_prompt_on_current_session(&mut self, text: String, ctx: PostContext) {
         let Some(sid) = self.session_id.clone() else {
-            self.start_new_session(Some((text, ctx))).await;
+            self.fail_and_cleanup("ACP session lost before prompt dispatch".to_string())
+                .await;
             return;
         };
 
@@ -307,7 +337,7 @@ impl Actor {
             HarnessCommand::Shutdown => {
                 self.send_cancel_if_in_turn().await;
                 if let Some(mut p) = self.process.take() {
-                    p.shutdown();
+                    p.shutdown_async().await;
                 }
                 return false;
             }
@@ -349,7 +379,6 @@ impl Actor {
                 ActorState::Initializing
                 | ActorState::Authenticating
                 | ActorState::CreatingSession => {
-                    // Queue safely until handshake completes — never violate initialize ordering
                     self.queued_prompt = Some((text, context));
                 }
                 ActorState::InTurn => {
@@ -359,7 +388,6 @@ impl Actor {
                     ));
                 }
                 ActorState::Idle => {
-                    // Reuse unbound session (`active_slug == None`) OR session already bound to this slug
                     let can_reuse = self.session_id.is_some()
                         && (self.active_slug.is_none()
                             || self.active_slug.as_deref() == Some(context.slug.as_str()));
@@ -395,8 +423,12 @@ impl Actor {
             return;
         }
 
-        // 3) Response to our outgoing JSON-RPC request
-        if let Some(id) = msg.get("id").and_then(|v| v.as_u64())
+        // 3) Response to our outgoing JSON-RPC request (supports numeric or stringified numeric IDs)
+        let parsed_id = msg.get("id").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        });
+        if let Some(id) = parsed_id
             && let Some(kind) = self.pending.remove(&id)
         {
             self.handle_response(kind, &msg).await;
@@ -408,10 +440,9 @@ impl Actor {
             return;
         }
 
-        // Ignore notifications belonging to an old/cancelled session
-        if let Some(notif_sid) = msg.pointer("/params/sessionId").and_then(|v| v.as_str())
-            && self.session_id.as_deref() != Some(notif_sid)
-        {
+        // Require matching sessionId when we have an active session so stale updates never leak across resets.
+        let notif_sid = msg.pointer("/params/sessionId").and_then(|v| v.as_str());
+        if self.session_id.is_some() && notif_sid != self.session_id.as_deref() {
             return;
         }
 
@@ -480,10 +511,8 @@ impl Actor {
         };
 
         if method == "session/request_permission" {
-            // If this permission request belongs to a cancelled/old session, cancel it cleanly.
-            if let Some(req_sid) = msg.pointer("/params/sessionId").and_then(|v| v.as_str())
-                && self.session_id.as_deref() != Some(req_sid)
-            {
+            let req_sid = msg.pointer("/params/sessionId").and_then(|v| v.as_str());
+            if self.session_id.is_some() && req_sid != self.session_id.as_deref() {
                 if let Some(proc) = self.process.as_mut() {
                     let _ = proc
                         .send_json(&build_permission_response(request_id, None))
@@ -595,10 +624,7 @@ impl Actor {
                             .event_tx
                             .send(HarnessEvent::Status(HarnessStatus::AuthRequired(hint)));
                     } else {
-                        self.state = ActorState::Failed;
-                        let _ = self
-                            .event_tx
-                            .send(HarnessEvent::Status(HarnessStatus::Error(message)));
+                        self.fail_and_cleanup(message).await;
                     }
                 }
                 PendingRequest::Authenticate => {
@@ -622,10 +648,8 @@ impl Actor {
                         .send(HarnessEvent::TurnComplete { stop_reason: None });
                 }
                 PendingRequest::Initialize => {
-                    self.state = ActorState::Failed;
-                    let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Error(
-                        format!("ACP initialize failed: {message}"),
-                    )));
+                    self.fail_and_cleanup(format!("ACP initialize failed: {message}"))
+                        .await;
                 }
             }
             return;
@@ -638,10 +662,10 @@ impl Actor {
                 if let Some(ver) = result.get("protocolVersion").and_then(|v| v.as_u64())
                     && ver != 1
                 {
-                    self.state = ActorState::Failed;
-                    let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Error(
-                        format!("Unsupported ACP protocolVersion {ver} (galley supports v1)"),
-                    )));
+                    self.fail_and_cleanup(format!(
+                        "Unsupported ACP protocolVersion {ver} (galley supports v1)"
+                    ))
+                    .await;
                     return;
                 }
 
@@ -670,8 +694,19 @@ impl Actor {
                 let sid = result
                     .get("sessionId")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .map(|s| s.to_string());
-                self.session_id = sid;
+
+                // Never spin in a loop if an agent returns a response without a valid `sessionId`
+                let Some(sid) = sid else {
+                    self.fail_and_cleanup(
+                        "ACP agent returned `session/new` without a valid sessionId".to_string(),
+                    )
+                    .await;
+                    return;
+                };
+
+                self.session_id = Some(sid);
                 self.session_primed = false;
                 self.state = ActorState::Idle;
 
@@ -736,9 +771,27 @@ async fn run_acp_actor(
     let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<StdoutMsg>();
     let (stderr_tx, mut stderr_rx) = mpsc::unbounded_channel::<String>();
     let mut actor = Actor::new(cwd, ai_config, event_tx, stdout_tx, stderr_tx);
+    let mut watchdog = tokio::time::interval(Duration::from_millis(250));
 
     loop {
         tokio::select! {
+            _ = watchdog.tick() => {
+                // Detect agent crash even if a grandchild process inherited and holds stdout open
+                if let Some(proc) = actor.process.as_mut()
+                    && let Ok(Some(exit_status)) = proc.child.try_wait()
+                {
+                    let detail = if actor.stderr_tail.is_empty() {
+                        format!("ACP process exited ({exit_status})")
+                    } else {
+                        format!(
+                            "ACP exited ({exit_status}): {}",
+                            actor.stderr_tail.last().cloned().unwrap_or_default()
+                        )
+                    };
+                    actor.fail_and_cleanup(detail).await;
+                }
+            }
+
             Some(err_line) = stderr_rx.recv() => {
                 if actor.stderr_tail.len() >= 20 {
                     actor.stderr_tail.remove(0);
@@ -749,7 +802,7 @@ async fn run_acp_actor(
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     if let Some(mut p) = actor.process.take() {
-                        p.shutdown();
+                        p.shutdown_async().await;
                     }
                     break;
                 };
@@ -758,7 +811,6 @@ async fn run_acp_actor(
                 }
             }
 
-            // Dedicated stdout reader task guarantees `read_until` is never cancelled mid-line by `select!`.
             Some(msg) = stdout_rx.recv() => {
                 match msg {
                     StdoutMsg::Line(conn_gen, line) => {
@@ -770,12 +822,6 @@ async fn run_acp_actor(
                         if conn_gen != actor.conn_gen {
                             continue;
                         }
-                        actor.process = None;
-                        actor.session_id = None;
-                        actor.active_slug = None;
-                        actor.pending.clear();
-                        actor.queued_prompt = None;
-                        actor.state = ActorState::Failed;
                         let detail = if actor.stderr_tail.is_empty() {
                             "ACP process exited unexpectedly".to_string()
                         } else {
@@ -784,23 +830,13 @@ async fn run_acp_actor(
                                 actor.stderr_tail.last().cloned().unwrap_or_default()
                             )
                         };
-                        let _ = actor.event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
-                        let _ = actor.event_tx.send(HarnessEvent::Status(HarnessStatus::Error(detail)));
+                        actor.fail_and_cleanup(detail).await;
                     }
                     StdoutMsg::Err(conn_gen, err) => {
                         if conn_gen != actor.conn_gen {
                             continue;
                         }
-                        actor.process = None;
-                        actor.session_id = None;
-                        actor.active_slug = None;
-                        actor.pending.clear();
-                        actor.queued_prompt = None;
-                        actor.state = ActorState::Failed;
-                        let _ = actor.event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
-                        let _ = actor.event_tx.send(HarnessEvent::Status(HarnessStatus::Error(
-                            format!("ACP stdout read error: {err}")
-                        )));
+                        actor.fail_and_cleanup(format!("ACP stdout read error: {err}")).await;
                     }
                 }
             }
@@ -836,17 +872,17 @@ fn spawn_acp_process(
         )
     })?;
 
-    let pid = child.id();
+    let pgid = child.id();
     let stdin = child.stdin.take().context("ACP child missing stdin")?;
     let stdout = child.stdout.take().context("ACP child missing stdout")?;
 
-    // Dedicated cancel-safe stdout line reader task
+    // Dedicated cancel-safe stdout line reader with safety cap
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::with_capacity(4096);
         loop {
             buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
+            match read_capped_line(&mut reader, &mut buf, MAX_ACP_STDOUT_LINE).await {
                 Ok(0) => {
                     let _ = stdout_tx.send(StdoutMsg::Eof(conn_gen));
                     break;
@@ -871,7 +907,7 @@ fn spawn_acp_process(
             let mut buf = Vec::with_capacity(512);
             loop {
                 buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
+                match read_capped_line(&mut reader, &mut buf, MAX_ACP_STDERR_LINE).await {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let line = String::from_utf8_lossy(&buf)
@@ -886,9 +922,38 @@ fn spawn_acp_process(
 
     Ok(AcpProcess {
         child,
-        pid,
+        pgid,
         stdin: BufWriter::new(stdin),
     })
+}
+
+async fn read_capped_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let consume = match newline_pos {
+            Some(pos) => pos + 1,
+            None => available.len(),
+        };
+        if buf.len() < max_bytes {
+            let remaining = max_bytes - buf.len();
+            let to_copy = consume.min(remaining);
+            buf.extend_from_slice(&available[..to_copy]);
+        }
+        total += consume;
+        reader.consume(consume);
+        if newline_pos.is_some() {
+            return Ok(total);
+        }
+    }
 }
 
 fn build_initialize_request(id: u64) -> Value {
@@ -995,15 +1060,31 @@ fn build_contextual_prompt(user_prompt: &str, ctx: &PostContext) -> String {
 
 pub fn pick_allow_option(options: &[PermissionOption], always: bool) -> Option<String> {
     let target_kind = if always { "allow_always" } else { "allow_once" };
+    if let Some(exact) = options.iter().find(|o| o.kind == target_kind) {
+        return Some(exact.option_id.clone());
+    }
+    // Never pick a reject option, and never downgrade `always` silently if not offered
+    if !always
+        && let Some(any_allow) = options.iter().find(|o| o.kind.starts_with("allow"))
+    {
+        return Some(any_allow.option_id.clone());
+    }
+    // Fallback by option_id only when `kind` is empty/unknown and explicitly not a disallow/reject/deny option
     options
         .iter()
-        .find(|o| o.kind == target_kind)
-        .or_else(|| options.iter().find(|o| o.kind.starts_with("allow")))
-        .or_else(|| {
-            options.iter().find(|o| {
-                let lower = o.option_id.to_lowercase();
+        .find(|o| {
+            if !o.kind.is_empty() && !o.kind.starts_with("allow") {
+                return false;
+            }
+            let lower = o.option_id.to_lowercase();
+            if lower.contains("disallow") || lower.contains("deny") || lower.contains("reject") {
+                return false;
+            }
+            if always {
+                lower.contains("always")
+            } else {
                 lower.contains("allow") || lower.contains("proceed")
-            })
+            }
         })
         .map(|o| o.option_id.clone())
 }
@@ -1016,7 +1097,7 @@ pub fn pick_reject_option(options: &[PermissionOption]) -> Option<String> {
         .or_else(|| {
             options.iter().find(|o| {
                 let lower = o.option_id.to_lowercase();
-                lower.contains("reject") || lower.contains("deny")
+                lower.contains("reject") || lower.contains("deny") || lower.contains("disallow")
             })
         })
         .map(|o| o.option_id.clone())
@@ -1041,7 +1122,7 @@ mod tests {
     fn picks_allow_and_reject_options_safely() {
         let opts = vec![
             PermissionOption {
-                option_id: "deny".into(),
+                option_id: "disallow".into(),
                 name: "Reject".into(),
                 kind: "reject_once".into(),
             },
@@ -1058,11 +1139,51 @@ mod tests {
         ];
         assert_eq!(pick_allow_option(&opts, false).as_deref(), Some("once"));
         assert_eq!(pick_allow_option(&opts, true).as_deref(), Some("always"));
-        assert_eq!(pick_reject_option(&opts).as_deref(), Some("deny"));
+        assert_eq!(pick_reject_option(&opts).as_deref(), Some("disallow"));
 
-        // Must NEVER fall back to a reject option when looking for allow
-        let reject_only = vec![opts[0].clone()];
-        assert_eq!(pick_allow_option(&reject_only, false), None);
+        // Must NEVER pick "disallow" even if kind is empty
+        let disallow_only = vec![PermissionOption {
+            option_id: "disallow".into(),
+            name: "Disallow".into(),
+            kind: "".into(),
+        }];
+        assert_eq!(pick_allow_option(&disallow_only, false), None);
+    }
+
+    #[tokio::test]
+    async fn missing_session_id_fails_instead_of_looping() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif msg.get("method") == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{}}), flush=True)
+"#;
+        let ai_cfg = AiConfig {
+            harness: "mock".into(),
+            command: Some("python3".into()),
+            args: Some(vec!["-u".into(), "-c".into(), script.into()]),
+            auth_method: None,
+            auto_approve: false,
+            system_prompt: None,
+        };
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let handle = AcpHandle::spawn(PathBuf::from("/tmp"), ai_cfg, ev_tx);
+        handle.send(HarnessCommand::Connect);
+
+        let mut saw_error = false;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
+        {
+            if matches!(ev, HarnessEvent::Status(HarnessStatus::Error(_))) {
+                saw_error = true;
+                break;
+            }
+        }
+        handle.send(HarnessCommand::Shutdown);
+        assert!(saw_error, "Missing sessionId must transition to Error cleanly");
     }
 
     #[tokio::test]
@@ -1154,7 +1275,7 @@ for line in sys.stdin:
 
         let mut ready = false;
         while let Ok(Some(ev)) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv()).await
+            tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
         {
             if matches!(ev, HarnessEvent::Status(HarnessStatus::Ready { .. })) {
                 ready = true;
@@ -1177,7 +1298,7 @@ for line in sys.stdin:
         let mut saw_perm = false;
         let mut completed = false;
         while let Ok(Some(ev)) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv()).await
+            tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
         {
             match ev {
                 HarnessEvent::PermissionRequest {
