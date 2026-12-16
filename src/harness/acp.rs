@@ -35,6 +35,16 @@ enum PendingRequest {
     NewSession {
         pending_prompt: Option<(String, PostContext)>,
     },
+    SetConfigOption {
+        session_id: String,
+        model: String,
+        pending_prompt: Option<(String, PostContext)>,
+    },
+    SetModel {
+        session_id: String,
+        model: String,
+        pending_prompt: Option<(String, PostContext)>,
+    },
     Prompt {
         session_id: String,
     },
@@ -157,8 +167,13 @@ impl Actor {
     fn clear_queued_prompts(&mut self) {
         self.queued_prompt = None;
         for req in self.pending.values_mut() {
-            if let PendingRequest::NewSession { pending_prompt } = req {
-                *pending_prompt = None;
+            match req {
+                PendingRequest::NewSession { pending_prompt }
+                | PendingRequest::SetConfigOption { pending_prompt, .. }
+                | PendingRequest::SetModel { pending_prompt, .. } => {
+                    *pending_prompt = None;
+                }
+                _ => {}
             }
         }
     }
@@ -628,6 +643,52 @@ impl Actor {
                         .event_tx
                         .send(HarnessEvent::TurnComplete { stop_reason: None });
                 }
+                PendingRequest::SetConfigOption {
+                    session_id,
+                    model,
+                    pending_prompt,
+                } => {
+                    if self.session_id.as_deref() != Some(session_id.as_str()) {
+                        return;
+                    }
+                    if code == -32601 {
+                        // Fall back to pre-v1 `session/set_model` for older ACP servers.
+                        let id = self.alloc_id();
+                        let req = build_session_set_model_request(id, &session_id, &model);
+                        if let Some(proc) = self.process.as_mut()
+                            && proc.send_json(&req).await.is_ok()
+                        {
+                            self.pending.insert(
+                                id,
+                                PendingRequest::SetModel {
+                                    session_id,
+                                    model,
+                                    pending_prompt,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    let _ = self.event_tx.send(HarnessEvent::Error(format!(
+                        "Model override '{model}' was not applied by {}: {message}",
+                        self.agent_name
+                    )));
+                    self.finish_session_ready(pending_prompt).await;
+                }
+                PendingRequest::SetModel {
+                    session_id,
+                    model,
+                    pending_prompt,
+                } => {
+                    if self.session_id.as_deref() != Some(session_id.as_str()) {
+                        return;
+                    }
+                    let _ = self.event_tx.send(HarnessEvent::Error(format!(
+                        "Model override '{model}' is not supported by {}: {message}",
+                        self.agent_name
+                    )));
+                    self.finish_session_ready(pending_prompt).await;
+                }
                 PendingRequest::Initialize => {
                     self.fail_and_cleanup(format!("ACP initialize failed: {message}"))
                         .await;
@@ -694,18 +755,49 @@ impl Actor {
                     return;
                 };
 
-                self.session_id = Some(sid);
+                self.session_id = Some(sid.clone());
                 self.session_primed = false;
-                self.state = ActorState::Idle;
 
-                let next_prompt = pending_prompt.or_else(|| self.queued_prompt.take());
-                if let Some((text, ctx)) = next_prompt {
-                    self.dispatch_prompt_on_current_session(text, ctx).await;
-                } else {
-                    let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                        agent_name: self.agent_name.clone(),
-                    }));
+                if let Some(model) = self.provider.model.clone() {
+                    let config_id = find_model_config_id(result);
+                    let id = self.alloc_id();
+                    let req =
+                        build_session_set_config_option_request(id, &sid, &config_id, &model);
+                    if let Some(proc) = self.process.as_mut()
+                        && proc.send_json(&req).await.is_ok()
+                    {
+                        self.pending.insert(
+                            id,
+                            PendingRequest::SetConfigOption {
+                                session_id: sid,
+                                model,
+                                pending_prompt,
+                            },
+                        );
+                        return;
+                    }
+                    let _ = self.event_tx.send(HarnessEvent::Error(format!(
+                        "Failed to send model override '{model}' to {}",
+                        self.agent_name
+                    )));
                 }
+
+                self.finish_session_ready(pending_prompt).await;
+            }
+            PendingRequest::SetConfigOption {
+                session_id,
+                pending_prompt,
+                ..
+            }
+            | PendingRequest::SetModel {
+                session_id,
+                pending_prompt,
+                ..
+            } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                self.finish_session_ready(pending_prompt).await;
             }
             PendingRequest::Prompt { session_id } => {
                 if self.session_id.as_deref() != Some(session_id.as_str()) {
@@ -723,6 +815,18 @@ impl Actor {
                     agent_name: self.agent_name.clone(),
                 }));
             }
+        }
+    }
+
+    async fn finish_session_ready(&mut self, pending_prompt: Option<(String, PostContext)>) {
+        self.state = ActorState::Idle;
+        let next_prompt = pending_prompt.or_else(|| self.queued_prompt.take());
+        if let Some((text, ctx)) = next_prompt {
+            self.dispatch_prompt_on_current_session(text, ctx).await;
+        } else {
+            let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
+                agent_name: self.agent_name.clone(),
+            }));
         }
     }
 
@@ -974,6 +1078,62 @@ fn build_session_prompt_request(id: u64, session_id: &str, text: &str) -> Value 
                     "text": text
                 }
             ]
+        }
+    })
+}
+
+fn find_model_config_id(session_new_result: &Value) -> String {
+    if let Some(opts) = session_new_result
+        .get("configOptions")
+        .and_then(|v| v.as_array())
+    {
+        for opt in opts {
+            let is_model_cat = opt
+                .get("category")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c == "model");
+            let id = opt.get("id").and_then(|v| v.as_str());
+            if is_model_cat && let Some(id) = id {
+                return id.to_string();
+            }
+        }
+        for opt in opts {
+            if let Some(id) = opt.get("id").and_then(|v| v.as_str())
+                && id.eq_ignore_ascii_case("model")
+            {
+                return id.to_string();
+            }
+        }
+    }
+    "model".to_string()
+}
+
+fn build_session_set_config_option_request(
+    id: u64,
+    session_id: &str,
+    config_id: &str,
+    value: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value
+        }
+    })
+}
+
+fn build_session_set_model_request(id: u64, session_id: &str, model_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/set_model",
+        "params": {
+            "sessionId": session_id,
+            "modelId": model_id
         }
     })
 }
@@ -1348,5 +1508,62 @@ for line in sys.stdin:
         assert!(saw_perm);
         assert_eq!(received_text, "Polished your intro!");
         assert!(completed);
+    }
+
+    #[tokio::test]
+    async fn acp_applies_model_override_via_set_config_option() {
+        let script = r#"
+import json, sys
+
+applied_model = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockOpenCode"}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s1","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"default"}]}}), flush=True)
+    elif method == "session/set_config_option":
+        params = msg["params"]
+        assert params["sessionId"] == "s1"
+        assert params["configId"] == "model"
+        applied_model = params["value"]
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[{"id":"model","currentValue":applied_model}]}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"model={applied_model}"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        let ai_cfg = AiConfig {
+            harness: "mock-acp".to_string(),
+            model: Some("openai/gpt-6-astra".to_string()),
+            command: Some("python3".to_string()),
+            args: Some(vec!["-u".to_string(), "-c".to_string(), script.to_string()]),
+            ..Default::default()
+        };
+
+        let (handle, mut ev_rx) = spawn_mock_acp(ai_cfg);
+        handle.send(HarnessCommand::SendPrompt {
+            text: "Hi".to_string(),
+            context: PostContext {
+                slug: "demo".to_string(),
+                path: PathBuf::from("/tmp/demo.md"),
+                frontmatter_schema: "title: string".to_string(),
+                custom_instructions: None,
+            },
+        });
+
+        let mut text = String::new();
+        while let Ok(Some((_, ev))) =
+            tokio::time::timeout(Duration::from_secs(5), ev_rx.recv()).await
+        {
+            match ev {
+                HarnessEvent::AssistantChunk(c) => text.push_str(&c),
+                HarnessEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        handle.send(HarnessCommand::Shutdown);
+        assert_eq!(text, "model=openai/gpt-6-astra");
     }
 }

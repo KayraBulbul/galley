@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -30,6 +30,8 @@ struct RunningTurn {
     emitted_bytes: HashMap<String, usize>,
     last_error: Option<String>,
     saw_terminal: bool,
+    /// Set once the leader process has exited; lets buffered stdout drain until EOF before timing out.
+    exited_at: Option<(Instant, Option<i32>)>,
 }
 
 impl RunningTurn {
@@ -73,7 +75,7 @@ pub async fn run_codex_actor(
     event_tx: mpsc::UnboundedSender<HarnessEvent>,
 ) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<TurnMsg>();
-    let (err_tx, mut err_rx) = mpsc::unbounded_channel::<String>();
+    let (err_tx, mut err_rx) = mpsc::unbounded_channel::<(u64, String)>();
 
     let mut thread_id: Option<String> = None;
     let mut active_slug: Option<String> = None;
@@ -85,30 +87,85 @@ pub async fn run_codex_actor(
     loop {
         tokio::select! {
             _ = watchdog.tick() => {
-                if let Some(turn) = running.as_mut()
-                    && let Ok(Some(status)) = turn.child.try_wait()
-                {
-                    let saw_terminal = turn.saw_terminal;
-                    let last_err = turn.last_error.clone();
-                    let mut finished = running.take().expect("turn present");
-                    finished.kill_async().await;
-                    if !saw_terminal {
-                        finish_turn_from_exit(
-                            status.code(),
-                            last_err.as_deref(),
-                            &stderr_tail,
-                            &provider,
-                            &event_tx,
-                        );
+                let mut timed_out_code: Option<Option<i32>> = None;
+                if let Some(turn) = running.as_mut() {
+                    if turn.exited_at.is_none()
+                        && let Ok(Some(status)) = turn.child.try_wait()
+                    {
+                        turn.exited_at = Some((Instant::now(), status.code()));
+                    }
+                    if let Some((at, code)) = turn.exited_at
+                        && at.elapsed() >= Duration::from_millis(1500)
+                    {
+                        timed_out_code = Some(code);
+                    }
+                }
+                if let Some(code) = timed_out_code {
+                    let active_tid = running.as_ref().map(|t| t.turn_id);
+                    if let Some(tid) = active_tid {
+                        drain_stderr_for_turn(&mut err_rx, tid, &mut stderr_tail);
+                    }
+                    while let Ok(msg) = out_rx.try_recv() {
+                        match msg {
+                            TurnMsg::Line(tid, line) => {
+                                let Some(turn) = running.as_mut() else {
+                                    break;
+                                };
+                                if turn.turn_id != tid {
+                                    continue;
+                                }
+                                if handle_codex_line(
+                                    &line,
+                                    turn,
+                                    &mut thread_id,
+                                    &provider,
+                                    &event_tx,
+                                ) {
+                                    let mut done = running.take().expect("turn present");
+                                    done.kill_async().await;
+                                    break;
+                                }
+                            }
+                            TurnMsg::Eof(tid) if running.as_ref().is_some_and(|t| t.turn_id == tid) => {
+                                let mut done = running.take().expect("turn present");
+                                let saw_terminal = done.saw_terminal;
+                                let last_err = done.last_error.clone();
+                                done.kill_async().await;
+                                if !saw_terminal {
+                                    finish_turn_from_exit(
+                                        code,
+                                        last_err.as_deref(),
+                                        &stderr_tail,
+                                        &provider,
+                                        &event_tx,
+                                    );
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(mut finished) = running.take() {
+                        let saw_terminal = finished.saw_terminal;
+                        let last_err = finished.last_error.clone();
+                        finished.kill_async().await;
+                        if !saw_terminal {
+                            finish_turn_from_exit(
+                                code,
+                                last_err.as_deref(),
+                                &stderr_tail,
+                                &provider,
+                                &event_tx,
+                            );
+                        }
                     }
                 }
             }
 
-            Some(err_line) = err_rx.recv() => {
-                if stderr_tail.len() >= 20 {
-                    stderr_tail.remove(0);
+            Some((tid, err_line)) = err_rx.recv() => {
+                if running.as_ref().is_some_and(|t| t.turn_id == tid) {
+                    push_stderr_line(&mut stderr_tail, err_line);
                 }
-                stderr_tail.push(err_line);
             }
 
             maybe_cmd = cmd_rx.recv() => {
@@ -245,14 +302,18 @@ pub async fn run_codex_actor(
                     TurnMsg::Eof(tid) => {
                         if running.as_ref().is_some_and(|t| t.turn_id == tid) {
                             let mut turn = running.take().expect("turn present");
-                            let code = tokio::time::timeout(
-                                Duration::from_millis(300),
-                                turn.child.wait(),
-                            )
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .and_then(|s| s.code());
+                            let code = match turn.exited_at {
+                                Some((_, c)) => c,
+                                None => tokio::time::timeout(
+                                    Duration::from_millis(300),
+                                    turn.child.wait(),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .and_then(|s| s.code()),
+                            };
+                            drain_stderr_for_turn(&mut err_rx, tid, &mut stderr_tail);
                             let saw_terminal = turn.saw_terminal;
                             let last_err = turn.last_error.clone();
                             turn.kill_async().await;
@@ -293,7 +354,7 @@ async fn spawn_codex_turn(
     prompt: &str,
     turn_id: u64,
     out_tx: mpsc::UnboundedSender<TurnMsg>,
-    err_tx: mpsc::UnboundedSender<String>,
+    err_tx: mpsc::UnboundedSender<(u64, String)>,
 ) -> Result<RunningTurn> {
     let mut cmd = Command::new(&provider.command);
     cmd.args(&provider.args).arg("exec");
@@ -304,6 +365,9 @@ async fn spawn_codex_turn(
             .arg("--skip-git-repo-check");
         if provider.auto_approve {
             cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+        } else {
+            // `codex exec resume` has no `--sandbox` flag; keep workspace-write via `-c`.
+            cmd.args(["-c", r#"sandbox_mode="workspace-write""#]);
         }
         if let Some(model) = &provider.model {
             cmd.args(["-m", model]);
@@ -333,22 +397,39 @@ async fn spawn_codex_turn(
 
     let mut child = cmd.spawn().with_context(|| {
         format!(
-            "Failed to spawn Codex CLI '{}' — is Codex installed and on PATH?",
+            "Failed to spawn Codex CLI '{}' - is Codex installed and on PATH?",
             provider.command
         )
     })?;
 
     let pgid = child.id();
+    let mut stdin_opt = child.stdin.take();
+    let stdout_opt = child.stdout.take();
+    let stderr_opt = child.stderr.take();
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .context("Failed to write prompt to Codex stdin")?;
+    // Wrap the child before writing stdin so any early failure kills the full process group.
+    let mut turn = RunningTurn {
+        turn_id,
+        child,
+        pgid,
+        emitted_bytes: HashMap::new(),
+        last_error: None,
+        saw_terminal: false,
+        exited_at: None,
+    };
+
+    if let Some(mut stdin) = stdin_opt.take() {
+        if let Err(err) = stdin.write_all(prompt.as_bytes()).await {
+            turn.kill_async().await;
+            return Err(err).context("Failed to write prompt to Codex stdin");
+        }
         stdin.shutdown().await.ok();
     }
 
-    let stdout = child.stdout.take().context("Codex child missing stdout")?;
+    let Some(stdout) = stdout_opt else {
+        turn.kill_async().await;
+        anyhow::bail!("Codex child missing stdout");
+    };
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::with_capacity(4096);
@@ -373,7 +454,7 @@ async fn spawn_codex_turn(
         }
     });
 
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = stderr_opt {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::with_capacity(512);
@@ -385,21 +466,14 @@ async fn spawn_codex_turn(
                         let line = String::from_utf8_lossy(&buf)
                             .trim_end_matches(['\r', '\n'])
                             .to_string();
-                        let _ = err_tx.send(line);
+                        let _ = err_tx.send((turn_id, line));
                     }
                 }
             }
         });
     }
 
-    Ok(RunningTurn {
-        turn_id,
-        child,
-        pgid,
-        emitted_bytes: HashMap::new(),
-        last_error: None,
-        saw_terminal: false,
-    })
+    Ok(turn)
 }
 
 /// Parse one JSONL event from `codex exec --json`.
@@ -559,6 +633,25 @@ fn summarize_codex_item(item_type: &str, item: &Value) -> String {
     }
 }
 
+fn push_stderr_line(stderr_tail: &mut Vec<String>, line: String) {
+    if stderr_tail.len() >= 20 {
+        stderr_tail.remove(0);
+    }
+    stderr_tail.push(line);
+}
+
+fn drain_stderr_for_turn(
+    err_rx: &mut mpsc::UnboundedReceiver<(u64, String)>,
+    turn_id: u64,
+    stderr_tail: &mut Vec<String>,
+) {
+    while let Ok((tid, line)) = err_rx.try_recv() {
+        if tid == turn_id {
+            push_stderr_line(stderr_tail, line);
+        }
+    }
+}
+
 fn finish_turn_from_exit(
     code: Option<i32>,
     last_error: Option<&str>,
@@ -578,11 +671,12 @@ fn finish_turn_from_exit(
         .unwrap_or_else(|| format!("Codex exited unexpectedly (code: {code:?})"));
 
     let _ = event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
-    if looks_like_auth_error(&detail) {
+    let failed = code != Some(0) || last_error.is_some();
+    if failed && looks_like_auth_error(&detail) {
         let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::AuthRequired(format!(
             "{detail}\nRun `codex login` in your terminal, then press F5 to reconnect."
         ))));
-    } else if code != Some(0) {
+    } else if failed {
         let _ = event_tx.send(HarnessEvent::Error(detail));
         let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
             agent_name: provider.display_name.clone(),
@@ -620,9 +714,30 @@ args = sys.argv[1:]
 prompt = sys.stdin.read()
 assert args[0] == "exec"
 if len(args) > 1 and args[1] == "resume":
-    assert "codex-thread-9" in args
+    assert args == [
+        "exec",
+        "resume",
+        "--json",
+        "--skip-git-repo-check",
+        "-c",
+        'sandbox_mode="workspace-write"',
+        "-m",
+        "gpt-5.3-codex",
+        "codex-thread-9",
+        "-",
+    ], f"unexpected resume args: {args}"
     reply = "Second codex turn"
 else:
+    assert args == [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "workspace-write",
+        "-m",
+        "gpt-5.3-codex",
+        "-",
+    ], f"unexpected first-turn args: {args}"
     assert "Galley Publishing Studio Context" in prompt
     reply = "First codex turn"
 

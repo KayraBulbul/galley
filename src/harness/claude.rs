@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -29,6 +29,8 @@ struct RunningTurn {
     streamed_text: bool,
     seen_tools: HashSet<String>,
     saw_result: bool,
+    /// Set once the leader process has exited; lets buffered stdout drain until EOF before timing out.
+    exited_at: Option<(Instant, Option<i32>)>,
 }
 
 impl RunningTurn {
@@ -72,7 +74,7 @@ pub async fn run_claude_actor(
     event_tx: mpsc::UnboundedSender<HarnessEvent>,
 ) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<TurnMsg>();
-    let (err_tx, mut err_rx) = mpsc::unbounded_channel::<String>();
+    let (err_tx, mut err_rx) = mpsc::unbounded_channel::<(u64, String)>();
 
     let mut session_id: Option<String> = None;
     let mut active_slug: Option<String> = None;
@@ -84,23 +86,72 @@ pub async fn run_claude_actor(
     loop {
         tokio::select! {
             _ = watchdog.tick() => {
-                if let Some(turn) = running.as_mut()
-                    && let Ok(Some(status)) = turn.child.try_wait()
-                {
-                    let saw_result = turn.saw_result;
-                    let mut finished = running.take().expect("turn present");
-                    finished.kill_async().await;
-                    if !saw_result {
-                        finish_turn_from_exit(status.code(), &stderr_tail, &provider, &event_tx);
+                let mut timed_out_code: Option<Option<i32>> = None;
+                if let Some(turn) = running.as_mut() {
+                    if turn.exited_at.is_none()
+                        && let Ok(Some(status)) = turn.child.try_wait()
+                    {
+                        turn.exited_at = Some((Instant::now(), status.code()));
+                    }
+                    if let Some((at, code)) = turn.exited_at
+                        && at.elapsed() >= Duration::from_millis(1500)
+                    {
+                        timed_out_code = Some(code);
+                    }
+                }
+                if let Some(code) = timed_out_code {
+                    // Drain any buffered stdout/stderr lines before tearing down a stuck grandchild.
+                    let active_tid = running.as_ref().map(|t| t.turn_id);
+                    if let Some(tid) = active_tid {
+                        drain_stderr_for_turn(&mut err_rx, tid, &mut stderr_tail);
+                    }
+                    while let Ok(msg) = out_rx.try_recv() {
+                        match msg {
+                            TurnMsg::Line(tid, line) => {
+                                let Some(turn) = running.as_mut() else {
+                                    break;
+                                };
+                                if turn.turn_id != tid {
+                                    continue;
+                                }
+                                if handle_claude_line(
+                                    &line,
+                                    turn,
+                                    &mut session_id,
+                                    &provider,
+                                    &event_tx,
+                                ) {
+                                    let mut done = running.take().expect("turn present");
+                                    done.kill_async().await;
+                                    break;
+                                }
+                            }
+                            TurnMsg::Eof(tid) if running.as_ref().is_some_and(|t| t.turn_id == tid) => {
+                                let mut done = running.take().expect("turn present");
+                                let saw_result = done.saw_result;
+                                done.kill_async().await;
+                                if !saw_result {
+                                    finish_turn_from_exit(code, &stderr_tail, &provider, &event_tx);
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(mut finished) = running.take() {
+                        let saw_result = finished.saw_result;
+                        finished.kill_async().await;
+                        if !saw_result {
+                            finish_turn_from_exit(code, &stderr_tail, &provider, &event_tx);
+                        }
                     }
                 }
             }
 
-            Some(err_line) = err_rx.recv() => {
-                if stderr_tail.len() >= 20 {
-                    stderr_tail.remove(0);
+            Some((tid, err_line)) = err_rx.recv() => {
+                if running.as_ref().is_some_and(|t| t.turn_id == tid) {
+                    push_stderr_line(&mut stderr_tail, err_line);
                 }
-                stderr_tail.push(err_line);
             }
 
             maybe_cmd = cmd_rx.recv() => {
@@ -238,14 +289,18 @@ pub async fn run_claude_actor(
                     TurnMsg::Eof(tid) => {
                         if running.as_ref().is_some_and(|t| t.turn_id == tid) {
                             let mut turn = running.take().expect("turn present");
-                            let code = tokio::time::timeout(
-                                Duration::from_millis(300),
-                                turn.child.wait(),
-                            )
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .and_then(|s| s.code());
+                            let code = match turn.exited_at {
+                                Some((_, c)) => c,
+                                None => tokio::time::timeout(
+                                    Duration::from_millis(300),
+                                    turn.child.wait(),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .and_then(|s| s.code()),
+                            };
+                            drain_stderr_for_turn(&mut err_rx, tid, &mut stderr_tail);
                             let saw_result = turn.saw_result;
                             turn.kill_async().await;
                             if !saw_result {
@@ -279,7 +334,7 @@ async fn spawn_claude_turn(
     prompt: &str,
     turn_id: u64,
     out_tx: mpsc::UnboundedSender<TurnMsg>,
-    err_tx: mpsc::UnboundedSender<String>,
+    err_tx: mpsc::UnboundedSender<(u64, String)>,
 ) -> Result<RunningTurn> {
     let mut cmd = Command::new(&provider.command);
     cmd.args(&provider.args)
@@ -320,16 +375,33 @@ async fn spawn_claude_turn(
     })?;
 
     let pgid = child.id();
+    let mut stdin_opt = child.stdin.take();
+    let stdout_opt = child.stdout.take();
+    let stderr_opt = child.stderr.take();
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .context("Failed to write prompt to Claude stdin")?;
+    // Wrap the child before writing stdin so any early failure kills the full process group.
+    let mut turn = RunningTurn {
+        turn_id,
+        child,
+        pgid,
+        streamed_text: false,
+        seen_tools: HashSet::new(),
+        saw_result: false,
+        exited_at: None,
+    };
+
+    if let Some(mut stdin) = stdin_opt.take() {
+        if let Err(err) = stdin.write_all(prompt.as_bytes()).await {
+            turn.kill_async().await;
+            return Err(err).context("Failed to write prompt to Claude stdin");
+        }
         stdin.shutdown().await.ok();
     }
 
-    let stdout = child.stdout.take().context("Claude child missing stdout")?;
+    let Some(stdout) = stdout_opt else {
+        turn.kill_async().await;
+        anyhow::bail!("Claude child missing stdout");
+    };
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::with_capacity(4096);
@@ -354,7 +426,7 @@ async fn spawn_claude_turn(
         }
     });
 
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = stderr_opt {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::with_capacity(512);
@@ -366,21 +438,14 @@ async fn spawn_claude_turn(
                         let line = String::from_utf8_lossy(&buf)
                             .trim_end_matches(['\r', '\n'])
                             .to_string();
-                        let _ = err_tx.send(line);
+                        let _ = err_tx.send((turn_id, line));
                     }
                 }
             }
         });
     }
 
-    Ok(RunningTurn {
-        turn_id,
-        child,
-        pgid,
-        streamed_text: false,
-        seen_tools: HashSet::new(),
-        saw_result: false,
-    })
+    Ok(turn)
 }
 
 /// Parse one NDJSON event line from `claude -p --output-format stream-json`.
@@ -570,6 +635,25 @@ fn summarize_claude_tool(name: &str, input: Option<&Value>) -> String {
     }
 }
 
+fn push_stderr_line(stderr_tail: &mut Vec<String>, line: String) {
+    if stderr_tail.len() >= 20 {
+        stderr_tail.remove(0);
+    }
+    stderr_tail.push(line);
+}
+
+fn drain_stderr_for_turn(
+    err_rx: &mut mpsc::UnboundedReceiver<(u64, String)>,
+    turn_id: u64,
+    stderr_tail: &mut Vec<String>,
+) {
+    while let Ok((tid, line)) = err_rx.try_recv() {
+        if tid == turn_id {
+            push_stderr_line(stderr_tail, line);
+        }
+    }
+}
+
 fn finish_turn_from_exit(
     code: Option<i32>,
     stderr_tail: &[String],
@@ -584,7 +668,7 @@ fn finish_turn_from_exit(
         .unwrap_or_else(|| format!("Claude exited unexpectedly (code: {code:?})"));
 
     let _ = event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
-    if looks_like_auth_error(&detail) {
+    if code != Some(0) && looks_like_auth_error(&detail) {
         let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::AuthRequired(format!(
             "{detail}\nRun `claude` in your terminal to sign in, then press F5 to reconnect."
         ))));
@@ -708,5 +792,59 @@ print(json.dumps({"type":"result","is_error":False,"stop_reason":"end_turn","ses
         }
         handle.send(HarnessCommand::Shutdown);
         assert_eq!(t2_text, "Second turn ok");
+    }
+
+    #[tokio::test]
+    async fn burst_output_before_exit_is_not_truncated_by_watchdog() {
+        let script = r#"
+import json, sys
+_ = sys.stdin.read()
+sys.stderr.write("oauth token refreshed\n")
+sys.stderr.flush()
+for _ in range(12000):
+    sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}}\n')
+sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"END"}}}\n')
+sys.stdout.write('{"type":"result","is_error":false,"stop_reason":"end_turn","session_id":"s1","result":"ok"}\n')
+sys.stdout.flush()
+"#;
+        let provider = ResolvedProvider {
+            id: "claude".into(),
+            display_name: "Claude Code".into(),
+            protocol: ProviderProtocol::ClaudeStreamJson,
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            model: None,
+            auth_method: None,
+            auto_approve: false,
+            installed: true,
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = HarnessHandle::spawn(PathBuf::from("/tmp"), provider, 1, tx);
+        handle.send(HarnessCommand::SendPrompt {
+            text: "Burst".into(),
+            context: PostContext {
+                slug: "burst".into(),
+                path: PathBuf::from("/tmp/burst.md"),
+                frontmatter_schema: "title: string".into(),
+                custom_instructions: None,
+            },
+        });
+
+        let mut text = String::new();
+        let mut saw_auth_required = false;
+        while let Ok(Some((_, ev))) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
+        {
+            match ev {
+                HarnessEvent::AssistantChunk(c) => text.push_str(&c),
+                HarnessEvent::Status(HarnessStatus::AuthRequired(_)) => saw_auth_required = true,
+                HarnessEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        handle.send(HarnessCommand::Shutdown);
+        assert_eq!(text.len(), 12003);
+        assert!(text.ends_with("END"));
+        assert!(!saw_auth_required);
     }
 }
