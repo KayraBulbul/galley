@@ -9,10 +9,14 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::FieldKind;
 use crate::content::{DiffTag, compute_diff_hunks};
+use crate::git::GitFileKind;
+use crate::harness::acp::pick_allow_option;
 use crate::harness::HarnessStatus;
 use crate::preview::PreviewStatus;
 use crate::theme::{self, Mocha};
-use crate::tui::app::{App, ChatRole, FocusPane, Modal, ProviderPickerState, ToastKind};
+use crate::tui::app::{
+    App, ChatRole, FocusPane, GitPublishState, Modal, ProviderPickerState, ToastKind,
+};
 use crate::tui::form::FormMode;
 use crate::tui::markdown::render_markdown;
 
@@ -67,6 +71,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Modal::Diff { scroll } => draw_diff_modal(frame, app, scroll, area),
         Modal::ServerLogs { scroll, follow } => draw_logs_modal(frame, app, scroll, follow, area),
         Modal::ProviderPicker(picker) => draw_provider_picker_modal(frame, app, &picker, area),
+        Modal::GitPublish(git_state) => draw_git_publish_modal(frame, app, &git_state, area),
         Modal::Help { scroll } => draw_help_modal(frame, app, scroll, area),
     }
 }
@@ -733,15 +738,26 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             String::new()
         };
+        let has_allow_once = pick_allow_option(&perm.options, false).is_some();
+        let has_allow_always = pick_allow_option(&perm.options, true).is_some();
         let compact = inner.width < 34;
         let opts_line = if compact {
-            Line::from(vec![
-                Span::styled("[y]", theme::success_style()),
-                Span::raw("/"),
-                Span::styled("[a]", Style::default().fg(Mocha::BLUE).add_modifier(Modifier::BOLD)),
-                Span::raw("/"),
-                Span::styled("[n]", theme::error_style()),
-            ])
+            let mut spans = Vec::new();
+            if has_allow_once {
+                spans.push(Span::styled("[y]", theme::success_style()));
+                spans.push(Span::raw("/"));
+            }
+            if has_allow_always {
+                spans.push(Span::styled(
+                    "[a]",
+                    Style::default()
+                        .fg(Mocha::BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::raw("/"));
+            }
+            spans.push(Span::styled("[n]", theme::error_style()));
+            Line::from(spans)
         } else {
             let allow_once_label = perm
                 .options
@@ -761,19 +777,32 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
                 .find(|o| o.kind.starts_with("reject"))
                 .map(|o| o.name.as_str())
                 .unwrap_or("Reject");
-            Line::from(vec![
-                Span::styled("[y] ", theme::success_style()),
-                Span::styled(format!("{allow_once_label} "), Style::default().fg(Mocha::SUBTEXT1)),
-                Span::styled(
+            let mut spans = Vec::new();
+            if has_allow_once {
+                spans.push(Span::styled("[y] ", theme::success_style()));
+                spans.push(Span::styled(
+                    format!("{allow_once_label}  "),
+                    Style::default().fg(Mocha::SUBTEXT1),
+                ));
+            }
+            if has_allow_always {
+                spans.push(Span::styled(
                     "[a] ",
                     Style::default()
                         .fg(Mocha::BLUE)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{allow_always_label} "), Style::default().fg(Mocha::SUBTEXT1)),
-                Span::styled("[n] ", theme::error_style()),
-                Span::styled(reject_label.to_string(), Style::default().fg(Mocha::SUBTEXT1)),
-            ])
+                ));
+                spans.push(Span::styled(
+                    format!("{allow_always_label}  "),
+                    Style::default().fg(Mocha::SUBTEXT1),
+                ));
+            }
+            spans.push(Span::styled("[n] ", theme::error_style()));
+            spans.push(Span::styled(
+                reject_label.to_string(),
+                Style::default().fg(Mocha::SUBTEXT1),
+            ));
+            Line::from(spans)
         };
 
         let perm_lines = vec![
@@ -870,7 +899,7 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
                             _ => Mocha::YELLOW,
                         };
                         lines.push(Line::from(vec![
-                            Span::styled("⚙ ", Style::default().fg(status_color)),
+                            Span::styled("⚙  ", Style::default().fg(status_color)),
                             Span::styled(msg.content.clone(), Style::default().fg(Mocha::SUBTEXT0)),
                             Span::styled(format!(" [{status}]"), Style::default().fg(status_color)),
                         ]));
@@ -896,7 +925,7 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|t| t.replace('\n', " "))
                 .unwrap_or_else(|| "Thinking...".to_string());
             lines.push(Line::from(vec![
-                Span::styled(format!("{spin} "), Style::default().fg(Mocha::PEACH)),
+                Span::styled(format!("{spin}  "), Style::default().fg(Mocha::PEACH)),
                 Span::styled(
                     detail,
                     Style::default()
@@ -1664,6 +1693,473 @@ fn draw_provider_picker_modal(
     frame.render_widget(Paragraph::new(footer), chunks[3]);
 }
 
+fn draw_git_publish_modal(
+    frame: &mut Frame,
+    app: &App,
+    state: &GitPublishState,
+    area: Rect,
+) {
+    let popup_w = ((area.width as u32 * 76) / 100)
+        .clamp(46, 90)
+        .min(area.width.saturating_sub(2) as u32) as u16;
+    let file_count = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
+    let has_files = file_count > 0;
+    let list_rows = if has_files {
+        file_count.clamp(3, 10) as u16 + 1
+    } else {
+        3
+    };
+    let msg_h = if has_files { 3 } else { 0 };
+    let notice_h: u16 = if state.error.is_some() {
+        2
+    } else if state.busy.is_some() || state.status.as_ref().is_some_and(|s| s.behind > 0) {
+        1
+    } else {
+        0
+    };
+    // Borders (2) + list + msg + notice + footer (1)
+    let popup_h = (list_rows + msg_h + notice_h + 3)
+        .min(area.height.saturating_sub(2))
+        .max(7);
+
+    let popup = centered_exact(popup_w, popup_h, area);
+    frame.render_widget(Clear, popup);
+
+    let title = match &state.status {
+        Some(st) => {
+            let mut parts = vec![format!("Git Publish · {}", st.branch)];
+            if st.ahead > 0 {
+                parts.push(format!("↑{}", st.ahead));
+            }
+            if st.behind > 0 {
+                parts.push(format!("↓{}", st.behind));
+            }
+            if let Some(up) = &st.upstream {
+                parts.push(format!("({up})"));
+            } else if let Some(rem) = &st.default_remote {
+                parts.push(format!("(new -> {rem}/{})", st.branch));
+            } else {
+                parts.push("(no remote)".to_string());
+            }
+            format!(
+                " {} ",
+                truncate_ellipsis(&parts.join(" "), popup.width.saturating_sub(4) as usize)
+            )
+        }
+        None => " Git Publish ".to_string(),
+    };
+
+    let block = Block::default()
+        .title(Span::styled(title, theme::title_focused()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_focused())
+        .style(Style::default().bg(Mocha::MANTLE).fg(Mocha::TEXT));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(2),           // File list or clean status
+            Constraint::Length(msg_h),    // Commit message input
+            Constraint::Length(notice_h), // Busy / warning / pinned error row
+            Constraint::Length(1),        // Footer
+        ])
+        .split(inner);
+
+    let inner_w = chunks[0].width as usize;
+
+    if let Some(status) = &state.status {
+        if status.files.is_empty() {
+            let clean_lines = if status.can_push_existing_commits() {
+                let target = status
+                    .upstream
+                    .clone()
+                    .or_else(|| {
+                        status
+                            .default_remote
+                            .as_ref()
+                            .map(|r| format!("{r}/{}", status.branch))
+                    })
+                    .unwrap_or_else(|| "remote".to_string());
+                let detail = if status.ahead > 0 {
+                    let plural = if status.ahead == 1 { "" } else { "s" };
+                    format!(
+                        "{} unpushed commit{plural} ready to push to {target}.",
+                        status.ahead
+                    )
+                } else {
+                    format!("Local branch '{}' is ready to push to {target}.", status.branch)
+                };
+                vec![
+                    Line::from(Span::styled(
+                        "Working tree is clean.",
+                        Style::default()
+                            .fg(Mocha::GREEN)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(detail, Style::default().fg(Mocha::SUBTEXT1))),
+                ]
+            } else {
+                vec![
+                    Line::from(Span::styled(
+                        "Working tree is clean.",
+                        Style::default()
+                            .fg(Mocha::GREEN)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        "Nothing to commit or push.",
+                        theme::muted(),
+                    )),
+                ]
+            };
+            frame.render_widget(
+                Paragraph::new(Text::from(clean_lines)).wrap(Wrap { trim: true }),
+                chunks[0],
+            );
+        } else {
+            let checked = state.checked_count();
+            let header_text = if inner_w >= 46 {
+                format!(
+                    "Changed files ({checked}/{} selected · a toggle all)",
+                    status.files.len()
+                )
+            } else {
+                format!("Files ({checked}/{})", status.files.len())
+            };
+            let header_style = if !state.editing_message {
+                Style::default()
+                    .fg(Mocha::MAUVE)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Mocha::SUBTEXT0)
+            };
+
+            let list_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(chunks[0]);
+
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(header_text, header_style))),
+                list_chunks[0],
+            );
+
+            let mut rows: Vec<Line<'static>> = Vec::with_capacity(status.files.len());
+            for (idx, file) in status.files.iter().enumerate() {
+                let is_selected = idx == state.selected_idx;
+                let row_bg = if is_selected && !state.editing_message {
+                    Mocha::SURFACE1
+                } else if is_selected {
+                    Mocha::SURFACE0
+                } else {
+                    Mocha::MANTLE
+                };
+                let marker = if is_selected { "▎" } else { " " };
+                let checkbox = if file.kind == GitFileKind::Unmerged {
+                    "[!] "
+                } else if file.selected {
+                    "[x] "
+                } else {
+                    "[ ] "
+                };
+                let check_fg = if file.kind == GitFileKind::Unmerged {
+                    Mocha::RED
+                } else if file.selected {
+                    Mocha::GREEN
+                } else {
+                    Mocha::OVERLAY1
+                };
+                let badge_fg = match file.kind {
+                    GitFileKind::Modified => Mocha::YELLOW,
+                    GitFileKind::Added | GitFileKind::Untracked => Mocha::GREEN,
+                    GitFileKind::Deleted | GitFileKind::Unmerged => Mocha::RED,
+                    GitFileKind::Renamed => Mocha::SAPPHIRE,
+                };
+                let path_fg = if is_selected || file.is_content {
+                    Mocha::TEXT
+                } else if file.is_galley_internal {
+                    Mocha::OVERLAY1
+                } else {
+                    Mocha::SUBTEXT0
+                };
+
+                let suffix = if file.is_galley_internal && inner_w >= 46 {
+                    " (internal)"
+                } else {
+                    ""
+                };
+                // Reserve width for marker(1) + checkbox(4) + badge(2) + suffix
+                let path_budget = inner_w.saturating_sub(7 + suffix.len());
+                let raw_label = match &file.orig_path {
+                    Some(orig) => format!("{orig} -> {}", file.path),
+                    None => file.path.clone(),
+                };
+                let path_display =
+                    truncate_ellipsis(&sanitize_single_line(&raw_label), path_budget);
+
+                let mut spans = vec![
+                    Span::styled(
+                        marker,
+                        Style::default()
+                            .fg(Mocha::MAUVE)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(checkbox, Style::default().fg(check_fg).bg(row_bg)),
+                    Span::styled(
+                        format!("{} ", file.kind.badge()),
+                        Style::default()
+                            .fg(badge_fg)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(path_display, Style::default().fg(path_fg).bg(row_bg)),
+                ];
+                if !suffix.is_empty() {
+                    spans.push(Span::styled(
+                        suffix,
+                        Style::default().fg(Mocha::OVERLAY0).bg(row_bg),
+                    ));
+                }
+                rows.push(Line::from(spans));
+            }
+
+            let view_h = list_chunks[1].height as usize;
+            let scroll = if view_h > 0 && state.selected_idx >= view_h {
+                (state.selected_idx + 1 - view_h) as u16
+            } else {
+                0
+            };
+            frame.render_widget(
+                Paragraph::new(Text::from(rows)).scroll((scroll, 0)),
+                list_chunks[1],
+            );
+        }
+    } else if state.busy.is_none() && state.error.is_none() {
+        frame.render_widget(Paragraph::new("No git status loaded."), chunks[0]);
+    }
+
+    if msg_h > 0 {
+        let msg_label_style = if state.editing_message {
+            Style::default()
+                .fg(Mocha::MAUVE)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Mocha::SUBTEXT0)
+        };
+        let msg_box_style = if state.editing_message {
+            Style::default().fg(Mocha::TEXT).bg(Mocha::SURFACE1)
+        } else {
+            Style::default().fg(Mocha::SUBTEXT1).bg(Mocha::SURFACE0)
+        };
+        let box_cols = chunks[1].width.saturating_sub(3) as usize;
+        let msg_display = if state.message_input.is_empty() && !state.editing_message {
+            " (enter commit message)".to_string()
+        } else {
+            let rendered = render_input_with_cursor(
+                &state.message_input,
+                state.message_cursor,
+                box_cols,
+                state.editing_message,
+            );
+            format!(" {rendered}")
+        };
+        let msg_lines = vec![
+            Line::from(Span::styled(
+                if state.editing_message {
+                    "Commit message (Ctrl+U clear, Tab files)"
+                } else {
+                    "Commit message (Tab to edit)"
+                },
+                msg_label_style,
+            )),
+            Line::from(Span::styled(msg_display, msg_box_style)),
+        ];
+        frame.render_widget(Paragraph::new(Text::from(msg_lines)), chunks[1]);
+    }
+
+    if notice_h > 0 {
+        if let Some(busy_text) = &state.busy {
+            let spin = SPINNER[(app.tick_count as usize) % SPINNER.len()];
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_ellipsis(
+                        &sanitize_single_line(&format!(" {spin} {busy_text}")),
+                        chunks[2].width as usize,
+                    ),
+                    Style::default().fg(Mocha::PEACH),
+                ))),
+                chunks[2],
+            );
+        } else if let Some(err) = &state.error {
+            let clean = sanitize_single_line(err);
+            frame.render_widget(
+                Paragraph::new(format!(" {clean}"))
+                    .style(theme::error_style())
+                    .wrap(Wrap { trim: true }),
+                chunks[2],
+            );
+        } else if let Some(st) = &state.status
+            && st.behind > 0
+        {
+            let plural = if st.behind == 1 { "" } else { "s" };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_ellipsis(
+                        &format!(
+                            " Behind remote by {} commit{plural}; pull first if push is rejected.",
+                            st.behind
+                        ),
+                        chunks[2].width as usize,
+                    ),
+                    theme::warning_style(),
+                ))),
+                chunks[2],
+            );
+        }
+    }
+
+    let checked = state.checked_count();
+    let push_only = checked == 0
+        && state
+            .status
+            .as_ref()
+            .is_some_and(|s| s.can_push_existing_commits());
+    let can_enter = has_files || push_only;
+    let w = chunks[3].width;
+    let footer = if has_files && !state.editing_message {
+        let enter_wide = if push_only { " Push  " } else { " Commit & Push  " };
+        let enter_short = if push_only { " Push " } else { " Cmt+Push " };
+        if w >= 87 {
+            Line::from(vec![
+                Span::styled(" Space ", theme::key_hint()),
+                Span::styled(" Toggle  ", theme::subtext()),
+                Span::styled(" a ", theme::key_hint()),
+                Span::styled(" All  ", theme::subtext()),
+                Span::styled(" Enter ", theme::key_hint()),
+                Span::styled(enter_wide, theme::subtext()),
+                Span::styled(" Ctrl+S ", theme::key_hint()),
+                Span::styled(" Commit  ", theme::subtext()),
+                Span::styled(" Tab ", theme::key_hint()),
+                Span::styled(" Msg  ", theme::subtext()),
+                Span::styled(" Esc ", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else if w >= 78 {
+            Line::from(vec![
+                Span::styled(" Space ", theme::key_hint()),
+                Span::styled(" Toggle  ", theme::subtext()),
+                Span::styled(" Enter ", theme::key_hint()),
+                Span::styled(enter_wide, theme::subtext()),
+                Span::styled(" Ctrl+S ", theme::key_hint()),
+                Span::styled(" Commit  ", theme::subtext()),
+                Span::styled(" Tab ", theme::key_hint()),
+                Span::styled(" Msg  ", theme::subtext()),
+                Span::styled(" Esc ", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else if w >= 59 {
+            Line::from(vec![
+                Span::styled("Space", theme::key_hint()),
+                Span::styled(" Toggle  ", theme::subtext()),
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(
+                    if push_only { " Push  " } else { " Cmt+Push  " },
+                    theme::subtext(),
+                ),
+                Span::styled("^S", theme::key_hint()),
+                Span::styled(" Commit  ", theme::subtext()),
+                Span::styled("Tab", theme::key_hint()),
+                Span::styled(" Msg  ", theme::subtext()),
+                Span::styled("Esc", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else if w >= 44 {
+            Line::from(vec![
+                Span::styled("Space", theme::key_hint()),
+                Span::styled(" Toggle ", theme::subtext()),
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(enter_short, theme::subtext()),
+                Span::styled("^S", theme::key_hint()),
+                Span::styled(" Cmt ", theme::subtext()),
+                Span::styled("Esc", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("Spc", theme::key_hint()),
+                Span::styled(" Tgl ", theme::subtext()),
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(enter_short, theme::subtext()),
+                Span::styled("Esc", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        }
+    } else if has_files {
+        // Editing commit message (`Space` types a space, `Tab` returns to file list).
+        if w >= 64 {
+            Line::from(vec![
+                Span::styled(" Enter ", theme::key_hint()),
+                Span::styled(
+                    if push_only { " Push  " } else { " Commit & Push  " },
+                    theme::subtext(),
+                ),
+                Span::styled(" Ctrl+S ", theme::key_hint()),
+                Span::styled(" Commit  ", theme::subtext()),
+                Span::styled(" Tab ", theme::key_hint()),
+                Span::styled(" Files  ", theme::subtext()),
+                Span::styled(" Esc ", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else if w >= 47 {
+            Line::from(vec![
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(
+                    if push_only { " Push " } else { " Commit+Push " },
+                    theme::subtext(),
+                ),
+                Span::styled("^S", theme::key_hint()),
+                Span::styled(" Commit ", theme::subtext()),
+                Span::styled("Tab", theme::key_hint()),
+                Span::styled(" Files ", theme::subtext()),
+                Span::styled("Esc", theme::key_hint()),
+                Span::styled(" Close", theme::subtext()),
+            ])
+        } else {
+            let mut spans = vec![
+                Span::styled("Enter", theme::key_hint()),
+                Span::styled(
+                    if push_only { " Push " } else { " Cmt+Push " },
+                    theme::subtext(),
+                ),
+                Span::styled("^S", theme::key_hint()),
+                Span::styled(" Cmt ", theme::subtext()),
+            ];
+            if w >= 41 {
+                spans.push(Span::styled("Tab", theme::key_hint()));
+                spans.push(Span::styled(" Files ", theme::subtext()));
+            }
+            spans.push(Span::styled("Esc", theme::key_hint()));
+            spans.push(Span::styled(" Close", theme::subtext()));
+            Line::from(spans)
+        }
+    } else {
+        let mut spans = Vec::new();
+        if can_enter {
+            spans.push(Span::styled(" Enter ", theme::key_hint()));
+            spans.push(Span::styled(" Push  ", theme::subtext()));
+        }
+        spans.push(Span::styled(" Esc ", theme::key_hint()));
+        spans.push(Span::styled(" Close", theme::subtext()));
+        Line::from(spans)
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
+}
+
 fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     let popup = centered_rect(74, 82, area);
     frame.render_widget(Clear, popup);
@@ -1687,10 +2183,11 @@ fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         ("d", "Move selected post to .galley/trash/"),
         ("R", "Reload posts from disk"),
         ("", ""),
-        ("Browser Preview", ""),
+        ("Browser Preview & Git", ""),
         ("o", "Open post in default browser (auto-starts dev server)"),
         ("p", "Start / stop local dev server"),
         ("L", "Inspect preview server logs (j/k/g/G)"),
+        ("c", "Git publish modal (Space toggle, r refresh, Enter push)"),
         ("", ""),
         ("AI Assistant", ""),
         ("a", "Open/focus AI chat drawer (or close when focused)"),
@@ -1835,6 +2332,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("m", "meta"),
             ("/", "find"),
             ("o", "web"),
+            ("c", "git"),
             ("a", "AI"),
             ("?", "help"),
             ("q", "quit"),
@@ -1889,11 +2387,15 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ToastKind::Error => theme::error_style(),
         };
         let avail = t_area.width.saturating_sub(3) as usize;
+        let clean_toast = sanitize_single_line(&toast.text);
         // Truncate from the LEFT on long toasts so the actionable suffix ("press [v] for diff...") stays visible!
-        let shown = if toast.text.width() > avail {
-            format!("…{}", tail_by_display_width(&toast.text, avail.saturating_sub(1)))
+        let shown = if clean_toast.width() > avail {
+            format!(
+                "…{}",
+                tail_by_display_width(&clean_toast, avail.saturating_sub(1))
+            )
         } else {
-            toast.text.clone()
+            clean_toast
         };
         let line = Line::from(vec![
             Span::styled("│ ", Style::default().fg(Mocha::SURFACE2)),
@@ -2070,9 +2572,10 @@ mod tests {
         };
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (htx, _hrx) = mpsc::unbounded_channel();
-        let mut app = App::new(project, ptx, htx).unwrap();
+        let (gtx, _grx) = mpsc::unbounded_channel();
+        let mut app = App::new(project, ptx, htx, gtx).unwrap();
 
-        for &(w, h) in &[(1, 1), (20, 6), (40, 12), (60, 16), (80, 24), (120, 36)] {
+        for &(w, h) in &[(1, 1), (20, 6), (40, 12), (60, 16), (80, 24), (82, 24), (120, 36)] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
 
@@ -2134,6 +2637,84 @@ mod tests {
                         || rendered.contains("missing"),
                     "Provider picker clipped status at {w}x{h}:\n{rendered}"
                 );
+            }
+
+            app.modal = Modal::GitPublish(Box::new(GitPublishState {
+                generation: 1,
+                status: Some(crate::git::GitRepoStatus {
+                    repo_root: PathBuf::from("/tmp/demo"),
+                    content_rel_prefix: Some("src/content/posts".into()),
+                    branch: "main".into(),
+                    is_detached: false,
+                    is_unborn: false,
+                    upstream: Some("origin/main".into()),
+                    upstream_remote: Some("origin".into()),
+                    upstream_merge: Some("refs/heads/main".into()),
+                    default_remote: Some("origin".into()),
+                    ahead: 1,
+                    behind: 0,
+                    files: vec![
+                        crate::git::GitChangedFile {
+                            path: "src/content/posts/new-post.md".into(),
+                            orig_path: None,
+                            kind: GitFileKind::Untracked,
+                            is_content: true,
+                            is_galley_internal: false,
+                            selected: true,
+                        },
+                        crate::git::GitChangedFile {
+                            path: "src/lib/posts.ts".into(),
+                            orig_path: None,
+                            kind: GitFileKind::Modified,
+                            is_content: false,
+                            is_galley_internal: false,
+                            selected: false,
+                        },
+                    ],
+                    has_unmerged: false,
+                    in_merge_or_rebase: false,
+                }),
+                selected_idx: 0,
+                editing_message: false,
+                message_input: "publish: new-post".into(),
+                message_cursor: 17,
+                message_touched: false,
+                busy: None,
+                error: None,
+            }));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 40 && h >= 12 {
+                let buf = terminal.backend().buffer();
+                let rendered: String = (0..h)
+                    .map(|y| {
+                        (0..w)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    rendered.contains("Git Publish"),
+                    "Git modal missing title at {w}x{h}"
+                );
+                assert!(
+                    rendered.contains("Space") || rendered.contains("Spc"),
+                    "Git modal missing Space toggle hint at {w}x{h}:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("Close"),
+                    "Git modal clipped Close hint at {w}x{h}:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("Commit") || rendered.contains("Cmt+Push"),
+                    "Git modal mislabeled commit+push at {w}x{h}:\n{rendered}"
+                );
+                if w >= 60 && h >= 16 {
+                    assert!(
+                        rendered.contains("publish: new-post"),
+                        "Git modal missing commit message at {w}x{h}:\n{rendered}"
+                    );
+                }
             }
 
             app.form = Some(PostForm::new_post(&cfg));

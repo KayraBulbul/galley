@@ -11,6 +11,7 @@ A keyboard-first Rust TUI publishing studio for local Markdown blogs and devlogs
 - **Auto-detecting `galley init`.** Inspects your repository to detect content directories, frontmatter fields, quoting style, dev server command, port, and routes.
 - **Browse, search, and edit all devlogs.** Filterable sidebar, rendered and raw Markdown preview (headings, code blocks, tables, blockquotes, lists, links, task lists), **inline TUI editor (`i`)**, and **`$EDITOR` handoff (`e`)**.
 - **Managed live browser preview.** Press `o` to start your site's dev server, detect the bound localhost port, and open the exact post URL in your default browser. View logs with `L`. Child process groups are cleaned up on exit or signal.
+- **Git commit and push from the TUI.** Press `c` to open the Git Publish modal. Changed files inside your `content_dir` are pre-selected while other repository changes stay unchecked until you toggle them with `Space` or `a`. Edit the suggested commit message with `Tab`, press `Enter` to commit and push (or push unpushed commits when the working tree is clean), or press `Ctrl+s` to commit locally without pushing. Unchecked staged or unstaged changes in your repository are left untouched.
 - **Multi-provider AI assistant drawer.** Press `a` to chat with **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, **OpenCode (`opencode`)**, or any custom ACP server. Press `P` in normal mode (or `Ctrl+p` from the main view or AI drawer) to switch providers and set a model override at runtime. Responses and tool calls stream live, per-turn snapshots are stored on disk, and you can inspect unified diff hunks (`v`) or revert (`u`) with confirmation.
 
 ## Quick start
@@ -85,6 +86,7 @@ For `claude`, setting `auto_approve = false` uses `--permission-mode acceptEdits
 | `o` | Open current post in default browser (auto-starts dev server) |
 | `p` | Start or stop local dev server |
 | `L` | View dev server logs |
+| `c` | Open Git Publish modal (`Space` toggle files, `r` refresh, `Tab` edit message, `Enter` commit and push, `Ctrl+s` commit only) |
 | `a` | Toggle and focus AI chat drawer (`Esc` closes even while thinking) |
 | `Ctrl+x` (in chat) | Stop an active AI turn |
 | `P` / `Ctrl+p` | Open AI provider and model picker |

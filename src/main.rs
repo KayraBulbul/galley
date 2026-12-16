@@ -1,5 +1,6 @@
 mod config;
 mod content;
+mod git;
 mod harness;
 mod preview;
 mod theme;
