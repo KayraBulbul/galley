@@ -1168,9 +1168,7 @@ for line in sys.stdin:
             harness: "mock".into(),
             command: Some("python3".into()),
             args: Some(vec!["-u".into(), "-c".into(), script.into()]),
-            auth_method: None,
-            auto_approve: false,
-            system_prompt: None,
+            ..Default::default()
         };
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let handle = AcpHandle::spawn(PathBuf::from("/tmp"), ai_cfg, ev_tx);
@@ -1227,9 +1225,8 @@ for line in sys.stdin:
             harness: "mock".into(),
             command: Some("python3".into()),
             args: Some(vec!["-u".into(), "-c".into(), script.into()]),
-            auth_method: None,
             auto_approve: true, // even with auto_approve, stale s1 permission MUST be cancelled!
-            system_prompt: None,
+            ..Default::default()
         };
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let handle = AcpHandle::spawn(PathBuf::from("/tmp"), ai_cfg, ev_tx);
@@ -1346,9 +1343,7 @@ for line in sys.stdin:
             harness: "mock".to_string(),
             command: Some("python3".to_string()),
             args: Some(vec!["-u".to_string(), "-c".to_string(), script.to_string()]),
-            auth_method: None,
-            auto_approve: false,
-            system_prompt: None,
+            ..Default::default()
         };
 
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();

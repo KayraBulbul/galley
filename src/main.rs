@@ -27,6 +27,14 @@ struct Cli {
     #[arg(short, long, global = true)]
     dir: Option<PathBuf>,
 
+    /// Override the configured AI provider (agy, claude, codex, opencode, or custom)
+    #[arg(long)]
+    provider: Option<String>,
+
+    /// Override the model passed to the AI provider
+    #[arg(long)]
+    model: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -78,7 +86,13 @@ async fn main() -> Result<()> {
             description.as_deref(),
         ),
         None => {
-            let project = load_project(&target_dir)?;
+            let mut project = load_project(&target_dir)?;
+            if let Some(provider) = cli.provider {
+                project.config.ai.set_active_provider(&provider, cli.model);
+            } else if let Some(model) = cli.model {
+                let current = project.config.ai.harness.clone();
+                project.config.ai.set_active_provider(&current, Some(model));
+            }
             tui::run(project).await
         }
     }

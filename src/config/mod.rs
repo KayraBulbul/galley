@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -144,11 +144,65 @@ impl Default for PreviewConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderProtocol {
+    #[default]
+    Acp,
+    ClaudeStreamJson,
+    CodexJsonl,
+}
+
+impl ProviderProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProviderProtocol::Acp => "ACP",
+            ProviderProtocol::ClaudeStreamJson => "stream-json",
+            ProviderProtocol::CodexJsonl => "exec-jsonl",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderOverride {
+    #[serde(default)]
+    pub protocol: Option<ProviderProtocol>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub auto_approve: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedProvider {
+    pub id: String,
+    pub display_name: String,
+    pub protocol: ProviderProtocol,
+    pub command: String,
+    pub args: Vec<String>,
+    pub model: Option<String>,
+    pub auth_method: Option<String>,
+    pub auto_approve: bool,
+    pub system_prompt: Option<String>,
+    pub installed: bool,
+}
+
+pub const BUILTIN_PROVIDERS: &[&str] = &["agy", "claude", "codex", "opencode"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiConfig {
     #[serde(default = "default_harness")]
     pub harness: String,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -161,36 +215,196 @@ pub struct AiConfig {
     pub auto_approve: bool,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// Optional per-provider overrides keyed by provider ID (e.g. `[ai.providers.claude]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderOverride>,
 }
 
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
             harness: default_harness(),
+            model: None,
             command: None,
             args: None,
             auth_method: None,
             auto_approve: false,
             system_prompt: None,
+            providers: BTreeMap::new(),
         }
     }
 }
 
 impl AiConfig {
-    /// Resolve the executable and arguments for the configured ACP harness.
-    pub fn resolved_command(&self) -> (String, Vec<String>) {
-        let (default_bin, default_args) = match self.harness.to_lowercase().as_str() {
-            "agy" | "antigravity" => (
+    /// Resolve the active configured provider into a concrete launch spec.
+    pub fn active_provider(&self) -> ResolvedProvider {
+        self.resolve_provider(&self.harness)
+    }
+
+    /// Resolve a specific provider ID (built-in or custom) merging defaults, top-level config, and per-provider overrides.
+    pub fn resolve_provider(&self, id: &str) -> ResolvedProvider {
+        let lower = id.to_lowercase();
+        let canonical_id = match lower.as_str() {
+            "antigravity" => "agy".to_string(),
+            "claude-code" => "claude".to_string(),
+            _ => lower.clone(),
+        };
+
+        let (display_name, default_proto, default_bin, default_args) = match canonical_id.as_str() {
+            "agy" => (
+                "Antigravity (agy)".to_string(),
+                ProviderProtocol::Acp,
                 "agy".to_string(),
                 vec!["acp".to_string(), "--stdio".to_string()],
             ),
-            "opencode" => ("opencode".to_string(), vec!["acp".to_string()]),
-            other => (other.to_string(), vec!["acp".to_string()]),
+            "claude" => (
+                "Claude Code".to_string(),
+                ProviderProtocol::ClaudeStreamJson,
+                "claude".to_string(),
+                Vec::new(),
+            ),
+            "codex" => (
+                "Codex".to_string(),
+                ProviderProtocol::CodexJsonl,
+                "codex".to_string(),
+                Vec::new(),
+            ),
+            "opencode" => (
+                "OpenCode".to_string(),
+                ProviderProtocol::Acp,
+                "opencode".to_string(),
+                vec!["acp".to_string()],
+            ),
+            other => (
+                other.to_string(),
+                ProviderProtocol::Acp,
+                other.to_string(),
+                vec!["acp".to_string()],
+            ),
         };
 
-        let bin = self.command.clone().unwrap_or(default_bin);
-        let args = self.args.clone().unwrap_or(default_args);
-        (bin, args)
+        let ov = self
+            .providers
+            .get(&canonical_id)
+            .or_else(|| self.providers.get(id));
+        let is_active = self.harness.eq_ignore_ascii_case(id)
+            || self.harness.eq_ignore_ascii_case(&canonical_id);
+
+        let protocol = ov.and_then(|o| o.protocol).unwrap_or(default_proto);
+        let command = ov
+            .and_then(|o| o.command.clone())
+            .or_else(|| if is_active { self.command.clone() } else { None })
+            .unwrap_or(default_bin);
+        let args = ov
+            .and_then(|o| o.args.clone())
+            .or_else(|| if is_active { self.args.clone() } else { None })
+            .unwrap_or(default_args);
+        let model = ov
+            .and_then(|o| o.model.clone())
+            .or_else(|| if is_active { self.model.clone() } else { None })
+            .filter(|m| !m.trim().is_empty());
+        let auth_method = ov
+            .and_then(|o| o.auth_method.clone())
+            .or_else(|| self.auth_method.clone());
+        let auto_approve = ov
+            .and_then(|o| o.auto_approve)
+            .unwrap_or(self.auto_approve);
+        let installed = is_command_on_path(&command);
+
+        ResolvedProvider {
+            id: canonical_id,
+            display_name,
+            protocol,
+            command,
+            args,
+            model,
+            auth_method,
+            auto_approve,
+            system_prompt: self.system_prompt.clone(),
+            installed,
+        }
+    }
+
+    /// List all selectable providers (built-ins in order, plus any custom configured providers).
+    pub fn list_providers(&self) -> Vec<ResolvedProvider> {
+        let mut ids: Vec<String> = BUILTIN_PROVIDERS.iter().map(|s| (*s).to_string()).collect();
+        for key in self.providers.keys() {
+            let lower = key.to_lowercase();
+            if !ids.iter().any(|existing| existing == &lower) {
+                ids.push(key.clone());
+            }
+        }
+        let active_lower = self.harness.to_lowercase();
+        let active_canon = match active_lower.as_str() {
+            "antigravity" => "agy".to_string(),
+            "claude-code" => "claude".to_string(),
+            other => other.to_string(),
+        };
+        if !ids.iter().any(|existing| existing == &active_canon) {
+            ids.push(self.harness.clone());
+        }
+        ids.into_iter().map(|id| self.resolve_provider(&id)).collect()
+    }
+
+    /// Update the active provider and optional model override in-memory (and in `providers` map).
+    pub fn set_active_provider(&mut self, id: &str, model: Option<String>) {
+        let normalized = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        self.harness = id.to_string();
+        self.model = normalized.clone();
+        // Clear top-level command/args if switching away from a custom top-level override
+        if BUILTIN_PROVIDERS.contains(&id) {
+            self.command = None;
+            self.args = None;
+        }
+        if let Some(m) = normalized {
+            self.providers.entry(id.to_string()).or_default().model = Some(m);
+        } else if let Some(ov) = self.providers.get_mut(id) {
+            ov.model = None;
+        }
+    }
+
+    /// Legacy helper delegating to `active_provider()`.
+    pub fn resolved_command(&self) -> (String, Vec<String>) {
+        let p = self.active_provider();
+        (p.command, p.args)
+    }
+}
+
+/// Check whether an executable exists on `PATH` (or at an explicit path) without spawning a subprocess.
+pub fn is_command_on_path(bin: &str) -> bool {
+    let p = Path::new(bin);
+    if p.components().count() > 1 {
+        return is_executable_file(p);
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if is_executable_file(&candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -713,19 +927,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_harness_defaults() {
-        let ai = AiConfig::default();
+    fn resolves_harness_defaults_and_overrides() {
+        let mut ai = AiConfig::default();
         let (cmd, args) = ai.resolved_command();
         assert_eq!(cmd, "agy");
         assert_eq!(args, vec!["acp", "--stdio"]);
 
-        let opencode = AiConfig {
-            harness: "opencode".to_string(),
-            ..Default::default()
-        };
-        let (cmd, args) = opencode.resolved_command();
-        assert_eq!(cmd, "opencode");
-        assert_eq!(args, vec!["acp"]);
+        let claude = ai.resolve_provider("claude");
+        assert_eq!(claude.protocol, ProviderProtocol::ClaudeStreamJson);
+        assert_eq!(claude.command, "claude");
+
+        let codex = ai.resolve_provider("codex");
+        assert_eq!(codex.protocol, ProviderProtocol::CodexJsonl);
+        assert_eq!(codex.command, "codex");
+
+        let opencode = ai.resolve_provider("opencode");
+        assert_eq!(opencode.protocol, ProviderProtocol::Acp);
+        assert_eq!(opencode.args, vec!["acp"]);
+
+        ai.set_active_provider("claude", Some("sonnet".to_string()));
+        let active = ai.active_provider();
+        assert_eq!(active.id, "claude");
+        assert_eq!(active.model.as_deref(), Some("sonnet"));
+        assert_eq!(ai.list_providers().len(), 4);
     }
 
     #[test]
