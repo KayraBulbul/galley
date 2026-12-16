@@ -19,8 +19,9 @@ use crate::config::{
 };
 use crate::content::{
     Post, TrashedPost, collect_all_tags, empty_trash, list_trashed_posts, load_all_posts,
-    load_post_with_slug, permanently_delete_trashed, render_template, restore_trashed_post,
-    save_edited_post, save_new_post, sort_posts, trash_post, unique_slug, write_file_atomic,
+    load_post_with_slug, load_trashed_preview, permanently_delete_trashed, render_template,
+    restore_trashed_post, save_edited_post, save_new_post, sort_posts, trash_post, unique_slug,
+    write_file_atomic,
 };
 use crate::git::{
     self, GitChangedFile, GitEvent, GitFileKind, GitRepoStatus, suggest_commit_message,
@@ -87,6 +88,7 @@ pub enum TrashConfirm {
 pub struct TrashModalState {
     pub items: Vec<TrashedPost>,
     pub selected: usize,
+    pub preview_text: String,
     pub preview_scroll: u16,
     pub confirm: TrashConfirm,
     pub error: Option<String>,
@@ -1245,12 +1247,14 @@ impl App {
                 Modal::Trash(state) => {
                     if state.confirm == TrashConfirm::None && !state.items.is_empty() {
                         let max_idx = state.items.len() - 1;
+                        let mut changed = false;
                         match mouse.kind {
                             MouseEventKind::ScrollDown => {
                                 let next = (state.selected + 1).min(max_idx);
                                 if next != state.selected {
                                     state.selected = next;
                                     state.preview_scroll = 0;
+                                    changed = true;
                                 }
                             }
                             MouseEventKind::ScrollUp => {
@@ -1258,9 +1262,13 @@ impl App {
                                 if prev != state.selected {
                                     state.selected = prev;
                                     state.preview_scroll = 0;
+                                    changed = true;
                                 }
                             }
                             _ => {}
+                        }
+                        if changed && let Some(item) = state.items.get(state.selected) {
+                            state.preview_text = load_trashed_preview(&self.project.root, item);
                         }
                     }
                 }
@@ -2368,9 +2376,14 @@ impl App {
     pub fn open_trash_modal(&mut self) {
         match list_trashed_posts(&self.project.root, &self.project.config) {
             Ok(items) => {
+                let preview_text = items
+                    .first()
+                    .map(|item| load_trashed_preview(&self.project.root, item))
+                    .unwrap_or_default();
                 self.modal = Modal::Trash(Box::new(TrashModalState {
                     items,
                     selected: 0,
+                    preview_text,
                     preview_scroll: 0,
                     confirm: TrashConfirm::None,
                     error: None,
@@ -2379,6 +2392,25 @@ impl App {
             Err(err) => {
                 self.set_toast(format!("Failed to read trash: {err}"), ToastKind::Error);
             }
+        }
+    }
+
+    fn reload_trash_preview(&self, state: &mut TrashModalState) {
+        state.preview_scroll = 0;
+        state.preview_text = state
+            .items
+            .get(state.selected)
+            .map(|item| load_trashed_preview(&self.project.root, item))
+            .unwrap_or_default();
+    }
+
+    fn refresh_trash_items(&self, state: &mut TrashModalState) {
+        if let Ok(fresh) = list_trashed_posts(&self.project.root, &self.project.config) {
+            state.items = fresh;
+            if state.selected >= state.items.len() {
+                state.selected = state.items.len().saturating_sub(1);
+            }
+            self.reload_trash_preview(state);
         }
     }
 
@@ -2399,7 +2431,7 @@ impl App {
                                         if state.selected >= state.items.len() {
                                             state.selected = state.items.len().saturating_sub(1);
                                         }
-                                        state.preview_scroll = 0;
+                                        self.reload_trash_preview(&mut state);
                                         state.confirm = TrashConfirm::None;
                                         state.error = None;
                                         self.set_toast(
@@ -2409,6 +2441,7 @@ impl App {
                                     }
                                     Err(err) => {
                                         state.confirm = TrashConfirm::None;
+                                        self.refresh_trash_items(&mut state);
                                         state.error = Some(err.to_string());
                                     }
                                 }
@@ -2430,6 +2463,7 @@ impl App {
                             }
                             Err(err) => {
                                 state.confirm = TrashConfirm::None;
+                                self.refresh_trash_items(&mut state);
                                 state.error = Some(err.to_string());
                             }
                         },
@@ -2458,7 +2492,7 @@ impl App {
                 let next = (state.selected + 1).min(state.items.len() - 1);
                 if next != state.selected {
                     state.selected = next;
-                    state.preview_scroll = 0;
+                    self.reload_trash_preview(&mut state);
                     state.error = None;
                 }
             }
@@ -2466,18 +2500,23 @@ impl App {
                 let prev = state.selected.saturating_sub(1);
                 if prev != state.selected {
                     state.selected = prev;
-                    state.preview_scroll = 0;
+                    self.reload_trash_preview(&mut state);
                     state.error = None;
                 }
             }
             KeyCode::Char('g') if !state.items.is_empty() => {
-                state.selected = 0;
-                state.preview_scroll = 0;
+                if state.selected != 0 {
+                    state.selected = 0;
+                    self.reload_trash_preview(&mut state);
+                }
                 state.error = None;
             }
             KeyCode::Char('G') if !state.items.is_empty() => {
-                state.selected = state.items.len() - 1;
-                state.preview_scroll = 0;
+                let last = state.items.len() - 1;
+                if state.selected != last {
+                    state.selected = last;
+                    self.reload_trash_preview(&mut state);
+                }
                 state.error = None;
             }
             KeyCode::PageDown if !state.items.is_empty() => {
@@ -2507,20 +2546,31 @@ impl App {
                             if state.selected >= state.items.len() {
                                 state.selected = state.items.len().saturating_sub(1);
                             }
-                            state.preview_scroll = 0;
+                            self.reload_trash_preview(&mut state);
                             state.error = None;
                             let rel = restored_path
                                 .strip_prefix(&self.project.root)
                                 .unwrap_or(&restored_path)
                                 .display()
                                 .to_string();
-                            self.set_toast(format!("Restored to {rel}"), ToastKind::Success);
+                            let hidden_note = if !self.filter_query.is_empty()
+                                && self.selected_post().is_none_or(|p| p.path != restored_path)
+                            {
+                                " (hidden by '/' filter)"
+                            } else {
+                                ""
+                            };
+                            self.set_toast(
+                                format!("Restored to {rel}{hidden_note}"),
+                                ToastKind::Success,
+                            );
                             if state.items.is_empty() {
                                 self.modal = Modal::None;
                                 return;
                             }
                         }
                         Err(err) => {
+                            self.refresh_trash_items(&mut state);
                             state.error = Some(err.to_string());
                         }
                     }
@@ -2533,8 +2583,11 @@ impl App {
                 state.error = None;
             }
             KeyCode::Char('X') if !state.items.is_empty() => {
-                state.confirm = TrashConfirm::EmptyAll;
-                state.error = None;
+                self.refresh_trash_items(&mut state);
+                if !state.items.is_empty() {
+                    state.confirm = TrashConfirm::EmptyAll;
+                    state.error = None;
+                }
             }
             _ => {}
         }
