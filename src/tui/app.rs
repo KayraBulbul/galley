@@ -18,8 +18,9 @@ use crate::config::{
     patch_ai_config_in_toml,
 };
 use crate::content::{
-    Post, collect_all_tags, load_all_posts, load_post_with_slug, render_template, save_edited_post,
-    save_new_post, sort_posts, trash_post, unique_slug, write_file_atomic,
+    Post, TrashedPost, collect_all_tags, empty_trash, list_trashed_posts, load_all_posts,
+    load_post_with_slug, permanently_delete_trashed, render_template, restore_trashed_post,
+    save_edited_post, save_new_post, sort_posts, trash_post, unique_slug, write_file_atomic,
 };
 use crate::git::{
     self, GitChangedFile, GitEvent, GitFileKind, GitRepoStatus, suggest_commit_message,
@@ -69,9 +70,26 @@ pub enum Modal {
     },
     ProviderPicker(ProviderPickerState),
     GitPublish(Box<GitPublishState>),
+    Trash(Box<TrashModalState>),
     Help {
         scroll: u16,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrashConfirm {
+    None,
+    DeleteOne,
+    EmptyAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashModalState {
+    pub items: Vec<TrashedPost>,
+    pub selected: usize,
+    pub preview_scroll: u16,
+    pub confirm: TrashConfirm,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +296,7 @@ pub struct App {
     pub max_diff_scroll: Cell<u16>,
     pub max_logs_scroll: Cell<u16>,
     pub max_help_scroll: Cell<u16>,
+    pub max_trash_preview_scroll: Cell<u16>,
 
     // Inline markdown editor (toggled with `i`)
     pub inline_editor: Option<InlineEditor>,
@@ -369,6 +388,7 @@ impl App {
             max_diff_scroll: Cell::new(0),
             max_logs_scroll: Cell::new(0),
             max_help_scroll: Cell::new(0),
+            max_trash_preview_scroll: Cell::new(0),
             inline_editor: None,
             filter_active: false,
             filter_query: String::new(),
@@ -974,6 +994,10 @@ impl App {
                 self.handle_git_publish_key(key);
                 return;
             }
+            Modal::Trash(_) => {
+                self.handle_trash_key(key);
+                return;
+            }
             Modal::Help { mut scroll } => {
                 let max = self.max_help_scroll.get();
                 match key.code {
@@ -1141,9 +1165,10 @@ impl App {
                 };
             }
 
-            // AI drawer, provider picker, git publish & diff/revert
+            // AI drawer, provider picker, git publish, trash & diff/revert
             KeyCode::Char('a') => self.toggle_or_focus_chat_drawer(),
             KeyCode::Char('c') => self.open_git_publish(),
+            KeyCode::Char('T') => self.open_trash_modal(),
             KeyCode::Char('P') => self.open_provider_picker(),
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_provider_picker();
@@ -1212,6 +1237,28 @@ impl App {
                             }
                             MouseEventKind::ScrollUp => {
                                 state.selected_idx = state.selected_idx.saturating_sub(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Modal::Trash(state) => {
+                    if state.confirm == TrashConfirm::None && !state.items.is_empty() {
+                        let max_idx = state.items.len() - 1;
+                        match mouse.kind {
+                            MouseEventKind::ScrollDown => {
+                                let next = (state.selected + 1).min(max_idx);
+                                if next != state.selected {
+                                    state.selected = next;
+                                    state.preview_scroll = 0;
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                let prev = state.selected.saturating_sub(1);
+                                if prev != state.selected {
+                                    state.selected = prev;
+                                    state.preview_scroll = 0;
+                                }
                             }
                             _ => {}
                         }
@@ -2318,6 +2365,183 @@ impl App {
         });
     }
 
+    pub fn open_trash_modal(&mut self) {
+        match list_trashed_posts(&self.project.root, &self.project.config) {
+            Ok(items) => {
+                self.modal = Modal::Trash(Box::new(TrashModalState {
+                    items,
+                    selected: 0,
+                    preview_scroll: 0,
+                    confirm: TrashConfirm::None,
+                    error: None,
+                }));
+            }
+            Err(err) => {
+                self.set_toast(format!("Failed to read trash: {err}"), ToastKind::Error);
+            }
+        }
+    }
+
+    fn handle_trash_key(&mut self, key: KeyEvent) {
+        let Modal::Trash(mut state) = self.modal.clone() else {
+            return;
+        };
+
+        if state.confirm != TrashConfirm::None {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    match state.confirm {
+                        TrashConfirm::DeleteOne => {
+                            if let Some(item) = state.items.get(state.selected).cloned() {
+                                match permanently_delete_trashed(&self.project.root, &item) {
+                                    Ok(()) => {
+                                        state.items.remove(state.selected);
+                                        if state.selected >= state.items.len() {
+                                            state.selected = state.items.len().saturating_sub(1);
+                                        }
+                                        state.preview_scroll = 0;
+                                        state.confirm = TrashConfirm::None;
+                                        state.error = None;
+                                        self.set_toast(
+                                            format!("Permanently deleted '{}'", item.slug),
+                                            ToastKind::Info,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        state.confirm = TrashConfirm::None;
+                                        state.error = Some(err.to_string());
+                                    }
+                                }
+                            } else {
+                                state.confirm = TrashConfirm::None;
+                            }
+                        }
+                        TrashConfirm::EmptyAll => match empty_trash(&self.project.root) {
+                            Ok(count) => {
+                                let plural = if count == 1 { "" } else { "s" };
+                                self.modal = Modal::None;
+                                self.set_toast(
+                                    format!(
+                                        "Emptied trash ({count} post{plural} permanently deleted)"
+                                    ),
+                                    ToastKind::Info,
+                                );
+                                return;
+                            }
+                            Err(err) => {
+                                state.confirm = TrashConfirm::None;
+                                state.error = Some(err.to_string());
+                            }
+                        },
+                        TrashConfirm::None => {}
+                    }
+                    self.modal = Modal::Trash(state);
+                    return;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    state.confirm = TrashConfirm::None;
+                    state.error = None;
+                    self.modal = Modal::Trash(state);
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        let max_preview = self.max_trash_preview_scroll.get();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => {
+                self.modal = Modal::None;
+                return;
+            }
+            KeyCode::Down | KeyCode::Char('j') if !state.items.is_empty() => {
+                let next = (state.selected + 1).min(state.items.len() - 1);
+                if next != state.selected {
+                    state.selected = next;
+                    state.preview_scroll = 0;
+                    state.error = None;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') if !state.items.is_empty() => {
+                let prev = state.selected.saturating_sub(1);
+                if prev != state.selected {
+                    state.selected = prev;
+                    state.preview_scroll = 0;
+                    state.error = None;
+                }
+            }
+            KeyCode::Char('g') if !state.items.is_empty() => {
+                state.selected = 0;
+                state.preview_scroll = 0;
+                state.error = None;
+            }
+            KeyCode::Char('G') if !state.items.is_empty() => {
+                state.selected = state.items.len() - 1;
+                state.preview_scroll = 0;
+                state.error = None;
+            }
+            KeyCode::PageDown if !state.items.is_empty() => {
+                state.preview_scroll = state.preview_scroll.saturating_add(10).min(max_preview);
+            }
+            KeyCode::PageUp if !state.items.is_empty() => {
+                state.preview_scroll = state.preview_scroll.saturating_sub(10);
+            }
+            KeyCode::Char('d')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && !state.items.is_empty() =>
+            {
+                state.preview_scroll = state.preview_scroll.saturating_add(10).min(max_preview);
+            }
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && !state.items.is_empty() =>
+            {
+                state.preview_scroll = state.preview_scroll.saturating_sub(10);
+            }
+            KeyCode::Enter | KeyCode::Char('r') if !state.items.is_empty() => {
+                if let Some(item) = state.items.get(state.selected).cloned() {
+                    let content_dir = self.project.content_path();
+                    match restore_trashed_post(&self.project.root, &content_dir, &item) {
+                        Ok(restored_path) => {
+                            self.reload_posts(Some(&restored_path));
+                            self.preview_scroll = 0;
+                            state.items.remove(state.selected);
+                            if state.selected >= state.items.len() {
+                                state.selected = state.items.len().saturating_sub(1);
+                            }
+                            state.preview_scroll = 0;
+                            state.error = None;
+                            let rel = restored_path
+                                .strip_prefix(&self.project.root)
+                                .unwrap_or(&restored_path)
+                                .display()
+                                .to_string();
+                            self.set_toast(format!("Restored to {rel}"), ToastKind::Success);
+                            if state.items.is_empty() {
+                                self.modal = Modal::None;
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            state.error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && !state.items.is_empty() =>
+            {
+                state.confirm = TrashConfirm::DeleteOne;
+                state.error = None;
+            }
+            KeyCode::Char('X') if !state.items.is_empty() => {
+                state.confirm = TrashConfirm::EmptyAll;
+                state.error = None;
+            }
+            _ => {}
+        }
+
+        self.modal = Modal::Trash(state);
+    }
+
     pub fn open_provider_picker(&mut self) {
         let providers = self.project.config.ai.list_providers();
         let active_id = self.harness.provider.id.clone();
@@ -2983,5 +3207,84 @@ mod tests {
         }
 
         app.quit();
+    }
+
+    #[tokio::test]
+    async fn trash_modal_lists_restores_permanently_deletes_and_empties() {
+        let base = std::env::temp_dir().join(format!(
+            "galley-app-trash-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let posts_dir = base.join("posts");
+        fs::create_dir_all(&posts_dir).unwrap();
+        let mut cfg = detect_config(&base);
+        cfg.site.content_dir = "posts".into();
+        fs::write(posts_dir.join("one.md"), "---\ntitle: One\n---\n\nFirst\n").unwrap();
+        fs::write(posts_dir.join("two.md"), "---\ntitle: Two\n---\n\nSecond\n").unwrap();
+        fs::write(posts_dir.join("three.md"), "---\ntitle: Three\n---\n\nThird\n").unwrap();
+
+        let project = LoadedProject {
+            root: base.clone(),
+            config_path: base.join("galley.toml"),
+            config: cfg,
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (htx, _hrx) = mpsc::unbounded_channel();
+        let (gtx, _grx) = mpsc::unbounded_channel();
+        let mut app = App::new(project, ptx, htx, gtx).unwrap();
+        assert_eq!(app.posts.len(), 3);
+
+        // Delete all 3 posts into trash
+        let paths: Vec<(PathBuf, String)> = app
+            .posts
+            .iter()
+            .map(|p| (p.path.clone(), p.slug.clone()))
+            .collect();
+        for (p, s) in paths {
+            app.confirm_delete_post(&p, &s);
+        }
+        assert_eq!(app.posts.len(), 0);
+
+        // Open Trash with `T` -> sees 3 items
+        app.handle_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT));
+        if let Modal::Trash(ref st) = app.modal {
+            assert_eq!(st.items.len(), 3);
+        } else {
+            panic!("Expected Trash modal");
+        }
+
+        // Restore top item with `r` -> 1 post restored, 2 left in trash
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert_eq!(app.posts.len(), 1);
+        if let Modal::Trash(ref st) = app.modal {
+            assert_eq!(st.items.len(), 2);
+        } else {
+            panic!("Expected Trash modal still open with 2 items");
+        }
+
+        // Permanently delete one item with `d` then `y` -> 1 left in trash
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        if let Modal::Trash(ref st) = app.modal {
+            assert_eq!(st.items.len(), 1);
+        } else {
+            panic!("Expected Trash modal still open with 1 item");
+        }
+
+        // Empty remaining trash with `X` then `y` -> modal closes, trash empty
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(app.modal, Modal::None);
+        assert!(
+            list_trashed_posts(&base, &app.project.config)
+                .unwrap()
+                .is_empty()
+        );
+
+        app.quit();
+        let _ = fs::remove_dir_all(&base);
     }
 }

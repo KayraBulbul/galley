@@ -15,7 +15,8 @@ use crate::harness::HarnessStatus;
 use crate::preview::PreviewStatus;
 use crate::theme::{self, Mocha};
 use crate::tui::app::{
-    App, ChatRole, FocusPane, GitPublishState, Modal, ProviderPickerState, ToastKind,
+    App, ChatRole, FocusPane, GitPublishState, Modal, ProviderPickerState, ToastKind, TrashConfirm,
+    TrashModalState,
 };
 use crate::tui::form::FormMode;
 use crate::tui::markdown::render_markdown;
@@ -72,6 +73,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Modal::ServerLogs { scroll, follow } => draw_logs_modal(frame, app, scroll, follow, area),
         Modal::ProviderPicker(picker) => draw_provider_picker_modal(frame, app, &picker, area),
         Modal::GitPublish(git_state) => draw_git_publish_modal(frame, app, &git_state, area),
+        Modal::Trash(trash_state) => draw_trash_modal(frame, app, &trash_state, area),
         Modal::Help { scroll } => draw_help_modal(frame, app, scroll, area),
     }
 }
@@ -2160,6 +2162,285 @@ fn draw_git_publish_modal(
     frame.render_widget(Paragraph::new(footer), chunks[3]);
 }
 
+fn draw_trash_modal(
+    frame: &mut Frame,
+    app: &App,
+    state: &TrashModalState,
+    area: Rect,
+) {
+    let popup = centered_rect(82, 82, area);
+    frame.render_widget(Clear, popup);
+
+    let title = if state.items.is_empty() {
+        " Trash (empty) ".to_string()
+    } else {
+        format!(" Trash ({}) ", state.items.len())
+    };
+
+    let block = Block::default()
+        .title(Span::styled(title, theme::title_focused()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_focused())
+        .style(Style::default().bg(Mocha::MANTLE).fg(Mocha::TEXT));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let notice_h: u16 = if state.confirm != TrashConfirm::None || state.error.is_some() {
+        2
+    } else {
+        0
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(2),           // List (+ optional preview)
+            Constraint::Length(notice_h), // Confirmation / error bar
+            Constraint::Length(1),        // Footer
+        ])
+        .split(inner);
+
+    if state.items.is_empty() {
+        app.max_trash_preview_scroll.set(0);
+        let empty = Paragraph::new(
+            "Trash is empty.\n\nDeleted posts are moved to .galley/trash/ so you can preview, restore, or permanently delete them here.",
+        )
+        .style(theme::muted())
+        .wrap(Wrap { trim: true });
+        frame.render_widget(empty, chunks[0]);
+    } else {
+        let show_preview = chunks[0].width >= 66;
+        let (list_area, preview_area) = if show_preview {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .split(chunks[0]);
+            (cols[0], Some(cols[1]))
+        } else {
+            (chunks[0], None)
+        };
+
+        let list_w = list_area.width as usize;
+        let mut rows: Vec<Line<'static>> = Vec::with_capacity(state.items.len() * 2);
+        for (idx, item) in state.items.iter().enumerate() {
+            let is_selected = idx == state.selected;
+            let row_bg = if is_selected {
+                Mocha::SURFACE1
+            } else {
+                Mocha::MANTLE
+            };
+            let marker = if is_selected { "▎" } else { " " };
+            let title_style = if is_selected {
+                Style::default()
+                    .fg(Mocha::TEXT)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Mocha::SUBTEXT1).bg(row_bg)
+            };
+            let title_fit = truncate_ellipsis(
+                &sanitize_single_line(&item.title),
+                list_w.saturating_sub(2),
+            );
+            let meta_raw = format!("{} · {}", item.trashed_at, format_size(item.size_bytes));
+            let meta_fit = truncate_ellipsis(&meta_raw, list_w.saturating_sub(2));
+            rows.push(Line::from(vec![
+                Span::styled(
+                    marker,
+                    Style::default()
+                        .fg(Mocha::MAUVE)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {title_fit}"), title_style),
+            ]));
+            rows.push(Line::from(vec![
+                Span::styled("  ", Style::default().bg(row_bg)),
+                Span::styled(meta_fit, Style::default().fg(Mocha::OVERLAY1).bg(row_bg)),
+            ]));
+        }
+
+        let visible_items = (list_area.height as usize / 2).max(1);
+        let item_scroll = if state.selected >= visible_items {
+            ((state.selected + 1 - visible_items) * 2) as u16
+        } else {
+            0
+        };
+        frame.render_widget(
+            Paragraph::new(Text::from(rows)).scroll((item_scroll, 0)),
+            list_area,
+        );
+
+        if let Some(prev_area) = preview_area
+            && let Some(item) = state.items.get(state.selected)
+        {
+            let orig_label = item
+                .original_rel_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("{}.md", item.slug));
+            let prev_block = Block::default()
+                .title(Span::styled(
+                    format!(
+                        " {} ",
+                        truncate_ellipsis(
+                            &sanitize_single_line(&orig_label),
+                            prev_area.width.saturating_sub(4) as usize
+                        )
+                    ),
+                    theme::subtext(),
+                ))
+                .borders(Borders::LEFT)
+                .border_style(theme::border_unfocused())
+                .padding(ratatui::widgets::Padding::left(1))
+                .style(Style::default().bg(Mocha::MANTLE));
+            let prev_inner = prev_block.inner(prev_area);
+            frame.render_widget(prev_block, prev_area);
+
+            let body_lines: Vec<Line<'static>> = item
+                .preview_body
+                .lines()
+                .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(Mocha::TEXT))))
+                .collect();
+            let para = Paragraph::new(Text::from(body_lines)).wrap(Wrap { trim: false });
+            let total = para.line_count(prev_inner.width.max(1));
+            let max_scroll = total
+                .saturating_sub(prev_inner.height as usize)
+                .min(u16::MAX as usize) as u16;
+            app.max_trash_preview_scroll.set(max_scroll);
+            let clamped = state.preview_scroll.min(max_scroll);
+            frame.render_widget(para.scroll((clamped, 0)), prev_inner);
+        } else {
+            app.max_trash_preview_scroll.set(0);
+        }
+    }
+
+    if notice_h > 0 {
+        match state.confirm {
+            TrashConfirm::DeleteOne => {
+                let target = state
+                    .items
+                    .get(state.selected)
+                    .map(|i| sanitize_single_line(&i.title))
+                    .unwrap_or_else(|| "selected item".to_string());
+                let prompt = format!(
+                    " Permanently delete '{}'? This cannot be undone.",
+                    truncate_ellipsis(&target, chunks[1].width.saturating_sub(46) as usize)
+                );
+                frame.render_widget(
+                    Paragraph::new(prompt)
+                        .style(theme::error_style())
+                        .wrap(Wrap { trim: true }),
+                    chunks[1],
+                );
+            }
+            TrashConfirm::EmptyAll => {
+                let count = state.items.len();
+                let plural = if count == 1 { "" } else { "s" };
+                let prompt = format!(
+                    " Permanently delete all {count} trashed post{plural}? This cannot be undone."
+                );
+                frame.render_widget(
+                    Paragraph::new(prompt)
+                        .style(theme::error_style())
+                        .wrap(Wrap { trim: true }),
+                    chunks[1],
+                );
+            }
+            TrashConfirm::None => {
+                if let Some(err) = &state.error {
+                    let clean = sanitize_single_line(err);
+                    frame.render_widget(
+                        Paragraph::new(format!(" {clean}"))
+                            .style(theme::error_style())
+                            .wrap(Wrap { trim: true }),
+                        chunks[1],
+                    );
+                }
+            }
+        }
+    }
+
+    let w = chunks[2].width;
+    let footer = if state.confirm != TrashConfirm::None {
+        let action = if state.confirm == TrashConfirm::EmptyAll {
+            " Empty trash  "
+        } else {
+            " Delete forever  "
+        };
+        Line::from(vec![
+            Span::styled(" y ", theme::pill(Mocha::RED)),
+            Span::styled(action, theme::error_style()),
+            Span::styled(" n / Esc ", theme::key_hint()),
+            Span::styled(" Cancel", theme::subtext()),
+        ])
+    } else if state.items.is_empty() {
+        Line::from(vec![
+            Span::styled(" Esc ", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    } else if w >= 84 {
+        Line::from(vec![
+            Span::styled(" Enter/r ", theme::key_hint()),
+            Span::styled(" Restore  ", theme::subtext()),
+            Span::styled(" d ", theme::key_hint()),
+            Span::styled(" Delete forever  ", theme::subtext()),
+            Span::styled(" X ", theme::key_hint()),
+            Span::styled(" Empty trash  ", theme::subtext()),
+            Span::styled(" PgUp/Dn ", theme::key_hint()),
+            Span::styled(" Preview  ", theme::subtext()),
+            Span::styled(" Esc ", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    } else if w >= 62 {
+        Line::from(vec![
+            Span::styled(" Enter/r ", theme::key_hint()),
+            Span::styled(" Restore  ", theme::subtext()),
+            Span::styled(" d ", theme::key_hint()),
+            Span::styled(" Delete forever  ", theme::subtext()),
+            Span::styled(" X ", theme::key_hint()),
+            Span::styled(" Empty  ", theme::subtext()),
+            Span::styled(" Esc ", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    } else if w >= 42 {
+        Line::from(vec![
+            Span::styled("r", theme::key_hint()),
+            Span::styled(" Restore ", theme::subtext()),
+            Span::styled("d", theme::key_hint()),
+            Span::styled(" Del ", theme::subtext()),
+            Span::styled("X", theme::key_hint()),
+            Span::styled(" Empty ", theme::subtext()),
+            Span::styled("Esc", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("r", theme::key_hint()),
+            Span::styled(" Rest ", theme::subtext()),
+            Span::styled("d", theme::key_hint()),
+            Span::styled(" Del ", theme::subtext()),
+            Span::styled("X", theme::key_hint()),
+            Span::styled(" All ", theme::subtext()),
+            Span::styled("Esc", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[2]);
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     let popup = centered_rect(74, 82, area);
     frame.render_widget(Clear, popup);
@@ -2181,6 +2462,7 @@ fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         ("e / Enter", "Open selected post in $EDITOR (Neovim/etc.)"),
         ("r", "Toggle Rendered Markdown / Raw Markdown"),
         ("d", "Move selected post to .galley/trash/"),
+        ("T", "Open Trash manager (preview, restore, delete forever)"),
         ("R", "Reload posts from disk"),
         ("", ""),
         ("Browser Preview & Git", ""),
@@ -2333,6 +2615,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("/", "find"),
             ("o", "web"),
             ("c", "git"),
+            ("T", "trash"),
             ("a", "AI"),
             ("?", "help"),
             ("q", "quit"),
@@ -2715,6 +2998,34 @@ mod tests {
                         "Git modal missing commit message at {w}x{h}:\n{rendered}"
                     );
                 }
+            }
+
+            app.modal = Modal::Trash(Box::new(TrashModalState {
+                items: vec![],
+                selected: 0,
+                preview_scroll: 0,
+                confirm: TrashConfirm::None,
+                error: None,
+            }));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 40 && h >= 12 {
+                let buf = terminal.backend().buffer();
+                let rendered: String = (0..h)
+                    .map(|y| {
+                        (0..w)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    rendered.contains("Trash"),
+                    "Trash modal missing title at {w}x{h}"
+                );
+                assert!(
+                    rendered.contains("Close"),
+                    "Trash modal clipped Close at {w}x{h}:\n{rendered}"
+                );
             }
 
             app.form = Some(PostForm::new_post(&cfg));
