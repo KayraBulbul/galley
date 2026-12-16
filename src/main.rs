@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::config::{CONFIG_FILENAME, detect_config, load_project, write_config};
+use crate::config::{CONFIG_FILENAME, detect_config, find_config, load_project, write_config};
 use crate::content::{
     FieldValue, Post, default_field_value, render_template, save_new_post, unique_slug,
 };
@@ -85,6 +85,13 @@ async fn main() -> Result<()> {
 }
 
 fn cmd_init(target_dir: &Path, force: bool) -> Result<()> {
+    if !target_dir.is_dir() {
+        bail!(
+            "Target directory '{}' does not exist or is not a directory.",
+            target_dir.display()
+        );
+    }
+
     let config_path = target_dir.join(CONFIG_FILENAME);
     if config_path.exists() && !force {
         bail!(
@@ -93,11 +100,22 @@ fn cmd_init(target_dir: &Path, force: bool) -> Result<()> {
         );
     }
 
+    if !force
+        && let Some(existing_parent) = find_config(target_dir)
+        && existing_parent != config_path
+    {
+        eprintln!(
+            "Note: parent config already exists at {} (creating a nested config here will shadow it).",
+            existing_parent.display()
+        );
+    }
+
     let cfg = detect_config(target_dir);
     write_config(&config_path, &cfg)?;
 
     println!("Created {}", config_path.display());
     println!("  content_dir : {}", cfg.site.content_dir);
+    println!("  extension   : {}", cfg.site.extension);
     println!("  preview     : {} -> {}", cfg.preview.command, cfg.preview.url);
     println!("  ai harness  : {}", cfg.ai.harness);
     println!("\nRun `galley` to launch the studio.");
@@ -149,6 +167,7 @@ fn cmd_new(
         present_keys: HashSet::new(),
         raw_frontmatter: None,
         detected_format: Some(project.config.frontmatter.format),
+        use_crlf: false,
         body,
         raw: String::new(),
         modified: None,

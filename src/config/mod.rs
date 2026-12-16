@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_FILENAME: &str = "galley.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GalleyConfig {
     pub site: SiteConfig,
     #[serde(default)]
@@ -21,6 +22,7 @@ pub struct GalleyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SiteConfig {
     pub name: String,
     pub content_dir: String,
@@ -33,6 +35,7 @@ pub struct SiteConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrontmatterConfig {
     #[serde(default)]
     pub format: FrontmatterFormat,
@@ -71,6 +74,7 @@ pub enum QuoteMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldSpec {
     pub name: String,
     #[serde(default)]
@@ -102,6 +106,7 @@ pub enum ListStyle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TemplateConfig {
     #[serde(default = "default_template_body")]
     pub body: String,
@@ -116,6 +121,7 @@ impl Default for TemplateConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreviewConfig {
     #[serde(default = "default_preview_command")]
     pub command: String,
@@ -139,6 +145,7 @@ impl Default for PreviewConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AiConfig {
     #[serde(default = "default_harness")]
     pub harness: String,
@@ -319,15 +326,27 @@ pub fn validate_config(config: &GalleyConfig) -> Result<()> {
     if config.site.content_dir.trim().is_empty() {
         bail!("site.content_dir cannot be empty");
     }
-    if config.site.extension.trim().is_empty() {
-        bail!("site.extension cannot be empty");
+    let ext = config.site.extension.trim_start_matches('.');
+    if ext.is_empty() || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        bail!(
+            "site.extension must be an alphanumeric file extension (e.g. 'md' or 'mdx'), got '{}'",
+            config.site.extension
+        );
     }
     let mut seen = BTreeSet::new();
     for field in &config.frontmatter.fields {
-        if field.name.trim().is_empty() {
-            bail!("frontmatter field name cannot be empty");
+        let name = field.name.as_str();
+        if name.trim().is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            bail!(
+                "frontmatter field name '{}' must contain only ASCII letters, digits, '_' or '-'",
+                field.name
+            );
         }
-        if !seen.insert(field.name.as_str()) {
+        if !seen.insert(name) {
             bail!("duplicate frontmatter field: {}", field.name);
         }
     }
@@ -362,23 +381,27 @@ pub fn detect_config(root: &Path) -> GalleyConfig {
         "posts",
         "_posts",
         "src/posts",
+        "content",
     ];
 
     let content_dir = content_candidates
         .iter()
-        .find(|rel| canonical.join(rel).is_dir())
+        .find(|&&rel| {
+            let p = canonical.join(rel);
+            p.is_dir() && (rel != "content" || has_markdown_samples(&p))
+        })
         .copied()
         .unwrap_or("src/content/posts")
         .to_string();
 
-    let (format, quote_strings, fields) = infer_frontmatter(&canonical.join(&content_dir));
+    let (format, quote_strings, extension, fields) = infer_frontmatter(&canonical.join(&content_dir));
     let (preview_command, default_port, url) = infer_preview(&canonical, &content_dir);
 
     GalleyConfig {
         site: SiteConfig {
             name: site_name,
             content_dir,
-            extension: "md".to_string(),
+            extension,
             sort_by: "date".to_string(),
             sort_desc: true,
         },
@@ -420,24 +443,59 @@ fn title_case_slug(s: &str) -> String {
         .join(" ")
 }
 
-fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, QuoteMode, Vec<FieldSpec>) {
+fn collect_sample_files(content_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(content_dir) else {
-        return (FrontmatterFormat::Yaml, QuoteMode::Auto, default_fields());
+        return Vec::new();
     };
-
-    // Sort paths deterministically so `galley init` is reproducible across runs.
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
-        .collect();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
 
-    for path in paths {
+    let mut samples = Vec::new();
+    for p in paths {
+        if p.is_file() {
+            if matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("md" | "mdx" | "markdown")
+            ) {
+                samples.push(p);
+            }
+        } else if p.is_dir() {
+            // Inspect first-level page bundles (`my-post/index.md` or `index.mdx`)
+            for idx_name in ["index.md", "index.mdx"] {
+                let candidate = p.join(idx_name);
+                if candidate.is_file() {
+                    samples.push(candidate);
+                    break;
+                }
+            }
+        }
+    }
+    samples
+}
+
+fn has_markdown_samples(dir: &Path) -> bool {
+    !collect_sample_files(dir).is_empty()
+}
+
+fn infer_frontmatter(
+    content_dir: &Path,
+) -> (FrontmatterFormat, QuoteMode, String, Vec<FieldSpec>) {
+    let samples = collect_sample_files(content_dir);
+    let detected_ext = samples
+        .first()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .unwrap_or("md")
+        .to_string();
+
+    for path in samples {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let normalized = raw.strip_prefix('\u{feff}').unwrap_or(&raw).replace("\r\n", "\n");
+        let normalized = raw
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&raw)
+            .replace("\r\n", "\n");
         let (format, delim) = if normalized.starts_with("+++\n") {
             (FrontmatterFormat::Toml, "+++")
         } else if normalized.starts_with("---\n") {
@@ -446,28 +504,32 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, QuoteMode, Vec<F
             continue;
         };
 
-        let rest = &normalized[4..];
-        let Some(end_idx) = rest.find(&format!("\n{delim}")) else {
+        let lines: Vec<&str> = normalized.lines().collect();
+        let Some(end_rel) = lines
+            .iter()
+            .skip(1)
+            .position(|l| l.trim_end() == delim)
+        else {
             continue;
         };
-        let block = &rest[..end_idx];
+        let fm_lines = &lines[1..end_rel + 1];
 
         let mut fields = Vec::new();
         let mut seen = BTreeSet::new();
         let mut saw_quoted_yaml = false;
         let mut saw_unquoted_colon_in_yaml = false;
 
-        for raw_line in block.lines() {
-            // Skip indented/nested YAML lines, list items, TOML table headers, comments, and blank lines.
+        for &raw_line in fm_lines {
+            // For TOML, stop once a `[table]` section begins (e.g. Zola `[taxonomies]` / `[extra]`)
+            if format == FrontmatterFormat::Toml && raw_line.trim_start().starts_with('[') {
+                break;
+            }
+            // Skip indented/nested YAML lines, list items, comments, and blank lines.
             if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
                 continue;
             }
             let line = raw_line.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.starts_with('[')
-                || line.starts_with('-')
-            {
+            if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
                 continue;
             }
 
@@ -479,17 +541,16 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, QuoteMode, Vec<F
             let Some((k, v)) = line.split_once(sep) else {
                 continue;
             };
-            let key = k.trim().to_string();
-            if key.is_empty() || !seen.insert(key.clone()) {
-                continue;
-            }
-            let val = v.trim();
-            // Skip YAML block scalars (`>` / `|`) and nested object roots (empty value unless known list key)
-            if format == FrontmatterFormat::Yaml
-                && (val == ">" || val == "|" || val == ">-" || val == "|-")
+            let key = k.trim().trim_matches(['"', '\'']).to_string();
+            if key.is_empty()
+                || !key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                || !seen.insert(key.clone())
             {
                 continue;
             }
+            let val = v.trim();
 
             if format == FrontmatterFormat::Yaml && !val.is_empty() {
                 if (val.starts_with('"') && val.ends_with('"'))
@@ -501,6 +562,9 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, QuoteMode, Vec<F
                 }
             }
 
+            let is_block_scalar = format == FrontmatterFormat::Yaml
+                && matches!(val, ">" | "|" | ">-" | "|-" | ">+" | "|+");
+
             let is_date_key = matches!(
                 key.as_str(),
                 "date" | "pubDate" | "pub_date" | "published_at" | "created_at" | "updated_at"
@@ -508,7 +572,9 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, QuoteMode, Vec<F
 
             let (kind, default, style) = if is_date_key {
                 (FieldKind::Date, Some("today".to_string()), ListStyle::Csv)
-            } else if key == "tags" || key == "categories" || val.starts_with('[') {
+            } else if is_block_scalar {
+                (FieldKind::String, None, ListStyle::Csv)
+            } else if key == "tags" || key == "categories" || (val.starts_with('[') && val.ends_with(']')) {
                 let style = if val.starts_with('[') || val.is_empty() {
                     ListStyle::YamlArray
                 } else {
@@ -516,7 +582,8 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, QuoteMode, Vec<F
                 };
                 (FieldKind::List, None, style)
             } else if val == "true" || val == "false" {
-                (FieldKind::Bool, Some(val.to_string()), ListStyle::Csv)
+                // Default booleans to false unless explicitly configured later (avoid defaulting `draft = true`)
+                (FieldKind::Bool, Some("false".to_string()), ListStyle::Csv)
             } else if val.is_empty() {
                 // Unknown empty root is likely a nested YAML mapping (e.g. `author:`), skip it.
                 continue;
@@ -525,7 +592,7 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, QuoteMode, Vec<F
             };
 
             fields.push(FieldSpec {
-                required: key == "title" || key == "date",
+                required: key == "title" || key == "date" || key == "pubDate",
                 name: key,
                 kind,
                 default,
@@ -542,15 +609,21 @@ fn infer_frontmatter(content_dir: &Path) -> (FrontmatterFormat, QuoteMode, Vec<F
             } else {
                 QuoteMode::Auto
             };
-            return (format, quote_mode, fields);
+            return (format, quote_mode, detected_ext, fields);
         }
     }
 
-    (FrontmatterFormat::Yaml, QuoteMode::Auto, default_fields())
+    (
+        FrontmatterFormat::Yaml,
+        QuoteMode::Auto,
+        detected_ext,
+        default_fields(),
+    )
 }
 
 fn looks_like_iso_date(s: &str) -> bool {
-    s.len() == 10 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+    let prefix = s.get(..10).unwrap_or(s);
+    prefix.len() == 10 && chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok()
 }
 
 fn infer_preview(root: &Path, content_dir: &str) -> (String, u16, String) {
@@ -589,12 +662,23 @@ fn infer_preview(root: &Path, content_dir: &str) -> (String, u16, String) {
         );
     }
 
-    if root.join("config.toml").exists() && root.join("content").is_dir() {
-        return (
-            "zola serve".to_string(),
-            1111,
-            format!("http://localhost:{{port}}/{route_prefix}/{{slug}}"),
-        );
+    // Distinguish Hugo vs Zola when `config.toml` is present
+    if let Ok(cfg_raw) = fs::read_to_string(root.join("config.toml"))
+        && root.join("content").is_dir()
+    {
+        if cfg_raw.contains("base_url") {
+            return (
+                "zola serve".to_string(),
+                1111,
+                format!("http://localhost:{{port}}/{route_prefix}/{{slug}}"),
+            );
+        } else if cfg_raw.contains("baseURL") {
+            return (
+                "hugo server -D".to_string(),
+                1313,
+                format!("http://localhost:{{port}}/{route_prefix}/{{slug}}"),
+            );
+        }
     }
 
     (
@@ -645,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_duplicate_fields_and_port_regex() {
+    fn validates_duplicate_fields_extensions_and_port_regex() {
         let mut cfg = detect_config(Path::new("/tmp/nonexistent-site"));
         cfg.frontmatter
             .fields
@@ -653,7 +737,11 @@ mod tests {
         assert!(validate_config(&cfg).is_err());
 
         let mut cfg2 = detect_config(Path::new("/tmp/nonexistent-site"));
-        cfg2.preview.port_regex = Some("localhost:\\d+".to_string()); // missing capture group
+        cfg2.site.extension = "../evil".to_string();
+        assert!(validate_config(&cfg2).is_err());
+        cfg2.site.extension = "mdx".to_string();
+
+        cfg2.preview.port_regex = Some("localhost:\\d+".to_string());
         assert!(validate_config(&cfg2).is_err());
 
         cfg2.preview.port_regex = Some("localhost:(\\d+)".to_string());

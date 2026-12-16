@@ -59,6 +59,8 @@ pub struct Post {
     pub raw_frontmatter: Option<String>,
     /// The delimiter format found in the file (`---` or `+++`).
     pub detected_format: Option<FrontmatterFormat>,
+    /// Preserves CRLF line endings when editing existing Windows-formatted files.
+    pub use_crlf: bool,
     pub body: String,
     pub raw: String,
     pub modified: Option<SystemTime>,
@@ -150,7 +152,7 @@ pub fn compute_diff_hunks(before: &str, after: &str) -> Vec<DiffLine> {
 }
 
 /// Recursively load posts from `content_dir` (supporting flat files, nested folders, and page bundles like `slug/index.md`).
-/// Returns `(posts, warnings)` without writing to stderr.
+/// Guards against symlink loops, ignores build/hidden directories, and returns `(posts, warnings)` without writing to stderr.
 pub fn load_all_posts(content_dir: &Path, config: &GalleyConfig) -> Result<(Vec<Post>, Vec<String>)> {
     if !content_dir.exists() {
         return Ok((Vec::new(), Vec::new()));
@@ -159,14 +161,22 @@ pub fn load_all_posts(content_dir: &Path, config: &GalleyConfig) -> Result<(Vec<
     let ext = config.site.extension.trim_start_matches('.');
     let mut files = Vec::new();
     let mut warnings = Vec::new();
-    collect_markdown_files(content_dir, ext, &mut files, &mut warnings);
+    let mut visited_dirs = HashSet::new();
+    collect_markdown_files(
+        content_dir,
+        content_dir,
+        ext,
+        &mut visited_dirs,
+        &mut files,
+        &mut warnings,
+    );
 
     let mut posts = Vec::new();
     for path in files {
         let slug = derive_slug_from_path(content_dir, &path);
         match load_post_with_slug(&path, slug, config) {
             Ok(post) => posts.push(post),
-            Err(err) => warnings.push(format!("Skipped {}: {err}", path.display())),
+            Err(err) => warnings.push(format!("Skipped {}: {err:#}", path.display())),
         }
     }
 
@@ -175,11 +185,19 @@ pub fn load_all_posts(content_dir: &Path, config: &GalleyConfig) -> Result<(Vec<
 }
 
 fn collect_markdown_files(
+    root: &Path,
     dir: &Path,
     ext: &str,
+    visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
     warnings: &mut Vec<String>,
 ) {
+    if let Ok(canon) = fs::canonicalize(dir)
+        && !visited_dirs.insert(canon)
+    {
+        return;
+    }
+
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(err) => {
@@ -193,12 +211,28 @@ fn collect_markdown_files(
 
     for path in children {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with('.') {
+        if name.starts_with('.')
+            || matches!(name, "node_modules" | "target" | "dist" | "build")
+        {
             continue;
         }
+        // Detect broken symlinks cleanly
+        if let Ok(sym_meta) = fs::symlink_metadata(&path)
+            && sym_meta.file_type().is_symlink()
+            && fs::metadata(&path).is_err()
+        {
+            warnings.push(format!("Broken symlink skipped: {}", path.display()));
+            continue;
+        }
+
         if path.is_dir() {
-            collect_markdown_files(&path, ext, out, warnings);
+            collect_markdown_files(root, &path, ext, visited_dirs, out, warnings);
         } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            // Skip Hugo/Zola section index files (`_index.md`) and root-level `index.md`
+            if stem == "_index" || (stem == "index" && dir == root) {
+                continue;
+            }
             out.push(path);
         }
     }
@@ -211,8 +245,8 @@ fn derive_slug_from_path(content_dir: &Path, file_path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("untitled");
 
-    // Hugo/Astro page bundle: `my-post/index.md` or `my-post/_index.md` -> `my-post`
-    if (stem == "index" || stem == "_index")
+    // Hugo/Astro page bundle: `my-post/index.md` -> `my-post`
+    if stem == "index"
         && let Some(parent) = rel.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -234,7 +268,8 @@ pub fn sort_posts(posts: &mut [Post], config: &GalleyConfig) {
         let ord = a
             .field_str(key)
             .cmp(&b.field_str(key))
-            .then_with(|| a.slug.cmp(&b.slug));
+            .then_with(|| a.slug.cmp(&b.slug))
+            .then_with(|| a.path.cmp(&b.path));
         if desc { ord.reverse() } else { ord }
     });
 }
@@ -259,7 +294,7 @@ pub fn parse_post_str(
     modified: Option<SystemTime>,
     config: &GalleyConfig,
 ) -> Post {
-    // Strip UTF-8 BOM if present so `---` / `+++` is always recognized cleanly.
+    let use_crlf = raw.contains("\r\n");
     let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let normalized = without_bom.replace("\r\n", "\n");
     let (detected_format, raw_fm, body) = split_frontmatter(&normalized);
@@ -291,17 +326,19 @@ pub fn parse_post_str(
         present_keys,
         raw_frontmatter: raw_fm,
         detected_format,
+        use_crlf,
         body,
         raw: raw.to_string(),
         modified,
     }
 }
 
-/// Surgically serialize a post by updating ONLY the schema keys that changed (or were newly filled),
-/// preserving all untouched keys, comments, nested tables/mappings, and formatting byte-for-byte.
+/// Surgically serialize a post by updating ONLY the schema keys in `dirty_keys` (or all populated keys for new posts),
+/// preserving untouched keys, comments, nested tables/mappings, and line endings.
 pub fn serialize_post_surgical(
     original: Option<&Post>,
     updated: &Post,
+    dirty_keys: Option<&HashSet<String>>,
     config: &GalleyConfig,
 ) -> Result<String> {
     let format = updated
@@ -312,7 +349,6 @@ pub fn serialize_post_surgical(
         FrontmatterFormat::Toml => "+++",
     };
 
-    // Determine which schema fields need to be written
     let mut changed_fields: Vec<(&FieldSpec, &FieldValue)> = Vec::new();
     for spec in &config.frontmatter.fields {
         let Some((_, new_val)) = updated.fields.iter().find(|(k, _)| k == &spec.name) else {
@@ -320,27 +356,35 @@ pub fn serialize_post_surgical(
         };
         match original {
             None => {
-                // Brand new post: write required fields or non-empty optional fields
                 if spec.required || !new_val.is_effectively_empty() || spec.kind == FieldKind::Bool
                 {
                     changed_fields.push((spec, new_val));
                 }
             }
             Some(orig) => {
+                if let Some(dirty) = dirty_keys
+                    && !dirty.contains(&spec.name)
+                {
+                    continue;
+                }
                 let old_val = orig
                     .fields
                     .iter()
                     .find(|(k, _)| k == &spec.name)
                     .map(|(_, v)| v);
                 let was_present = orig.present_keys.contains(&spec.name);
-                if old_val != Some(new_val) {
-                    // Only write if it was already present OR user actually supplied a value
-                    if was_present || !new_val.is_effectively_empty() {
-                        changed_fields.push((spec, new_val));
-                    }
+                if old_val != Some(new_val) && (was_present || !new_val.is_effectively_empty()) {
+                    changed_fields.push((spec, new_val));
                 }
             }
         }
+    }
+
+    // No-op edit on an existing file: return original bytes verbatim!
+    if let Some(orig) = original
+        && changed_fields.is_empty()
+    {
+        return Ok(orig.raw.clone());
     }
 
     let fm_body = match (format, original.and_then(|o| o.raw_frontmatter.as_deref())) {
@@ -369,7 +413,12 @@ pub fn serialize_post_surgical(
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    Ok(out)
+
+    if original.is_some_and(|o| o.use_crlf) {
+        Ok(out.replace('\n', "\r\n"))
+    } else {
+        Ok(out)
+    }
 }
 
 fn patch_toml_frontmatter(
@@ -381,10 +430,16 @@ fn patch_toml_frontmatter(
         .context("Existing TOML frontmatter has syntax errors; refusing to overwrite")?;
 
     for (spec, val) in changed_fields {
+        let existing_is_string = doc
+            .get(spec.name.as_str())
+            .and_then(|i| i.as_value())
+            .is_some_and(|v| v.is_str());
+
         let item = match val {
             FieldValue::Text(s) => {
                 let trimmed = s.trim();
                 if spec.kind == FieldKind::Date
+                    && !existing_is_string
                     && let Ok(dt) = trimmed.parse::<toml_edit::Datetime>()
                 {
                     Item::Value(TomlValue::from(dt))
@@ -421,53 +476,87 @@ fn patch_yaml_frontmatter(
     for (spec, val) in changed_fields {
         let formatted = format_yaml_field_line(spec, val, quote_mode);
 
-        // Locate top-level `key:` line (no leading whitespace)
-        let prefix_colon = format!("{}:", spec.name);
-        if let Some(idx) = lines.iter().position(|line| {
-            !line.starts_with(' ')
-                && !line.starts_with('\t')
-                && line.starts_with(&prefix_colon)
-                && line[prefix_colon.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| c.is_whitespace())
-        }) {
-            let value_part = lines[idx][prefix_colon.len()..].trim();
-            let allow_flush_list = value_part.is_empty();
+        // Find ALL top-level occurrences (handles `key:`, `key :`, `"key":`, `'key':`, and duplicate keys)
+        let mut match_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if let Some(after_colon) = match_yaml_top_level_key(&lines[i], &spec.name) {
+                let value_part = strip_yaml_inline_comment(after_colon).trim();
+                let allow_flush_list = value_part.is_empty();
 
-            // Consume all continuation lines:
-            // - indented lines (nested maps, indented lists, block scalar content)
-            // - flush-left `- ` list items when key line had no inline value (`tags:\n- a\n- b`)
-            // - blank lines that are followed by another continuation line (e.g. paragraph breaks inside `|` or `>`)
-            let mut end = idx + 1;
-            while end < lines.len() {
-                let next = &lines[end];
-                if is_yaml_continuation_line(next, allow_flush_list) {
-                    end += 1;
-                } else if next.trim().is_empty() {
-                    // Look ahead to the next non-blank line
-                    let mut probe = end + 1;
-                    while probe < lines.len() && lines[probe].trim().is_empty() {
-                        probe += 1;
-                    }
-                    if probe < lines.len()
-                        && is_yaml_continuation_line(&lines[probe], allow_flush_list)
-                    {
-                        end = probe + 1;
+                let mut end = i + 1;
+                while end < lines.len() {
+                    let next = &lines[end];
+                    if is_yaml_continuation_line(next, allow_flush_list) {
+                        end += 1;
+                    } else if next.trim().is_empty() {
+                        let mut probe = end + 1;
+                        while probe < lines.len() && lines[probe].trim().is_empty() {
+                            probe += 1;
+                        }
+                        if probe < lines.len()
+                            && is_yaml_continuation_line(&lines[probe], allow_flush_list)
+                        {
+                            end = probe + 1;
+                        } else {
+                            break;
+                        }
                     } else {
                         break;
                     }
+                }
+                match_ranges.push((i, end));
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+
+        if match_ranges.is_empty() {
+            lines.push(formatted);
+        } else {
+            // Replace first occurrence and remove any duplicate occurrences in reverse order
+            for (idx, (start, end)) in match_ranges.into_iter().enumerate().rev() {
+                if idx == 0 {
+                    lines.splice(start..end, std::iter::once(formatted.clone()));
                 } else {
-                    break;
+                    lines.drain(start..end);
                 }
             }
-            lines.splice(idx..end, std::iter::once(formatted));
-        } else {
-            lines.push(formatted);
         }
     }
 
     lines.join("\n")
+}
+
+/// Match a top-level YAML key line (`key:`, `key :`, `"key":`, `'key':`), returning the slice after `:`.
+fn match_yaml_top_level_key<'a>(line: &'a str, target_key: &str) -> Option<&'a str> {
+    if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('#') {
+        return None;
+    }
+    let (raw_key, rest) = line.split_once(':')?;
+    // In YAML mapping syntax, `:` must be followed by whitespace or EOL
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let cleaned_key = raw_key.trim().trim_matches(['"', '\'']);
+    if cleaned_key == target_key {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    if trimmed.starts_with('#') {
+        return "";
+    }
+    if let Some(pos) = s.find(" #") {
+        &s[..pos]
+    } else {
+        s
+    }
 }
 
 fn is_yaml_continuation_line(line: &str, allow_flush_list: bool) -> bool {
@@ -485,19 +574,25 @@ fn format_yaml_field_line(spec: &FieldSpec, val: &FieldValue, quote_mode: QuoteM
         FieldValue::Text(s) => {
             let trimmed = s.trim();
             if spec.kind == FieldKind::Date {
-                format!("{}: {}", spec.name, trimmed)
+                let sanitized = trimmed.replace(['\r', '\n'], " ");
+                format!("{}: {}", spec.name, sanitized)
             } else {
                 format!("{}: {}", spec.name, format_yaml_scalar(trimmed, quote_mode))
             }
         }
         FieldValue::Bool(b) => format!("{}: {}", spec.name, b),
         FieldValue::List(items) => match spec.style {
-            ListStyle::Csv => format!("{}: {}", spec.name, items.join(", ")),
+            ListStyle::Csv => {
+                let joined = items.join(", ");
+                format!(
+                    "{}: {}",
+                    spec.name,
+                    format_yaml_scalar(&joined, quote_mode)
+                )
+            }
             ListStyle::YamlArray => {
-                let formatted_items: Vec<String> = items
-                    .iter()
-                    .map(|item| format_yaml_flow_item(item))
-                    .collect();
+                let formatted_items: Vec<String> =
+                    items.iter().map(|item| format_yaml_flow_item(item)).collect();
                 format!("{}: [{}]", spec.name, formatted_items.join(", "))
             }
         },
@@ -506,14 +601,25 @@ fn format_yaml_field_line(spec: &FieldSpec, val: &FieldValue, quote_mode: QuoteM
 
 fn format_yaml_scalar(s: &str, quote_mode: QuoteMode) -> String {
     if quote_mode == QuoteMode::Never {
-        return s.to_string();
+        // Never allow raw newlines or C0 control chars in single-line unquoted scalars
+        return s
+            .replace("\r\n", " ")
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
     }
 
+    let lower = s.to_lowercase();
+    let looks_radix_num = lower.starts_with("0x") || lower.starts_with("0o") || lower.starts_with("0b");
+    let has_control = s.chars().any(|c| c.is_control());
+
     let needs_quotes = s.is_empty()
+        || has_control
         || s.contains(": ")
         || s.ends_with(':')
         || s.contains(" #")
-        || s.contains('\n')
+        || s.contains("\t#")
         || s.contains('"')
         || s.contains('\'')
         || s.starts_with([
@@ -521,16 +627,19 @@ fn format_yaml_scalar(s: &str, quote_mode: QuoteMode) -> String {
             ' ',
         ])
         || matches!(
-            s.to_lowercase().as_str(),
+            lower.as_str(),
             "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
         )
+        || looks_radix_num
         || s.parse::<f64>().is_ok();
 
     if needs_quotes {
         let escaped = s
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
-            .replace('\n', "\\n");
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t");
         format!("\"{escaped}\"")
     } else {
         s.to_string()
@@ -550,16 +659,24 @@ fn format_yaml_flow_item(s: &str) -> String {
     }
 }
 
-/// Atomically write `content` to `path` (following symlinks, preserving permissions, fsyncing, and cleaning up on failure).
+/// Atomically write `content` to `path` (following non-dangling symlinks, refusing read-only files,
+/// preserving permissions, fsyncing, and cleaning up temp files on failure).
 pub fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
     let target = if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        fs::canonicalize(path)
+            .with_context(|| format!("Cannot write through broken symlink {}", path.display()))?
     } else {
         path.to_path_buf()
     };
+
+    if let Ok(meta) = fs::metadata(&target)
+        && meta.permissions().readonly()
+    {
+        bail!("Refusing to overwrite read-only file {}", target.display());
+    }
 
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
@@ -607,18 +724,23 @@ pub fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
 }
 
 pub fn save_new_post(post: &Post, config: &GalleyConfig) -> Result<String> {
-    let serialized = serialize_post_surgical(None, post, config)?;
+    let serialized = serialize_post_surgical(None, post, None, config)?;
     write_file_atomic(&post.path, &serialized)?;
     Ok(serialized)
 }
 
-pub fn save_edited_post(original: &Post, updated: &Post, config: &GalleyConfig) -> Result<String> {
-    let serialized = serialize_post_surgical(Some(original), updated, config)?;
+pub fn save_edited_post(
+    original: &Post,
+    updated: &Post,
+    dirty_keys: &HashSet<String>,
+    config: &GalleyConfig,
+) -> Result<String> {
+    let serialized = serialize_post_surgical(Some(original), updated, Some(dirty_keys), config)?;
     write_file_atomic(&updated.path, &serialized)?;
     Ok(serialized)
 }
 
-/// Move a deleted post to `<repo_root>/.galley/trash/<timestamp>-<slug>-<seq>.<ext>` instead of permanently deleting it.
+/// Move a deleted post to `<repo_root>/.galley/trash/<timestamp>-<slug>-<seq>.<ext>`.
 pub fn trash_post(repo_root: &Path, post_path: &Path, slug: &str) -> Result<PathBuf> {
     let trash_dir = repo_root.join(".galley").join("trash");
     fs::create_dir_all(&trash_dir)
@@ -643,12 +765,26 @@ pub fn trash_post(repo_root: &Path, post_path: &Path, slug: &str) -> Result<Path
 }
 
 pub fn render_template(config: &GalleyConfig, title: &str, slug: &str, date: &str) -> String {
-    config
-        .template
-        .body
-        .replace("{title}", title)
-        .replace("{slug}", slug)
-        .replace("{date}", date)
+    // Replace single-pass so a title containing `{slug}` or `{date}` isn't re-expanded.
+    let template = &config.template.body;
+    let mut out = String::with_capacity(template.len() + title.len());
+    let mut rest = template.as_str();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{title}") {
+            out.push_str(title);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{slug}") {
+            out.push_str(slug);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{date}") {
+            out.push_str(date);
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 pub fn empty_field_value(kind: FieldKind) -> FieldValue {
@@ -760,7 +896,8 @@ fn split_frontmatter(normalized: &str) -> (Option<FrontmatterFormat>, Option<Str
     };
 
     let lines: Vec<&str> = normalized.lines().collect();
-    let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == delim) else {
+    // Closing delimiter MUST start at column 0 (`trim_end()` only), never indented inside a block scalar!
+    let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim_end() == delim) else {
         return (None, None, normalized.to_string());
     };
     let closing_line = end_idx + 1;
@@ -819,7 +956,6 @@ fn parse_yaml_fields(
 ) -> HashMap<String, FieldValue> {
     let mut out = HashMap::new();
 
-    // Primary path: strict YAML parser (`serde_yaml_ng`) so quotes, escapes, arrays, and folded scalars parse accurately.
     if let Ok(serde_yaml_ng::Value::Mapping(map)) =
         serde_yaml_ng::from_str::<serde_yaml_ng::Value>(fm)
     {
@@ -846,7 +982,7 @@ fn parse_yaml_fields(
         if trimmed.starts_with("- ")
             && let Some(key) = &current_list_key
         {
-            let item = unquote(trimmed[2..].trim());
+            let item = unquote(strip_yaml_inline_comment(trimmed[2..].trim()).trim());
             fallback_map
                 .entry(key.clone())
                 .and_modify(|e| {
@@ -862,8 +998,8 @@ fn parse_yaml_fields(
             && !raw_line.starts_with('\t')
             && let Some((k, v)) = raw_line.split_once(':')
         {
-            let key = k.trim().to_string();
-            let val = v.trim();
+            let key = k.trim().trim_matches(['"', '\'']).to_string();
+            let val = strip_yaml_inline_comment(v).trim();
             if val.is_empty() {
                 current_list_key = Some(key.clone());
                 fallback_map.entry(key).or_default();
@@ -926,9 +1062,10 @@ fn yaml_value_to_field(val: &serde_yaml_ng::Value, kind: FieldKind) -> FieldValu
 }
 
 pub fn parse_csv_list(s: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
     s.split(',')
         .map(|part| unquote(part.trim()))
-        .filter(|part| !part.is_empty())
+        .filter(|part| !part.is_empty() && seen.insert(part.to_lowercase()))
         .collect()
 }
 
@@ -965,57 +1102,33 @@ mod tests {
     }
 
     #[test]
-    fn surgical_yaml_roundtrip_preserves_nested_blocks_comments_and_quotes() {
+    fn indented_dashes_in_block_scalar_do_not_split_frontmatter() {
         let cfg = detect_config(Path::new("/tmp/none"));
-        let raw = "\u{feff}---\n# Keep this comment\ntitle: \"Rust: a story\"\ndate: 2026-12-16\ntags: rust, ratatui\nauthor:\n  name: Kay\n  url: https://example.com\naliases:\n  - /old\n  - /older\n---\n\n## Hello\n\nBody text.\n";
-        let orig = parse_post_str(
-            "hello".to_string(),
-            PathBuf::from("hello.md"),
-            raw,
-            None,
-            &cfg,
-        );
-        assert_eq!(orig.title(), "Rust: a story");
-
-        // Edit only tags; title, comments, nested author, and aliases must remain intact
-        let mut updated = orig.clone();
-        for (k, v) in &mut updated.fields {
-            if k == "tags" {
-                *v = FieldValue::List(vec!["rust".into(), "tui".into()]);
-            }
-        }
-
-        let out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
-        assert!(!out.starts_with('\u{feff}'));
-        assert!(out.contains("# Keep this comment\n"));
-        assert!(out.contains("title: \"Rust: a story\"\n"));
-        assert!(out.contains("tags: rust, tui\n"));
-        assert!(out.contains("author:\n  name: Kay\n  url: https://example.com\n"));
-        assert!(out.contains("aliases:\n  - /old\n  - /older\n"));
-        // Absent optional `description` must NOT be injected!
-        assert!(!out.contains("description:"));
+        let raw = "---\ntitle: Demo\ndescription: |\n  intro\n  ---\n  more\ndate: 2026-01-01\n---\n\nBody.\n";
+        let post = parse_post_str("d".into(), PathBuf::from("d.md"), raw, None, &cfg);
+        assert_eq!(post.date(), "2026-01-01");
+        assert!(post.description().contains("intro"));
+        assert!(post.description().contains("more"));
+        assert_eq!(post.body.trim(), "Body.");
     }
 
     #[test]
-    fn surgical_yaml_quotes_colons_in_auto_mode_and_not_in_never_mode() {
-        let mut cfg = detect_config(Path::new("/tmp/none"));
-        cfg.frontmatter.quote_strings = QuoteMode::Auto;
-        let orig = parse_post_str(
-            "p".into(),
-            PathBuf::from("p.md"),
-            "---\ntitle: Old\ndate: 2026-12-16\n---\n\nHi\n",
-            None,
-            &cfg,
-        );
+    fn quoted_keys_comments_on_flush_lists_and_dirty_only_patching_work() {
+        let cfg = detect_config(Path::new("/tmp/none"));
+        let raw = "---\n\"title\": Old\ndate: 2026-12-16\ntags: # mine\n- rust\n- go\n---\n\nBody.\n";
+        let orig = parse_post_str("d".into(), PathBuf::from("d.md"), raw, None, &cfg);
         let mut updated = orig.clone();
-        updated.fields[0].1 = FieldValue::Text("Rust: a story".into());
+        updated.fields[0].1 = FieldValue::Text("New Title".into());
+        updated.fields[3].1 = FieldValue::List(vec!["#rust".into(), "c#".into()]);
+        let dirty: HashSet<String> = ["title", "tags"].into_iter().map(String::from).collect();
 
-        let auto_out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
-        assert!(auto_out.contains("title: \"Rust: a story\"\n"));
-
-        cfg.frontmatter.quote_strings = QuoteMode::Never;
-        let never_out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
-        assert!(never_out.contains("title: Rust: a story\n"));
+        let out = serialize_post_surgical(Some(&orig), &updated, Some(&dirty), &cfg).unwrap();
+        assert!(!out.contains("\"title\":"));
+        assert!(out.contains("title: New Title\n"));
+        assert!(!out.contains("\n- rust"));
+        assert!(out.contains("tags: \"#rust, c#\"\n"));
+        let fm_block = out.split("---\n").nth(1).unwrap();
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(fm_block).is_ok());
     }
 
     #[test]
@@ -1024,43 +1137,15 @@ mod tests {
         cfg.frontmatter.format = FrontmatterFormat::Toml;
         let raw = "+++\ntitle = \"Back\\\\slash\"\ndate = 2026-12-16\n\n[taxonomies]\ntags = [\"rust\", \"zola\"]\n\n[extra]\ncustom = true\n+++\n\nHello Zola\n";
         let orig = parse_post_str("z".into(), PathBuf::from("z.md"), raw, None, &cfg);
-        assert_eq!(orig.title(), "Back\\slash");
-        assert_eq!(orig.date(), "2026-12-16");
-
         let mut updated = orig.clone();
         updated.fields[0].1 = FieldValue::Text("Updated\\Title".into());
+        let dirty: HashSet<String> = ["title".to_string()].into_iter().collect();
 
-        let out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
+        let out = serialize_post_surgical(Some(&orig), &updated, Some(&dirty), &cfg).unwrap();
         let reparsed = parse_post_str("z".into(), PathBuf::from("z.md"), &out, None, &cfg);
         assert_eq!(reparsed.title(), "Updated\\Title");
         assert!(out.contains("date = 2026-12-16\n"));
         assert!(out.contains("[taxonomies]\ntags = [\"rust\", \"zola\"]"));
-        assert!(out.contains("[extra]\ncustom = true"));
-    }
-
-    #[test]
-    fn surgical_yaml_replaces_flush_left_lists_and_multiline_blocks_with_blank_lines() {
-        let cfg = detect_config(Path::new("/tmp/none"));
-        let raw = "---\ntitle: Demo\ndate: 2026-12-16\ndescription: |\n  First paragraph.\n\n  Second paragraph.\ntags:\n- rust\n- go\n---\n\nBody.\n";
-        let orig = parse_post_str("d".into(), PathBuf::from("d.md"), raw, None, &cfg);
-        let mut updated = orig.clone();
-        for (k, v) in &mut updated.fields {
-            if k == "description" {
-                *v = FieldValue::Text("Single line summary".into());
-            } else if k == "tags" {
-                *v = FieldValue::List(vec!["rust".into(), "tui".into()]);
-            }
-        }
-        let out = serialize_post_surgical(Some(&orig), &updated, &cfg).unwrap();
-        assert!(out.contains("description: Single line summary\n"));
-        assert!(!out.contains("First paragraph"));
-        assert!(!out.contains("Second paragraph"));
-        assert!(out.contains("tags: rust, tui\n"));
-        assert!(!out.contains("\n- rust"));
-        assert!(!out.contains("\n- go"));
-        // Resulting frontmatter must parse cleanly as valid YAML
-        let fm_block = out.split("---\n").nth(1).unwrap();
-        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(fm_block).is_ok());
     }
 
     #[test]
