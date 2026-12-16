@@ -674,8 +674,15 @@ impl App {
                 let preview = self.thought_preview.get_or_insert_with(String::new);
                 preview.push_str(&chunk);
                 if preview.chars().count() > 140 {
-                    let tail: String = preview.chars().rev().take(120).collect();
-                    *preview = tail.chars().rev().collect();
+                    let rev: String = preview.chars().rev().take(120).collect();
+                    let raw_tail: String = rev.chars().rev().collect();
+                    // Trim to the next whitespace boundary so we don't start mid-word.
+                    let clean_tail = raw_tail
+                        .find(char::is_whitespace)
+                        .map(|idx| raw_tail[idx..].trim_start())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(raw_tail.as_str());
+                    *preview = format!("…{clean_tail}");
                 }
             }
             HarnessEvent::ToolCall { id, title, status } => {

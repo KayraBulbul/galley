@@ -10,6 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::config::FieldKind;
 use crate::content::{DiffTag, compute_diff_hunks};
 use crate::git::GitFileKind;
+use crate::harness::acp::pick_allow_option;
 use crate::harness::HarnessStatus;
 use crate::preview::PreviewStatus;
 use crate::theme::{self, Mocha};
@@ -737,15 +738,26 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             String::new()
         };
+        let has_allow_once = pick_allow_option(&perm.options, false).is_some();
+        let has_allow_always = pick_allow_option(&perm.options, true).is_some();
         let compact = inner.width < 34;
         let opts_line = if compact {
-            Line::from(vec![
-                Span::styled("[y]", theme::success_style()),
-                Span::raw("/"),
-                Span::styled("[a]", Style::default().fg(Mocha::BLUE).add_modifier(Modifier::BOLD)),
-                Span::raw("/"),
-                Span::styled("[n]", theme::error_style()),
-            ])
+            let mut spans = Vec::new();
+            if has_allow_once {
+                spans.push(Span::styled("[y]", theme::success_style()));
+                spans.push(Span::raw("/"));
+            }
+            if has_allow_always {
+                spans.push(Span::styled(
+                    "[a]",
+                    Style::default()
+                        .fg(Mocha::BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::raw("/"));
+            }
+            spans.push(Span::styled("[n]", theme::error_style()));
+            Line::from(spans)
         } else {
             let allow_once_label = perm
                 .options
@@ -765,19 +777,32 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
                 .find(|o| o.kind.starts_with("reject"))
                 .map(|o| o.name.as_str())
                 .unwrap_or("Reject");
-            Line::from(vec![
-                Span::styled("[y] ", theme::success_style()),
-                Span::styled(format!("{allow_once_label} "), Style::default().fg(Mocha::SUBTEXT1)),
-                Span::styled(
+            let mut spans = Vec::new();
+            if has_allow_once {
+                spans.push(Span::styled("[y] ", theme::success_style()));
+                spans.push(Span::styled(
+                    format!("{allow_once_label}  "),
+                    Style::default().fg(Mocha::SUBTEXT1),
+                ));
+            }
+            if has_allow_always {
+                spans.push(Span::styled(
                     "[a] ",
                     Style::default()
                         .fg(Mocha::BLUE)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{allow_always_label} "), Style::default().fg(Mocha::SUBTEXT1)),
-                Span::styled("[n] ", theme::error_style()),
-                Span::styled(reject_label.to_string(), Style::default().fg(Mocha::SUBTEXT1)),
-            ])
+                ));
+                spans.push(Span::styled(
+                    format!("{allow_always_label}  "),
+                    Style::default().fg(Mocha::SUBTEXT1),
+                ));
+            }
+            spans.push(Span::styled("[n] ", theme::error_style()));
+            spans.push(Span::styled(
+                reject_label.to_string(),
+                Style::default().fg(Mocha::SUBTEXT1),
+            ));
+            Line::from(spans)
         };
 
         let perm_lines = vec![
@@ -874,7 +899,7 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
                             _ => Mocha::YELLOW,
                         };
                         lines.push(Line::from(vec![
-                            Span::styled("⚙ ", Style::default().fg(status_color)),
+                            Span::styled("⚙  ", Style::default().fg(status_color)),
                             Span::styled(msg.content.clone(), Style::default().fg(Mocha::SUBTEXT0)),
                             Span::styled(format!(" [{status}]"), Style::default().fg(status_color)),
                         ]));
@@ -900,7 +925,7 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|t| t.replace('\n', " "))
                 .unwrap_or_else(|| "Thinking...".to_string());
             lines.push(Line::from(vec![
-                Span::styled(format!("{spin} "), Style::default().fg(Mocha::PEACH)),
+                Span::styled(format!("{spin}  "), Style::default().fg(Mocha::PEACH)),
                 Span::styled(
                     detail,
                     Style::default()
