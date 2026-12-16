@@ -8,7 +8,7 @@ use tokio::process::Command;
 const GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GitFileKind {
     Modified,
     Added,
@@ -49,6 +49,8 @@ pub struct GitRepoStatus {
     pub is_detached: bool,
     pub is_unborn: bool,
     pub upstream: Option<String>,
+    pub upstream_remote: Option<String>,
+    pub upstream_merge: Option<String>,
     pub default_remote: Option<String>,
     pub ahead: usize,
     pub behind: usize,
@@ -131,7 +133,26 @@ pub async fn load_status(project_root: &Path, content_path: &Path) -> Result<Git
         in_merge_or_rebase,
     );
 
-    if status.upstream.is_none()
+    if status.upstream.is_some() && !status.is_detached {
+        let remote_key = format!("branch.{}.remote", status.branch);
+        let merge_key = format!("branch.{}.merge", status.branch);
+        if let Ok(rem) = run_git(&repo_root, &["config", "--get", &remote_key], GIT_LOCAL_TIMEOUT).await
+        {
+            let trimmed = rem.trim();
+            if !trimmed.is_empty() {
+                status.upstream_remote = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(mrg) = run_git(&repo_root, &["config", "--get", &merge_key], GIT_LOCAL_TIMEOUT).await
+        {
+            let trimmed = mrg.trim();
+            if !trimmed.is_empty() {
+                status.upstream_merge = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    if (status.upstream.is_none() || status.upstream_remote.is_none())
         && let Ok(remotes_out) = run_git(&repo_root, &["remote"], GIT_LOCAL_TIMEOUT).await
     {
         let remotes: Vec<&str> = remotes_out
@@ -152,21 +173,48 @@ pub async fn load_status(project_root: &Path, content_path: &Path) -> Result<Git
 /// Commit only the selected files without clobbering unrelated staged or unstaged changes.
 pub async fn commit_files(
     repo_root: &Path,
-    files: &[GitChangedFile],
+    all_files: &[GitChangedFile],
+    selected_files: &[GitChangedFile],
     message: &str,
 ) -> Result<String> {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         bail!("Commit message cannot be empty.");
     }
-    if files.is_empty() {
+    if selected_files.is_empty() {
         bail!("Select at least one file to commit.");
     }
-    if files.iter().any(|f| f.kind == GitFileKind::Unmerged) {
+    if selected_files.iter().any(|f| f.kind == GitFileKind::Unmerged) {
         bail!("Resolve merge conflicts before committing.");
     }
 
-    let untracked: Vec<&str> = files
+    // Guard against committing unchecked untracked files that share a path with a staged deletion
+    // or a rename's original path (`git commit --only` would otherwise commit the untracked file).
+    let unchecked_untracked: std::collections::HashSet<&str> = all_files
+        .iter()
+        .filter(|f| f.kind == GitFileKind::Untracked && !f.selected)
+        .map(|f| f.path.as_str())
+        .collect();
+    for f in selected_files {
+        if f.kind == GitFileKind::Deleted && unchecked_untracked.contains(f.path.as_str()) {
+            bail!(
+                "Cannot commit deletion of '{}' while an unchecked untracked file exists at the same path.",
+                f.path
+            );
+        }
+        if f.kind == GitFileKind::Renamed
+            && let Some(orig) = f.orig_path.as_deref()
+            && unchecked_untracked.contains(orig)
+        {
+            bail!(
+                "Cannot commit rename '{}' while unchecked untracked file '{}' exists at the old path.",
+                f.path,
+                orig
+            );
+        }
+    }
+
+    let untracked: Vec<&str> = selected_files
         .iter()
         .filter(|f| f.kind == GitFileKind::Untracked)
         .map(|f| f.path.as_str())
@@ -181,7 +229,7 @@ pub async fn commit_files(
     }
 
     let mut commit_args: Vec<&str> = vec!["commit", "--only", "-m", trimmed, "--"];
-    for f in files {
+    for f in selected_files {
         commit_args.push(f.path.as_str());
         if let Some(orig) = f.orig_path.as_deref() {
             commit_args.push(orig);
@@ -206,24 +254,49 @@ pub async fn commit_files(
     Ok(short_sha)
 }
 
-/// Push the current branch to its upstream or default remote (never force-pushes).
+/// Push the current branch explicitly using `--` and fully-qualified refspecs (never force-pushes).
 pub async fn push_branch(status: &GitRepoStatus) -> Result<String> {
     if status.is_detached {
         bail!("Cannot push from a detached HEAD. Check out a branch first.");
     }
+    if status.is_unborn {
+        bail!("Cannot push before creating an initial commit.");
+    }
 
-    let (args, target_label): (Vec<&str>, String) = if let Some(upstream) = &status.upstream {
-        (vec!["push"], upstream.clone())
-    } else if let Some(remote) = &status.default_remote {
-        (
-            vec!["push", "-u", remote.as_str(), status.branch.as_str()],
-            format!("{remote}/{}", status.branch),
-        )
-    } else {
-        bail!("No git remote configured. Add a remote (such as `origin`) first.");
-    };
+    let src_ref = format!("refs/heads/{}", status.branch);
+    let (args, target_label): (Vec<String>, String) =
+        if let (Some(remote), Some(merge_ref)) = (&status.upstream_remote, &status.upstream_merge) {
+            let refspec = format!("{src_ref}:{merge_ref}");
+            let label = status
+                .upstream
+                .clone()
+                .unwrap_or_else(|| format!("{remote}/{}", merge_ref.trim_start_matches("refs/heads/")));
+            (
+                vec!["push".into(), "--".into(), remote.clone(), refspec],
+                label,
+            )
+        } else if let Some(remote) = status
+            .upstream_remote
+            .as_ref()
+            .or(status.default_remote.as_ref())
+        {
+            let refspec = format!("{src_ref}:{src_ref}");
+            (
+                vec![
+                    "push".into(),
+                    "-u".into(),
+                    "--".into(),
+                    remote.clone(),
+                    refspec,
+                ],
+                format!("{remote}/{}", status.branch),
+            )
+        } else {
+            bail!("No git remote configured. Add a remote (such as `origin`) first.");
+        };
 
-    run_git(&status.repo_root, &args, GIT_NETWORK_TIMEOUT).await?;
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git(&status.repo_root, &arg_refs, GIT_NETWORK_TIMEOUT).await?;
     Ok(target_label)
 }
 
@@ -379,6 +452,11 @@ fn parse_porcelain_v2_z(
             // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` (8 fixed fields before path)
             let parts: Vec<&str> = line.splitn(9, ' ').collect();
             if parts.len() == 9 {
+                // Skip uncommittable dirty-only submodule entries (no new submodule commit `SC..`)
+                // and `AD` entries (added to index then deleted from disk).
+                if (parts[2].starts_with('S') && !parts[2].starts_with("SC")) || parts[1] == "AD" {
+                    continue;
+                }
                 let kind = classify_xy(parts[1]);
                 push_file(
                     &mut files,
@@ -402,13 +480,25 @@ fn parse_porcelain_v2_z(
                 None
             };
             if parts.len() == 10 {
-                push_file(
-                    &mut files,
-                    parts[9].to_string(),
-                    orig_path,
-                    GitFileKind::Renamed,
-                    content_rel_prefix.as_deref(),
-                );
+                // Copies (`C<score>`) must NOT include `orig_path` when committing, otherwise
+                // unchecked modifications to the copy source would be committed too.
+                if parts[8].starts_with('C') {
+                    push_file(
+                        &mut files,
+                        parts[9].to_string(),
+                        None,
+                        GitFileKind::Added,
+                        content_rel_prefix.as_deref(),
+                    );
+                } else {
+                    push_file(
+                        &mut files,
+                        parts[9].to_string(),
+                        orig_path,
+                        GitFileKind::Renamed,
+                        content_rel_prefix.as_deref(),
+                    );
+                }
             }
             continue;
         }
@@ -444,6 +534,8 @@ fn parse_porcelain_v2_z(
         is_detached,
         is_unborn,
         upstream,
+        upstream_remote: None,
+        upstream_merge: None,
         default_remote: None,
         ahead,
         behind,
@@ -498,28 +590,53 @@ async fn run_git_bytes(cwd: &Path, args: &[&str], timeout: Duration) -> Result<V
     cmd.args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("SSH_ASKPASS_REQUIRE", "never")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+
+    // Run in a new session & process group on Unix so grandchildren (ssh, hooks) cannot
+    // open /dev/tty to corrupt the TUI and can all be killed cleanly on timeout.
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+
     let child = cmd
         .spawn()
         .context("Failed to run `git`. Is git installed and on PATH?")?;
+    let pgid = child.id();
 
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| anyhow::anyhow!("`git {}` timed out after {}s", args.first().copied().unwrap_or(""), timeout.as_secs()))?
-        .context("Failed while waiting for git command")?;
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => res.context("Failed while waiting for git command")?,
+        Err(_) => {
+            if let Some(pgid) = pgid {
+                crate::preview::signal_process_group(pgid, true);
+            }
+            bail!(
+                "`git {}` timed out after {}s",
+                args.first().copied().unwrap_or(""),
+                timeout.as_secs()
+            );
+        }
+    };
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            summarize_git_error(&stderr)
+        } else if !stdout.trim().is_empty() {
+            summarize_git_error(&stdout)
         } else {
             format!("git exited with status {}", output.status)
         };
@@ -527,6 +644,64 @@ async fn run_git_bytes(cwd: &Path, args: &[&str], timeout: Duration) -> Result<V
     }
 
     Ok(output.stdout)
+}
+
+/// Extract a concise, single-line summary from multiline git stderr/stdout (stripping control chars).
+pub fn summarize_git_error(raw: &str) -> String {
+    let lines: Vec<String> = raw
+        .replace('\r', "\n")
+        .lines()
+        .map(strip_control_and_ansi)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return "git command failed".to_string();
+    }
+
+    let prioritized: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            l.starts_with("fatal:")
+                || l.starts_with("error:")
+                || l.contains("! [rejected]")
+                || l.contains("! [remote rejected]")
+                || l.contains("Permission denied")
+                || l.contains("Host key verification failed")
+        })
+        .take(2)
+        .collect();
+
+    if !prioritized.is_empty() {
+        prioritized.join(" | ")
+    } else {
+        lines.into_iter().take(2).collect::<Vec<_>>().join(" | ")
+    }
+}
+
+fn strip_control_and_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -616,9 +791,14 @@ mod tests {
         // Commit ONLY the pre-selected content file
         let selected: Vec<GitChangedFile> =
             status.files.iter().filter(|f| f.selected).cloned().collect();
-        let sha = commit_files(&status.repo_root, &selected, "publish: my new post")
-            .await
-            .unwrap();
+        let sha = commit_files(
+            &status.repo_root,
+            &status.files,
+            &selected,
+            "publish: my new post",
+        )
+        .await
+        .unwrap();
         assert!(!sha.is_empty());
 
         // Refresh: ahead == 1, index.ts and .galley/snap.txt still untouched
@@ -691,7 +871,7 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(untracked_file.kind, GitFileKind::Untracked);
-        let err = commit_files(&st.repo_root, &[untracked_file], "should fail")
+        let err = commit_files(&st.repo_root, &st.files, &[untracked_file], "should fail")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("hook blocked"));
@@ -707,13 +887,113 @@ mod tests {
 
         // Remove hook, commit locally, and confirm non-fast-forward push returns error
         fs::remove_file(&hook_path).unwrap();
-        commit_files(&st_after.repo_root, std::slice::from_ref(f_after), "local commit")
-            .await
-            .unwrap();
+        commit_files(
+            &st_after.repo_root,
+            &st_after.files,
+            std::slice::from_ref(f_after),
+            "local commit",
+        )
+        .await
+        .unwrap();
         let st_ahead = load_status(&work_a, &work_a).await.unwrap();
         assert_eq!(st_ahead.ahead, 1);
         let push_err = push_branch(&st_ahead).await.unwrap_err();
-        assert!(!push_err.to_string().is_empty());
+        assert!(
+            push_err.to_string().contains("rejected") || push_err.to_string().contains("failed to push"),
+            "unexpected push error: {push_err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn push_safely_handles_flag_named_branch_and_mismatched_upstream() {
+        let base = std::env::temp_dir().join(format!(
+            "galley-git-refspec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let remote_dir = base.join("remote.git");
+        let work_dir = base.join("site");
+        fs::create_dir_all(&remote_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        git_sync(&remote_dir, &["init", "--bare", "-b", "main"]);
+        git_sync(&work_dir, &["init", "-b", "main"]);
+        git_sync(&work_dir, &["config", "user.name", "Galley Test"]);
+        git_sync(&work_dir, &["config", "user.email", "test@galley.local"]);
+        git_sync(
+            &work_dir,
+            &["remote", "add", "origin", remote_dir.to_str().unwrap()],
+        );
+        fs::write(work_dir.join("a.md"), "v1\n").unwrap();
+        git_sync(&work_dir, &["add", "."]);
+        git_sync(&work_dir, &["commit", "-m", "init"]);
+        git_sync(&work_dir, &["push", "-u", "origin", "main"]);
+
+        // C1: branch named `--force` (created via update-ref) with no upstream must push refspec
+        // safely (not inject `--force`), and branch sharing a tag name (`release`) must push cleanly.
+        git_sync(&work_dir, &["update-ref", "refs/heads/--force", "HEAD"]);
+        git_sync(&work_dir, &["symbolic-ref", "HEAD", "refs/heads/--force"]);
+        fs::write(work_dir.join("b.md"), "branch file\n").unwrap();
+        git_sync(&work_dir, &["add", "b.md"]);
+        git_sync(&work_dir, &["commit", "-m", "flag branch"]);
+        let st_flag = load_status(&work_dir, &work_dir).await.unwrap();
+        assert_eq!(st_flag.branch, "--force");
+        let pushed = push_branch(&st_flag).await.unwrap();
+        assert_eq!(pushed, "origin/--force");
+
+        git_sync(&work_dir, &["checkout", "-b", "release", "main"]);
+        git_sync(&work_dir, &["tag", "release"]);
+        let st_tag = load_status(&work_dir, &work_dir).await.unwrap();
+        assert_eq!(push_branch(&st_tag).await.unwrap(), "origin/release");
+
+        // M7: local branch `feat/post` tracking `origin/main` pushes cleanly under push.default=simple
+        git_sync(&work_dir, &["checkout", "-b", "feat/post", "--track", "origin/main"]);
+        fs::write(work_dir.join("c.md"), "tracked\n").unwrap();
+        git_sync(&work_dir, &["add", "c.md"]);
+        git_sync(&work_dir, &["commit", "-m", "tracked commit"]);
+        let st_tracked = load_status(&work_dir, &work_dir).await.unwrap();
+        assert_eq!(st_tracked.upstream.as_deref(), Some("origin/main"));
+        let dest = push_branch(&st_tracked).await.unwrap();
+        assert_eq!(dest, "origin/main");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn refuses_commit_when_recreated_untracked_file_collides_with_deleted_or_renamed() {
+        let base = std::env::temp_dir().join(format!(
+            "galley-git-collide-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        git_sync(&base, &["init", "-b", "main"]);
+        git_sync(&base, &["config", "user.name", "Galley Test"]);
+        git_sync(&base, &["config", "user.email", "test@galley.local"]);
+        fs::write(base.join("old.md"), "v1\n").unwrap();
+        git_sync(&base, &["add", "old.md"]);
+        git_sync(&base, &["commit", "-m", "init"]);
+
+        // Stage rename old.md -> new.md, then create an unchecked untracked old.md
+        git_sync(&base, &["mv", "old.md", "new.md"]);
+        fs::write(base.join("old.md"), "unchecked secret\n").unwrap();
+
+        let mut st = load_status(&base, &base).await.unwrap();
+        for f in &mut st.files {
+            f.selected = f.path == "new.md";
+        }
+        let selected: Vec<GitChangedFile> =
+            st.files.iter().filter(|f| f.selected).cloned().collect();
+        let err = commit_files(&st.repo_root, &st.files, &selected, "rename only")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("old.md"));
 
         let _ = fs::remove_dir_all(&base);
     }

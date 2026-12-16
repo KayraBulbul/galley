@@ -1685,10 +1685,9 @@ fn draw_git_publish_modal(
         3
     };
     let msg_h = if has_files { 3 } else { 0 };
-    let notice_h = if state.error.is_some()
-        || state.busy.is_some()
-        || state.status.as_ref().is_some_and(|s| s.behind > 0)
-    {
+    let notice_h: u16 = if state.error.is_some() {
+        2
+    } else if state.busy.is_some() || state.status.as_ref().is_some_and(|s| s.behind > 0) {
         1
     } else {
         0
@@ -1870,7 +1869,12 @@ fn draw_git_publish_modal(
                 };
                 // Reserve width for marker(1) + checkbox(4) + badge(2) + suffix
                 let path_budget = inner_w.saturating_sub(7 + suffix.len());
-                let path_display = truncate_ellipsis(&sanitize_single_line(&file.path), path_budget);
+                let raw_label = match &file.orig_path {
+                    Some(orig) => format!("{orig} -> {}", file.path),
+                    None => file.path.clone(),
+                };
+                let path_display =
+                    truncate_ellipsis(&sanitize_single_line(&raw_label), path_budget);
 
                 let mut spans = vec![
                     Span::styled(
@@ -1958,17 +1962,20 @@ fn draw_git_publish_modal(
             let spin = SPINNER[(app.tick_count as usize) % SPINNER.len()];
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    truncate_ellipsis(&format!(" {spin} {busy_text}"), chunks[2].width as usize),
+                    truncate_ellipsis(
+                        &sanitize_single_line(&format!(" {spin} {busy_text}")),
+                        chunks[2].width as usize,
+                    ),
                     Style::default().fg(Mocha::PEACH),
                 ))),
                 chunks[2],
             );
         } else if let Some(err) = &state.error {
+            let clean = sanitize_single_line(err);
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    truncate_ellipsis(&format!(" {err}"), chunks[2].width as usize),
-                    theme::error_style(),
-                ))),
+                Paragraph::new(format!(" {clean}"))
+                    .style(theme::error_style())
+                    .wrap(Wrap { trim: true }),
                 chunks[2],
             );
         } else if let Some(st) = &state.status
@@ -1991,22 +1998,22 @@ fn draw_git_publish_modal(
         }
     }
 
-    let push_only = state.checked_count() == 0
+    let checked = state.checked_count();
+    let push_only = checked == 0
         && state
             .status
             .as_ref()
             .is_some_and(|s| s.can_push_existing_commits());
-    let enter_label = if push_only { " Push  " } else { " Commit & Push  " };
-    let compact_enter_label = if push_only || chunks[3].width < 48 {
-        " Push "
-    } else {
-        " Commit+Push "
-    };
+    let can_enter = has_files || push_only;
     let footer = if chunks[3].width >= 60 {
-        let mut spans = vec![
-            Span::styled(" Enter ", theme::key_hint()),
-            Span::styled(enter_label, theme::subtext()),
-        ];
+        let mut spans = Vec::new();
+        if can_enter {
+            spans.push(Span::styled(" Enter ", theme::key_hint()));
+            spans.push(Span::styled(
+                if push_only { " Push  " } else { " Commit & Push  " },
+                theme::subtext(),
+            ));
+        }
         if has_files {
             spans.push(Span::styled(" Ctrl+S ", theme::key_hint()));
             spans.push(Span::styled(" Commit  ", theme::subtext()));
@@ -2016,16 +2023,40 @@ fn draw_git_publish_modal(
         spans.push(Span::styled(" Esc ", theme::key_hint()));
         spans.push(Span::styled(" Close", theme::subtext()));
         Line::from(spans)
-    } else {
-        let mut spans = vec![
-            Span::styled("Enter", theme::key_hint()),
-            Span::styled(compact_enter_label, theme::subtext()),
-        ];
+    } else if chunks[3].width >= 48 {
+        let mut spans = Vec::new();
+        if can_enter {
+            spans.push(Span::styled("Enter", theme::key_hint()));
+            spans.push(Span::styled(
+                if push_only { " Push " } else { " Commit+Push " },
+                theme::subtext(),
+            ));
+        }
         if has_files {
             spans.push(Span::styled("^S", theme::key_hint()));
             spans.push(Span::styled(" Commit ", theme::subtext()));
             spans.push(Span::styled("Tab", theme::key_hint()));
             spans.push(Span::styled(" Msg ", theme::subtext()));
+        }
+        spans.push(Span::styled("Esc", theme::key_hint()));
+        spans.push(Span::styled(" Close", theme::subtext()));
+        Line::from(spans)
+    } else {
+        let mut spans = Vec::new();
+        if can_enter {
+            spans.push(Span::styled("Enter", theme::key_hint()));
+            spans.push(Span::styled(
+                if push_only { " Push " } else { " Cmt+Push " },
+                theme::subtext(),
+            ));
+        }
+        if has_files {
+            spans.push(Span::styled("^S", theme::key_hint()));
+            spans.push(Span::styled(" Cmt ", theme::subtext()));
+            if chunks[3].width >= 40 {
+                spans.push(Span::styled("Tab", theme::key_hint()));
+                spans.push(Span::styled(" Msg ", theme::subtext()));
+            }
         }
         spans.push(Span::styled("Esc", theme::key_hint()));
         spans.push(Span::styled(" Close", theme::subtext()));
@@ -2061,7 +2092,7 @@ fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         ("o", "Open post in default browser (auto-starts dev server)"),
         ("p", "Start / stop local dev server"),
         ("L", "Inspect preview server logs (j/k/g/G)"),
-        ("c", "Git publish modal (select files, commit, push)"),
+        ("c", "Git publish modal (Space toggle, r refresh, Enter push)"),
         ("", ""),
         ("AI Assistant", ""),
         ("a", "Open/focus AI chat drawer (or close when focused)"),
@@ -2261,11 +2292,15 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ToastKind::Error => theme::error_style(),
         };
         let avail = t_area.width.saturating_sub(3) as usize;
+        let clean_toast = sanitize_single_line(&toast.text);
         // Truncate from the LEFT on long toasts so the actionable suffix ("press [v] for diff...") stays visible!
-        let shown = if toast.text.width() > avail {
-            format!("…{}", tail_by_display_width(&toast.text, avail.saturating_sub(1)))
+        let shown = if clean_toast.width() > avail {
+            format!(
+                "…{}",
+                tail_by_display_width(&clean_toast, avail.saturating_sub(1))
+            )
         } else {
-            toast.text.clone()
+            clean_toast
         };
         let line = Line::from(vec![
             Span::styled("│ ", Style::default().fg(Mocha::SURFACE2)),
@@ -2509,7 +2544,7 @@ mod tests {
                 );
             }
 
-            app.modal = Modal::GitPublish(GitPublishState {
+            app.modal = Modal::GitPublish(Box::new(GitPublishState {
                 generation: 1,
                 status: Some(crate::git::GitRepoStatus {
                     repo_root: PathBuf::from("/tmp/demo"),
@@ -2518,6 +2553,8 @@ mod tests {
                     is_detached: false,
                     is_unborn: false,
                     upstream: Some("origin/main".into()),
+                    upstream_remote: Some("origin".into()),
+                    upstream_merge: Some("refs/heads/main".into()),
                     default_remote: Some("origin".into()),
                     ahead: 1,
                     behind: 0,
@@ -2549,9 +2586,9 @@ mod tests {
                 message_touched: false,
                 busy: None,
                 error: None,
-            });
+            }));
             terminal.draw(|f| draw(f, &mut app)).unwrap();
-            if w >= 60 && h >= 16 {
+            if w >= 40 && h >= 12 {
                 let buf = terminal.backend().buffer();
                 let rendered: String = (0..h)
                     .map(|y| {
@@ -2566,13 +2603,19 @@ mod tests {
                     "Git modal missing title at {w}x{h}"
                 );
                 assert!(
-                    rendered.contains("publish: new-post"),
-                    "Git modal missing commit message at {w}x{h}:\n{rendered}"
-                );
-                assert!(
                     rendered.contains("Close"),
                     "Git modal clipped Close hint at {w}x{h}:\n{rendered}"
                 );
+                assert!(
+                    rendered.contains("Commit") || rendered.contains("Cmt+Push"),
+                    "Git modal mislabeled commit+push at {w}x{h}:\n{rendered}"
+                );
+                if w >= 60 && h >= 16 {
+                    assert!(
+                        rendered.contains("publish: new-post"),
+                        "Git modal missing commit message at {w}x{h}:\n{rendered}"
+                    );
+                }
             }
 
             app.form = Some(PostForm::new_post(&cfg));

@@ -86,7 +86,7 @@ For `claude`, setting `auto_approve = false` uses `--permission-mode acceptEdits
 | `o` | Open current post in default browser (auto-starts dev server) |
 | `p` | Start or stop local dev server |
 | `L` | View dev server logs |
-| `c` | Open Git Publish modal (`Space` toggle files, `Tab` edit message, `Enter` commit and push, `Ctrl+s` commit only) |
+| `c` | Open Git Publish modal (`Space` toggle files, `r` refresh, `Tab` edit message, `Enter` commit and push, `Ctrl+s` commit only) |
 | `a` | Toggle and focus AI chat drawer (`Esc` closes even while thinking) |
 | `Ctrl+x` (in chat) | Stop an active AI turn |
 | `P` / `Ctrl+p` | Open AI provider and model picker |
