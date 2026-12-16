@@ -5,24 +5,30 @@ use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result};
 use regex::Regex;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
 use crate::config::PreviewConfig;
 
-static ANSI_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").expect("valid ANSI regex"));
-
-static DEFAULT_PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[a-zA-Z0-9.-]+):(\d{2,5})")
-        .expect("valid default port regex")
+/// Strip CSI (including colon-separated SGR & private params) and OSC escape sequences.
+static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+        .expect("valid ANSI/OSC regex")
 });
+
+/// Loopback / bind-address URLs (localhost, 127.0.0.1, 0.0.0.0, [::1], [::]) with clean port boundary.
+static LOOPBACK_PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d{1,5})(?:$|[/?#\s,)\]])")
+        .expect("valid loopback port regex")
+});
+
+const MAX_LINE_BYTES: usize = 8192;
 
 #[derive(Debug, Clone)]
 pub enum PreviewEvent {
-    Log(String),
-    PortDetected(u16),
+    Log(u64, String),
+    PortDetected(u64, u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +41,11 @@ pub enum PreviewStatus {
 
 pub struct PreviewServer {
     child: Option<Child>,
-    pid: Option<u32>,
+    /// Retained even after the leader process exits so surviving grandchildren in the group are still killed.
+    pgid: Option<u32>,
+    /// Process groups currently in their SIGTERM grace window; force-killed on `stop_sync`.
+    draining_pgids: Vec<u32>,
+    pub generation: u64,
     pub status: PreviewStatus,
     pub logs: Vec<String>,
 }
@@ -44,7 +54,9 @@ impl PreviewServer {
     pub fn new() -> Self {
         Self {
             child: None,
-            pid: None,
+            pgid: None,
+            draining_pgids: Vec::new(),
+            generation: 0,
             status: PreviewStatus::Stopped,
             logs: Vec::new(),
         }
@@ -80,6 +92,8 @@ impl PreviewServer {
     ) -> Result<()> {
         self.stop();
         self.logs.clear();
+        self.generation = self.generation.wrapping_add(1);
+        let gen_id = self.generation;
         self.status = PreviewStatus::Starting;
 
         let port_regex = match &cfg.port_regex {
@@ -101,15 +115,21 @@ impl PreviewServer {
             .spawn()
             .with_context(|| format!("Failed to launch preview command '{}'", cfg.command))?;
 
-        self.pid = child.id();
+        self.pgid = child.id();
         let port_found = Arc::new(AtomicBool::new(false));
 
         if let Some(stdout) = child.stdout.take() {
-            spawn_lossy_reader(stdout, tx.clone(), port_regex.clone(), Arc::clone(&port_found));
+            spawn_chunked_reader(
+                stdout,
+                gen_id,
+                tx.clone(),
+                port_regex.clone(),
+                Arc::clone(&port_found),
+            );
         }
 
         if let Some(stderr) = child.stderr.take() {
-            spawn_lossy_reader(stderr, tx, port_regex, port_found);
+            spawn_chunked_reader(stderr, gen_id, tx, port_regex, port_found);
         }
 
         self.child = Some(child);
@@ -117,14 +137,13 @@ impl PreviewServer {
         Ok(())
     }
 
-    /// Poll child exit without blocking.
+    /// Poll child exit without blocking. Keeps `pgid` intact so surviving grandchildren can still be killed.
     pub fn poll_exit(&mut self) -> Option<Option<i32>> {
         let child = self.child.as_mut()?;
         match child.try_wait() {
             Ok(Some(status)) => {
                 let code = status.code();
                 self.child = None;
-                self.pid = None;
                 self.status = if status.success() {
                     PreviewStatus::Stopped
                 } else {
@@ -137,60 +156,59 @@ impl PreviewServer {
     }
 
     pub fn stop(&mut self) {
-        // Check first if child already exited so we never signal a reused PID
-        if let Some(child) = self.child.as_mut()
-            && let Ok(Some(_)) = child.try_wait()
-        {
-            self.child = None;
-            self.pid = None;
-            self.status = PreviewStatus::Stopped;
-            return;
-        }
+        self.generation = self.generation.wrapping_add(1);
+        let pgid = self.pgid.take();
+        let child = self.child.take();
 
-        if let Some(pid) = self.pid.take() {
-            signal_process_group(pid, false);
-            if let Some(mut child) = self.child.take() {
-                // Escalate to SIGKILL after a brief grace window in a background task if still alive
-                tokio::spawn(async move {
-                    if tokio::time::timeout(
-                        std::time::Duration::from_millis(700),
-                        child.wait(),
+        if let Some(pgid) = pgid {
+            // Send SIGTERM to the entire process group (even if the leader already exited)
+            signal_process_group(pgid, false);
+            self.draining_pgids.push(pgid);
+            tokio::spawn(async move {
+                if let Some(mut c) = child {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(600),
+                        c.wait(),
                     )
-                    .await
-                    .is_err()
-                    {
-                        signal_process_group(pid, true);
-                        let _ = child.kill().await;
-                    }
-                });
-            }
-        } else if let Some(mut child) = self.child.take() {
+                    .await;
+                    let _ = c.kill().await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                }
+                // Always probe & force-kill surviving grandchildren that trapped SIGTERM
+                if process_group_alive(pgid) {
+                    signal_process_group(pgid, true);
+                }
+            });
+        } else if let Some(mut child) = child {
             let _ = child.start_kill();
         }
         self.status = PreviewStatus::Stopped;
     }
 
-    /// Synchronous cleanup safe to invoke from Drop / shutdown paths.
+    /// Synchronous cleanup safe to invoke from Drop / shutdown paths (always escalates to SIGKILL for any surviving group member).
     pub fn stop_sync(&mut self) {
-        if let Some(child) = self.child.as_mut()
-            && let Ok(Some(_)) = child.try_wait()
-        {
-            self.child = None;
-            self.pid = None;
-            self.status = PreviewStatus::Stopped;
-            return;
+        self.generation = self.generation.wrapping_add(1);
+        let mut pgids = std::mem::take(&mut self.draining_pgids);
+        if let Some(pgid) = self.pgid.take() {
+            pgids.push(pgid);
         }
-        if let Some(pid) = self.pid.take() {
-            signal_process_group(pid, false);
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            if let Some(child) = self.child.as_mut()
-                && !matches!(child.try_wait(), Ok(Some(_)))
-            {
-                signal_process_group(pid, true);
-                let _ = child.start_kill();
+
+        for &pgid in &pgids {
+            signal_process_group(pgid, false);
+        }
+        if !pgids.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            for &pgid in &pgids {
+                if process_group_alive(pgid) {
+                    signal_process_group(pgid, true);
+                }
             }
         }
-        self.child = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = child.try_wait();
+        }
         self.status = PreviewStatus::Stopped;
     }
 }
@@ -201,31 +219,60 @@ impl Drop for PreviewServer {
     }
 }
 
-/// Drain a child pipe using `read_until(b'\n')` + UTF-8 lossy decoding so invalid bytes never stall the pipe.
-fn spawn_lossy_reader<R: AsyncRead + Unpin + Send + 'static>(
+/// Drain a child pipe splitting on BOTH `\n` and `\r`, capping line length at `MAX_LINE_BYTES`,
+/// and decoding UTF-8 lossily so progress bars, huge blobs, and invalid bytes never stall or OOM.
+fn spawn_chunked_reader<R: AsyncRead + Unpin + Send + 'static>(
     stream: R,
+    gen_id: u64,
     tx: mpsc::UnboundedSender<PreviewEvent>,
     port_regex: Option<Regex>,
     port_found: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stream);
-        let mut buf = Vec::with_capacity(512);
+        let mut read_buf = [0u8; 4096];
+        let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+        let mut truncated = false;
+
+        let flush = |line_buf: &mut Vec<u8>, truncated: &mut bool| {
+            if line_buf.is_empty() {
+                *truncated = false;
+                return;
+            }
+            let raw = String::from_utf8_lossy(line_buf);
+            let mut clean = sanitize_log_line(&raw);
+            if *truncated {
+                clean.push_str(" …[truncated]");
+            }
+            if !port_found.load(Ordering::Relaxed)
+                && let Some(port) = extract_port(&clean, port_regex.as_ref())
+                && !port_found.swap(true, Ordering::SeqCst)
+            {
+                let _ = tx.send(PreviewEvent::PortDetected(gen_id, port));
+            }
+            if !clean.is_empty() {
+                let _ = tx.send(PreviewEvent::Log(gen_id, clean));
+            }
+            line_buf.clear();
+            *truncated = false;
+        };
+
         loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let raw = String::from_utf8_lossy(&buf);
-                    let trimmed = raw.trim_end_matches(['\r', '\n']);
-                    let clean = strip_ansi(trimmed);
-                    if !port_found.load(Ordering::Relaxed)
-                        && let Some(port) = extract_port(&clean, port_regex.as_ref())
-                        && !port_found.swap(true, Ordering::SeqCst)
-                    {
-                        let _ = tx.send(PreviewEvent::PortDetected(port));
+            match reader.read(&mut read_buf).await {
+                Ok(0) | Err(_) => {
+                    flush(&mut line_buf, &mut truncated);
+                    break;
+                }
+                Ok(n) => {
+                    for &byte in &read_buf[..n] {
+                        if byte == b'\n' || byte == b'\r' {
+                            flush(&mut line_buf, &mut truncated);
+                        } else if line_buf.len() < MAX_LINE_BYTES {
+                            line_buf.push(byte);
+                        } else {
+                            truncated = true;
+                        }
                     }
-                    let _ = tx.send(PreviewEvent::Log(clean));
                 }
             }
         }
@@ -244,6 +291,19 @@ fn build_shell_command(command: &str) -> Command {
         let mut cmd = Command::new("cmd");
         cmd.arg("/C").arg(command);
         cmd
+    }
+}
+
+pub fn process_group_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `killpg(pgid, 0)` only checks if any process remains in the group without sending a signal.
+        unsafe { libc::killpg(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -295,7 +355,6 @@ pub fn open_in_browser(url: &str) -> Result<()> {
         .spawn()
         .with_context(|| format!("Failed to open browser for {url}"))?;
 
-    // Reap the launcher process on a background thread so we never accumulate zombies.
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -303,15 +362,39 @@ pub fn open_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn strip_ansi(input: &str) -> String {
-    ANSI_RE.replace_all(input, "").to_string()
+pub fn sanitize_log_line(input: &str) -> String {
+    let stripped = ANSI_RE.replace_all(input, "");
+    stripped
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\t')
+        .collect::<String>()
+        .replace('\t', "    ")
 }
 
 pub fn extract_port(line: &str, custom_regex: Option<&Regex>) -> Option<u16> {
-    let re = custom_regex.unwrap_or(&DEFAULT_PORT_RE);
-    re.captures(line)
-        .and_then(|caps| caps.get(1))
-        .and_then(|m| m.as_str().parse::<u16>().ok())
+    if let Some(re) = custom_regex {
+        for caps in re.captures_iter(line) {
+            for idx in 1..caps.len() {
+                if let Some(m) = caps.get(idx)
+                    && let Ok(port) = m.as_str().parse::<u16>()
+                    && port > 0
+                {
+                    return Some(port);
+                }
+            }
+        }
+        return None;
+    }
+
+    for caps in LOOPBACK_PORT_RE.captures_iter(line) {
+        if let Some(m) = caps.get(1)
+            && let Ok(port) = m.as_str().parse::<u16>()
+            && port > 0
+        {
+            return Some(port);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -319,23 +402,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_ansi_and_detects_vite_port() {
+    fn strips_ansi_osc_and_colon_sgr_and_detects_loopback_ports() {
         let vite_line =
-            "  \x1b[32m➜\x1b[0m  \x1b[1mLocal\x1b[0m:   \x1b[36mhttp://localhost:5173/\x1b[0m";
-        let clean = strip_ansi(vite_line);
+            "  \x1b[32m➜\x1b[0m  \x1b[1mLocal\x1b[0m:   \x1b[38:5:208mhttp://localhost:5173/\x1b[0m";
+        let clean = sanitize_log_line(vite_line);
         assert_eq!(extract_port(&clean, None), Some(5173));
+
+        let osc_line = "\x1b]8;;http://localhost:4321/\x1b\\http://localhost:4321/\x1b]8;;\x1b\\";
+        assert_eq!(extract_port(&sanitize_log_line(osc_line), None), Some(4321));
     }
 
     #[test]
-    fn detects_ipv4_ipv6_and_wildcard_hosts() {
+    fn ignores_non_loopback_port_0_and_overflow_ports() {
+        assert_eq!(extract_port("see http://example.com:8080/", None), None);
+        assert_eq!(extract_port("http://localhost:0/", None), None);
+        assert_eq!(extract_port("http://localhost:123456/", None), None);
         assert_eq!(
-            extract_port("Listening on http://127.0.0.1:4321/", None),
+            extract_port("Proxy http://proxy.corp:3128 Local: http://localhost:5173/", None),
+            Some(5173)
+        );
+        assert_eq!(
+            extract_port("http://localhost:99999 http://[::]:4321/", None),
             Some(4321)
         );
-        assert_eq!(extract_port("Ready at http://[::1]:3000", None), Some(3000));
-        assert_eq!(
-            extract_port("Server running at http://0.0.0.0:1313/", None),
-            Some(1313)
-        );
+    }
+
+    #[test]
+    fn custom_regex_supports_multiple_alternation_groups() {
+        let re = Regex::new(r"(?:port (\d+))|(?:localhost:(\d+))").unwrap();
+        assert_eq!(extract_port("listening on localhost:3000", Some(&re)), Some(3000));
+        assert_eq!(extract_port("port 0 port 8080", Some(&re)), Some(8080));
     }
 }
