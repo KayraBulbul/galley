@@ -5,6 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 
+use crate::content::{canonicalize_or_keep, slash_path};
+
 const GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -66,6 +68,18 @@ impl GitRepoStatus {
             && !self.is_unborn
             && (self.ahead > 0 || (self.upstream.is_none() && self.default_remote.is_some()))
     }
+
+    /// Where a push would go: the upstream, else `<default remote>/<branch>`.
+    pub fn push_target(&self) -> String {
+        self.upstream
+            .clone()
+            .or_else(|| {
+                self.default_remote
+                    .as_ref()
+                    .map(|remote| format!("{remote}/{}", self.branch))
+            })
+            .unwrap_or_else(|| "remote".to_string())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,11 +96,7 @@ pub enum GitEvent {
 
 /// Inspect the git repository containing `project_root`.
 pub async fn load_status(project_root: &Path, content_path: &Path) -> Result<GitRepoStatus> {
-    let rev = run_git(
-        project_root,
-        &["rev-parse", "--show-toplevel", "--git-dir"],
-        GIT_LOCAL_TIMEOUT,
-    )
+    let rev = run_git(project_root, &["rev-parse", "--show-toplevel", "--git-dir"])
     .await
     .map_err(|err| {
         if err.to_string().to_lowercase().contains("not a git repository") {
@@ -96,33 +106,32 @@ pub async fn load_status(project_root: &Path, content_path: &Path) -> Result<Git
         }
     })?;
 
-    let mut rev_lines = rev.lines().map(str::trim).filter(|l| !l.is_empty());
-    let repo_root_str = rev_lines
-        .next()
-        .context("Failed to determine git repository root")?;
-    let git_dir_str = rev_lines.next().unwrap_or(".git");
-    let repo_root = PathBuf::from(repo_root_str);
-    let git_dir_path = {
-        let p = PathBuf::from(git_dir_str);
-        if p.is_absolute() {
-            p
-        } else {
-            project_root.join(p)
-        }
-    };
+    let mut rev_lines = non_empty_lines(&rev);
+    let repo_root = PathBuf::from(
+        rev_lines
+            .next()
+            .context("Failed to determine git repository root")?,
+    );
+    // `--git-dir` may be relative to the directory git ran in (`join` keeps absolute paths as is).
+    let git_dir = project_root.join(rev_lines.next().unwrap_or(".git"));
 
-    let in_merge_or_rebase = git_dir_path.join("MERGE_HEAD").exists()
-        || git_dir_path.join("REBASE_HEAD").exists()
-        || git_dir_path.join("CHERRY_PICK_HEAD").exists()
-        || git_dir_path.join("rebase-merge").exists()
-        || git_dir_path.join("rebase-apply").exists();
+    let in_merge_or_rebase = [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .iter()
+    .any(|marker| git_dir.join(marker).exists());
 
     let content_rel_prefix = compute_repo_relative_prefix(&repo_root, content_path);
 
-    let raw_bytes = run_git_bytes(
+    let raw_bytes = exec_git(
         &repo_root,
         &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
         GIT_LOCAL_TIMEOUT,
+        false,
     )
     .await?;
 
@@ -136,35 +145,21 @@ pub async fn load_status(project_root: &Path, content_path: &Path) -> Result<Git
     if status.upstream.is_some() && !status.is_detached {
         let remote_key = format!("branch.{}.remote", status.branch);
         let merge_key = format!("branch.{}.merge", status.branch);
-        if let Ok(rem) = run_git(&repo_root, &["config", "--get", &remote_key], GIT_LOCAL_TIMEOUT).await
-        {
-            let trimmed = rem.trim();
-            if !trimmed.is_empty() {
-                status.upstream_remote = Some(trimmed.to_string());
-            }
-        }
-        if let Ok(mrg) = run_git(&repo_root, &["config", "--get", &merge_key], GIT_LOCAL_TIMEOUT).await
-        {
-            let trimmed = mrg.trim();
-            if !trimmed.is_empty() {
-                status.upstream_merge = Some(trimmed.to_string());
-            }
-        }
+        (status.upstream_remote, status.upstream_merge) = tokio::join!(
+            git_config(&repo_root, &remote_key),
+            git_config(&repo_root, &merge_key),
+        );
     }
 
     if (status.upstream.is_none() || status.upstream_remote.is_none())
-        && let Ok(remotes_out) = run_git(&repo_root, &["remote"], GIT_LOCAL_TIMEOUT).await
+        && let Ok(remotes_out) = run_git(&repo_root, &["remote"]).await
     {
-        let remotes: Vec<&str> = remotes_out
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        status.default_remote = if remotes.contains(&"origin") {
-            Some("origin".to_string())
-        } else {
-            remotes.first().map(|r| (*r).to_string())
-        };
+        let remotes: Vec<&str> = non_empty_lines(&remotes_out).collect();
+        status.default_remote = remotes
+            .iter()
+            .find(|remote| **remote == "origin")
+            .or(remotes.first())
+            .map(|remote| remote.to_string());
     }
 
     Ok(status)
@@ -221,37 +216,29 @@ pub async fn commit_files(
         .collect();
 
     if !untracked.is_empty() {
-        let mut args = vec!["add", "-N", "--"];
-        args.extend(untracked.iter().copied());
-        run_git(repo_root, &args, GIT_LOCAL_TIMEOUT)
+        let add_args = [&["add", "-N", "--"], untracked.as_slice()].concat();
+        run_git(repo_root, &add_args)
             .await
             .context("Failed to mark untracked files for commit")?;
     }
 
     let mut commit_args: Vec<&str> = vec!["commit", "--only", "-m", trimmed, "--"];
     for f in selected_files {
-        commit_args.push(f.path.as_str());
-        if let Some(orig) = f.orig_path.as_deref() {
-            commit_args.push(orig);
-        }
+        commit_args.push(&f.path);
+        commit_args.extend(f.orig_path.as_deref());
     }
 
-    let commit_res = run_git(repo_root, &commit_args, GIT_LOCAL_TIMEOUT).await;
-    if let Err(err) = commit_res {
+    if let Err(err) = run_git(repo_root, &commit_args).await {
         // Roll back intent-to-add entries so a failed commit leaves the index untouched.
         if !untracked.is_empty() {
-            let mut reset_args = vec!["reset", "-q", "--"];
-            reset_args.extend(untracked.iter().copied());
-            let _ = run_git(repo_root, &reset_args, GIT_LOCAL_TIMEOUT).await;
+            let reset_args = [&["reset", "-q", "--"], untracked.as_slice()].concat();
+            let _ = run_git(repo_root, &reset_args).await;
         }
         return Err(err);
     }
 
-    let short_sha = run_git(repo_root, &["rev-parse", "--short", "HEAD"], GIT_LOCAL_TIMEOUT)
-        .await
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    Ok(short_sha)
+    let short_sha = run_git(repo_root, &["rev-parse", "--short", "HEAD"]).await;
+    Ok(short_sha.map(|s| s.trim().to_string()).unwrap_or_default())
 }
 
 /// Push the current branch explicitly using `--` and fully-qualified refspecs (never force-pushes).
@@ -264,55 +251,31 @@ pub async fn push_branch(status: &GitRepoStatus) -> Result<String> {
     }
 
     let src_ref = format!("refs/heads/{}", status.branch);
-    let (args, target_label): (Vec<String>, String) =
+    let (flags, remote, dst_ref, target_label): (&[&str], _, _, _) =
         if let (Some(remote), Some(merge_ref)) = (&status.upstream_remote, &status.upstream_merge) {
-            let refspec = format!("{src_ref}:{merge_ref}");
             let label = status
                 .upstream
                 .clone()
                 .unwrap_or_else(|| format!("{remote}/{}", merge_ref.trim_start_matches("refs/heads/")));
-            (
-                vec!["push".into(), "--".into(), remote.clone(), refspec],
-                label,
-            )
+            (&["push", "--"], remote, merge_ref, label)
         } else if let Some(remote) = status
             .upstream_remote
             .as_ref()
             .or(status.default_remote.as_ref())
         {
-            let refspec = format!("{src_ref}:{src_ref}");
-            (
-                vec![
-                    "push".into(),
-                    "-u".into(),
-                    "--".into(),
-                    remote.clone(),
-                    refspec,
-                ],
-                format!("{remote}/{}", status.branch),
-            )
+            let label = format!("{remote}/{}", status.branch);
+            (&["push", "-u", "--"], remote, &src_ref, label)
         } else {
             bail!("No git remote configured. Add a remote (such as `origin`) first.");
         };
+    let refspec = format!("{src_ref}:{dst_ref}");
+    let args = [flags, &[remote.as_str(), refspec.as_str()]].concat();
 
     let has_custom_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
         || std::env::var_os("GIT_SSH").is_some()
-        || run_git(
-            &status.repo_root,
-            &["config", "--get", "core.sshCommand"],
-            GIT_LOCAL_TIMEOUT,
-        )
-        .await
-        .is_ok_and(|s| !s.trim().is_empty());
+        || git_config(&status.repo_root, "core.sshCommand").await.is_some();
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_git_bytes_opts(
-        &status.repo_root,
-        &arg_refs,
-        GIT_NETWORK_TIMEOUT,
-        !has_custom_ssh,
-    )
-    .await?;
+    exec_git(&status.repo_root, &args, GIT_NETWORK_TIMEOUT, !has_custom_ssh).await?;
     Ok(target_label)
 }
 
@@ -323,8 +286,7 @@ pub fn suggest_commit_message(files: &[GitChangedFile], content_rel_prefix: Opti
         return String::new();
     }
 
-    if checked.len() == 1 {
-        let f = checked[0];
+    if let [f] = checked[..] {
         let label = if f.is_content {
             content_item_label(&f.path, content_rel_prefix)
         } else {
@@ -335,21 +297,15 @@ pub fn suggest_commit_message(files: &[GitChangedFile], content_rel_prefix: Opti
                 .to_string()
         };
         let verb = match f.kind {
-            GitFileKind::Untracked | GitFileKind::Added => {
-                if f.is_content {
-                    "publish"
-                } else {
-                    "add"
-                }
-            }
+            GitFileKind::Untracked | GitFileKind::Added if f.is_content => "publish",
+            GitFileKind::Untracked | GitFileKind::Added => "add",
             GitFileKind::Deleted => "remove",
             GitFileKind::Modified | GitFileKind::Renamed | GitFileKind::Unmerged => "update",
         };
         return format!("{verb}: {label}");
     }
 
-    let all_content = checked.iter().all(|f| f.is_content);
-    if all_content {
+    if checked.iter().all(|f| f.is_content) {
         format!("publish: update {} posts", checked.len())
     } else {
         format!("update: {} files", checked.len())
@@ -357,47 +313,35 @@ pub fn suggest_commit_message(files: &[GitChangedFile], content_rel_prefix: Opti
 }
 
 fn content_item_label(repo_rel_path: &str, content_rel_prefix: Option<&str>) -> String {
-    let trimmed = match content_rel_prefix {
-        Some(prefix) if !prefix.is_empty() => repo_rel_path
-            .strip_prefix(&format!("{prefix}/"))
-            .unwrap_or(repo_rel_path),
-        _ => repo_rel_path,
-    };
-    let p = Path::new(trimmed);
-    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-        if stem.eq_ignore_ascii_case("index")
-            && let Some(parent_name) = p
-                .parent()
-                .and_then(|d| d.file_name())
-                .and_then(|n| n.to_str())
-            && !parent_name.is_empty()
-        {
-            return parent_name.to_string();
-        }
-        return stem.to_string();
-    }
-    trimmed.to_string()
+    let rel_path = content_rel_prefix
+        .filter(|prefix| !prefix.is_empty())
+        .and_then(|prefix| strip_dir_prefix(repo_rel_path, prefix))
+        .unwrap_or(repo_rel_path);
+    let p = Path::new(rel_path);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(rel_path);
+    // Page bundles (`my-post/index.md`) are named after their directory
+    let bundle_name = p
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|_| stem.eq_ignore_ascii_case("index"));
+    bundle_name.unwrap_or(stem).to_string()
 }
 
 fn compute_repo_relative_prefix(repo_root: &Path, content_path: &Path) -> Option<String> {
-    let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let canon_content =
-        std::fs::canonicalize(content_path).unwrap_or_else(|_| content_path.to_path_buf());
-    let rel = canon_content.strip_prefix(&canon_root).ok()?;
-    let rel_str = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
-    Some(rel_str)
+    canonicalize_or_keep(content_path)
+        .strip_prefix(canonicalize_or_keep(repo_root))
+        .ok()
+        .map(slash_path)
+}
+
+/// Strip a leading `<dir>/` (`None` if `path` is not inside `dir`).
+fn strip_dir_prefix<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    path.strip_prefix(dir)?.strip_prefix('/')
 }
 
 fn is_under_prefix(path: &str, prefix: Option<&str>) -> bool {
-    match prefix {
-        Some("") => true,
-        Some(p) => path == p || path.starts_with(&format!("{p}/")),
-        None => false,
-    }
+    prefix.is_some_and(|p| p.is_empty() || path == p || strip_dir_prefix(path, p).is_some())
 }
 
 fn is_galley_internal_path(path: &str) -> bool {
@@ -410,204 +354,153 @@ fn parse_porcelain_v2_z(
     content_rel_prefix: Option<String>,
     in_merge_or_rebase: bool,
 ) -> GitRepoStatus {
-    let mut branch = String::from("HEAD");
-    let mut is_detached = false;
-    let mut is_unborn = false;
-    let mut upstream = None;
-    let mut ahead = 0usize;
-    let mut behind = 0usize;
-    let mut files: Vec<GitChangedFile> = Vec::new();
-    let mut has_unmerged = false;
+    let mut status = GitRepoStatus {
+        repo_root,
+        content_rel_prefix,
+        branch: String::from("HEAD"),
+        is_detached: false,
+        is_unborn: false,
+        upstream: None,
+        upstream_remote: None,
+        upstream_merge: None,
+        default_remote: None,
+        ahead: 0,
+        behind: 0,
+        files: Vec::new(),
+        has_unmerged: false,
+        in_merge_or_rebase,
+    };
 
-    let records: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
-    let mut idx = 0usize;
-    while idx < records.len() {
-        let rec = records[idx];
-        idx += 1;
-        if rec.is_empty() {
+    let mut records = bytes.split(|&b| b == 0).map(String::from_utf8_lossy);
+    while let Some(record) = records.next() {
+        let Some((record_type, rest)) = record.split_once(' ') else {
             continue;
-        }
-        let line = String::from_utf8_lossy(rec);
-
-        if let Some(rest) = line.strip_prefix("# ") {
-            if let Some(oid) = rest.strip_prefix("branch.oid ") {
-                if oid == "(initial)" {
-                    is_unborn = true;
-                }
-            } else if let Some(head) = rest.strip_prefix("branch.head ") {
-                if head == "(detached)" {
-                    is_detached = true;
-                }
-                branch = head.to_string();
-            } else if let Some(up) = rest.strip_prefix("branch.upstream ") {
-                upstream = Some(up.to_string());
-            } else if let Some(ab) = rest.strip_prefix("branch.ab ") {
-                let mut parts = ab.split_whitespace();
-                if let Some(a) = parts.next().and_then(|s| s.strip_prefix('+')) {
-                    ahead = a.parse().unwrap_or(0);
-                }
-                if let Some(b) = parts.next().and_then(|s| s.strip_prefix('-')) {
-                    behind = b.parse().unwrap_or(0);
-                }
-            }
-            continue;
-        }
-
-        if let Some(path) = line.strip_prefix("? ") {
-            push_file(
-                &mut files,
-                path.to_string(),
-                None,
-                GitFileKind::Untracked,
-                content_rel_prefix.as_deref(),
-            );
-            continue;
-        }
-
-        if line.starts_with("1 ") {
-            // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` (8 fixed fields before path)
-            let parts: Vec<&str> = line.splitn(9, ' ').collect();
-            if parts.len() == 9 {
+        };
+        match record_type {
+            "#" => parse_branch_header(rest, &mut status),
+            "?" => push_file(&mut status, rest, None, GitFileKind::Untracked),
+            "1" => {
+                // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+                let fields: Vec<&str> = rest.splitn(8, ' ').collect();
+                let [xy, submodule, _, _, _, _, _, path] = fields[..] else {
+                    continue;
+                };
                 // Skip uncommittable dirty-only worktree submodules (no staged change and no new
                 // submodule commit `SC..`) and `AD` entries (added to index then deleted on disk).
-                if (parts[1] == ".M" && parts[2].starts_with('S') && !parts[2].starts_with("SC"))
-                    || parts[1] == "AD"
-                {
-                    continue;
+                let dirty_only_submodule =
+                    xy == ".M" && submodule.starts_with('S') && !submodule.starts_with("SC");
+                if !dirty_only_submodule && xy != "AD" {
+                    push_file(&mut status, path, None, classify_xy(xy));
                 }
-                let kind = classify_xy(parts[1]);
-                push_file(
-                    &mut files,
-                    parts[8].to_string(),
-                    None,
-                    kind,
-                    content_rel_prefix.as_deref(),
-                );
             }
-            continue;
-        }
-
-        if line.starts_with("2 ") {
-            // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>`
-            let parts: Vec<&str> = line.splitn(10, ' ').collect();
-            let orig_path = if idx < records.len() && !records[idx].is_empty() {
-                let s = String::from_utf8_lossy(records[idx]).into_owned();
-                idx += 1;
-                Some(s)
-            } else {
-                None
-            };
-            if parts.len() == 10 {
+            "2" => {
+                // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>`
+                let orig_path = records.next().filter(|orig| !orig.is_empty());
+                let fields: Vec<&str> = rest.splitn(9, ' ').collect();
+                let [_, _, _, _, _, _, _, score, path] = fields[..] else {
+                    continue;
+                };
                 // Copies (`C<score>`) must NOT include `orig_path` when committing, otherwise
                 // unchecked modifications to the copy source would be committed too.
-                if parts[8].starts_with('C') {
-                    push_file(
-                        &mut files,
-                        parts[9].to_string(),
-                        None,
-                        GitFileKind::Added,
-                        content_rel_prefix.as_deref(),
-                    );
+                if score.starts_with('C') {
+                    push_file(&mut status, path, None, GitFileKind::Added);
                 } else {
-                    push_file(
-                        &mut files,
-                        parts[9].to_string(),
-                        orig_path,
-                        GitFileKind::Renamed,
-                        content_rel_prefix.as_deref(),
-                    );
+                    let orig_path = orig_path.map(|orig| orig.into_owned());
+                    push_file(&mut status, path, orig_path, GitFileKind::Renamed);
                 }
             }
-            continue;
-        }
-
-        if line.starts_with("u ") {
-            // `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>` (10 fixed fields before path)
-            let parts: Vec<&str> = line.splitn(11, ' ').collect();
-            if parts.len() == 11 {
-                has_unmerged = true;
-                push_file(
-                    &mut files,
-                    parts[10].to_string(),
-                    None,
-                    GitFileKind::Unmerged,
-                    content_rel_prefix.as_deref(),
-                );
+            "u" => {
+                // `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+                if let Some(path) = rest.splitn(10, ' ').nth(9) {
+                    status.has_unmerged = true;
+                    push_file(&mut status, path, None, GitFileKind::Unmerged);
+                }
             }
+            _ => {}
         }
     }
 
     // Show content files first so publishing posts is always at the top of the list.
-    files.sort_by(|a, b| {
+    status.files.sort_by(|a, b| {
         b.is_content
             .cmp(&a.is_content)
             .then_with(|| a.is_galley_internal.cmp(&b.is_galley_internal))
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    GitRepoStatus {
-        repo_root,
-        content_rel_prefix,
-        branch,
-        is_detached,
-        is_unborn,
-        upstream,
-        upstream_remote: None,
-        upstream_merge: None,
-        default_remote: None,
-        ahead,
-        behind,
-        files,
-        has_unmerged,
-        in_merge_or_rebase,
+    status
+}
+
+fn parse_branch_header(header: &str, status: &mut GitRepoStatus) {
+    match header.split_once(' ') {
+        Some(("branch.oid", oid)) => status.is_unborn |= oid == "(initial)",
+        Some(("branch.head", head)) => {
+            status.is_detached |= head == "(detached)";
+            status.branch = head.to_string();
+        }
+        Some(("branch.upstream", upstream)) => status.upstream = Some(upstream.to_string()),
+        Some(("branch.ab", ahead_behind)) => {
+            let mut parts = ahead_behind.split_whitespace();
+            if let Some(ahead) = parts.next().and_then(|s| s.strip_prefix('+')) {
+                status.ahead = ahead.parse().unwrap_or(0);
+            }
+            if let Some(behind) = parts.next().and_then(|s| s.strip_prefix('-')) {
+                status.behind = behind.parse().unwrap_or(0);
+            }
+        }
+        _ => {}
     }
 }
 
 fn push_file(
-    files: &mut Vec<GitChangedFile>,
-    path: String,
+    status: &mut GitRepoStatus,
+    path: &str,
     orig_path: Option<String>,
     kind: GitFileKind,
-    content_rel_prefix: Option<&str>,
 ) {
-    let is_galley_internal = is_galley_internal_path(&path);
-    let is_content = !is_galley_internal && is_under_prefix(&path, content_rel_prefix);
-    let selected = is_content && kind != GitFileKind::Unmerged;
-    files.push(GitChangedFile {
-        path,
+    let is_galley_internal = is_galley_internal_path(path);
+    let is_content =
+        !is_galley_internal && is_under_prefix(path, status.content_rel_prefix.as_deref());
+    status.files.push(GitChangedFile {
+        path: path.to_string(),
         orig_path,
         kind,
         is_content,
         is_galley_internal,
-        selected,
+        selected: is_content && kind != GitFileKind::Unmerged,
     });
 }
 
 fn classify_xy(xy: &str) -> GitFileKind {
-    let bytes = xy.as_bytes();
-    let x = bytes.first().copied().unwrap_or(b'.');
-    let y = bytes.get(1).copied().unwrap_or(b'.');
-    if x == b'D' || y == b'D' {
+    let has = |status: u8| xy.bytes().take(2).any(|b| b == status);
+    if has(b'D') {
         GitFileKind::Deleted
-    } else if x == b'A' || y == b'A' {
+    } else if has(b'A') {
         GitFileKind::Added
-    } else if x == b'R' || y == b'R' {
+    } else if has(b'R') {
         GitFileKind::Renamed
     } else {
         GitFileKind::Modified
     }
 }
 
-async fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String> {
-    let out = run_git_bytes(cwd, args, timeout).await?;
+fn non_empty_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|l| !l.is_empty())
+}
+
+/// Run a local (non-network) git command and return its stdout as text.
+async fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
+    let out = exec_git(cwd, args, GIT_LOCAL_TIMEOUT, false).await?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-async fn run_git_bytes(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
-    run_git_bytes_opts(cwd, args, timeout, false).await
+/// Look up a git config value (`None` when unset, blank, or unreadable).
+async fn git_config(repo_root: &Path, key: &str) -> Option<String> {
+    let out = run_git(repo_root, &["config", "--get", key]).await.ok()?;
+    Some(out.trim().to_string()).filter(|value| !value.is_empty())
 }
 
-async fn run_git_bytes_opts(
+async fn exec_git(
     cwd: &Path,
     args: &[&str],
     timeout: Duration,
@@ -658,15 +551,12 @@ async fn run_git_bytes_opts(
     };
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if !stderr.trim().is_empty() {
-            summarize_git_error(&stderr)
-        } else if !stdout.trim().is_empty() {
-            summarize_git_error(&stdout)
-        } else {
-            format!("git exited with status {}", output.status)
-        };
+        let detail = [&output.stderr, &output.stdout]
+            .into_iter()
+            .map(|stream| String::from_utf8_lossy(stream))
+            .find(|text| !text.trim().is_empty())
+            .map(|text| summarize_git_error(&text))
+            .unwrap_or_else(|| format!("git exited with status {}", output.status));
         bail!("{detail}");
     }
 
@@ -676,8 +566,7 @@ async fn run_git_bytes_opts(
 /// Extract a concise, single-line summary from multiline git stderr/stdout (stripping control chars).
 pub fn summarize_git_error(raw: &str) -> String {
     let lines: Vec<String> = raw
-        .replace('\r', "\n")
-        .lines()
+        .split(['\r', '\n'])
         .map(strip_control_and_ansi)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -686,46 +575,35 @@ pub fn summarize_git_error(raw: &str) -> String {
         return "git command failed".to_string();
     }
 
-    let prioritized: Vec<&str> = lines
-        .iter()
-        .map(String::as_str)
-        .filter(|l| {
-            l.starts_with("fatal:")
-                || l.starts_with("error:")
-                || l.contains("! [rejected]")
-                || l.contains("! [remote rejected]")
-                || l.contains("Permission denied")
-                || l.contains("Host key verification failed")
-        })
-        .take(2)
-        .collect();
-
-    if !prioritized.is_empty() {
-        prioritized.join(" | ")
-    } else {
-        lines.into_iter().take(2).collect::<Vec<_>>().join(" | ")
+    let is_priority = |line: &&String| {
+        line.starts_with("fatal:")
+            || line.starts_with("error:")
+            || line.contains("! [rejected]")
+            || line.contains("! [remote rejected]")
+            || line.contains("Permission denied")
+            || line.contains("Host key verification failed")
+    };
+    let mut summary: Vec<String> = lines.iter().filter(is_priority).take(2).cloned().collect();
+    if summary.is_empty() {
+        summary = lines.into_iter().take(2).collect();
     }
+    summary.join(" | ")
 }
 
 fn strip_control_and_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                let _ = chars.next();
-                for ch in chars.by_ref() {
-                    if ('@'..='~').contains(&ch) {
-                        break;
-                    }
+        match c {
+            '\x1b' => {
+                // Skip a whole CSI sequence up to its final byte
+                if chars.next_if_eq(&'[').is_some() {
+                    chars.by_ref().find(|ch| ('@'..='~').contains(ch));
                 }
             }
-            continue;
-        }
-        if c == '\t' {
-            out.push(' ');
-        } else if !c.is_control() {
-            out.push(c);
+            '\t' => out.push(' '),
+            _ if !c.is_control() => out.push(c),
+            _ => {}
         }
     }
     out

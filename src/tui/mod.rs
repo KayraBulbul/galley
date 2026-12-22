@@ -91,11 +91,12 @@ impl Drop for EditorRestoreGuard {
     }
 }
 
-pub async fn run(project: LoadedProject) -> Result<()> {
+pub async fn run(project: LoadedProject, session_auto_approve: bool) -> Result<()> {
     let (preview_tx, mut preview_rx) = mpsc::unbounded_channel();
     let (harness_tx, mut harness_rx) = mpsc::unbounded_channel();
     let (git_tx, mut git_rx) = mpsc::unbounded_channel();
-    let mut app = App::new(project, preview_tx, harness_tx, git_tx)?;
+    let mut app =
+        App::new_with_session_auto(project, session_auto_approve, preview_tx, harness_tx, git_tx)?;
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

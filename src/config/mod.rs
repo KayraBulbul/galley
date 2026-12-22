@@ -35,13 +35,10 @@ pub struct SiteConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct FrontmatterConfig {
-    #[serde(default)]
     pub format: FrontmatterFormat,
-    #[serde(default)]
     pub quote_strings: QuoteMode,
-    #[serde(default = "default_fields")]
     pub fields: Vec<FieldSpec>,
 }
 
@@ -106,39 +103,35 @@ pub enum ListStyle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct TemplateConfig {
-    #[serde(default = "default_template_body")]
     pub body: String,
 }
 
 impl Default for TemplateConfig {
     fn default() -> Self {
         Self {
-            body: default_template_body(),
+            body: "## {title}\n\n## What I changed\n\n\n## What I learned\n\n\n## Next steps\n\n"
+                .to_string(),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct PreviewConfig {
-    #[serde(default = "default_preview_command")]
     pub command: String,
-    #[serde(default = "default_preview_url")]
     pub url: String,
-    #[serde(default = "default_port")]
     pub default_port: u16,
-    #[serde(default)]
     pub port_regex: Option<String>,
 }
 
 impl Default for PreviewConfig {
     fn default() -> Self {
         Self {
-            command: default_preview_command(),
-            url: default_preview_url(),
-            default_port: default_port(),
+            command: "npm run dev".to_string(),
+            url: "http://localhost:{port}/posts/{slug}".to_string(),
+            default_port: 5173,
             port_regex: None,
         }
     }
@@ -164,20 +157,20 @@ impl ProviderProtocol {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct ProviderOverride {
-    #[serde(default)]
     pub protocol: Option<ProviderProtocol>,
-    #[serde(default)]
     pub command: Option<String>,
-    #[serde(default)]
     pub args: Option<Vec<String>>,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub auth_method: Option<String>,
-    #[serde(default)]
     pub auto_approve: Option<bool>,
+}
+
+impl ProviderOverride {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,33 +208,26 @@ pub enum ModelUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct AiConfig {
-    #[serde(default = "default_harness")]
     pub harness: String,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub command: Option<String>,
-    #[serde(default)]
     pub args: Option<Vec<String>>,
     /// Preferred ACP auth method ID (if omitted or unavailable, galley uses the first method offered by the agent).
-    #[serde(default)]
     pub auth_method: Option<String>,
     /// When true, automatically approves ALL agent permission requests (including edits and shell commands).
-    #[serde(default)]
     pub auto_approve: bool,
-    #[serde(default)]
     pub system_prompt: Option<String>,
     /// Optional per-provider overrides keyed by provider ID (e.g. `[ai.providers.claude]`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderOverride>,
 }
 
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            harness: default_harness(),
+            harness: "agy".to_string(),
             model: None,
             command: None,
             args: None,
@@ -262,73 +248,41 @@ impl AiConfig {
     /// Resolve a specific provider ID (built-in or custom) merging defaults, top-level config, and per-provider overrides.
     pub fn resolve_provider(&self, id: &str) -> ResolvedProvider {
         let canonical_id = canonical_provider_id(id);
-        let matched_override = self.find_provider_override(&canonical_id);
-        let is_active = canonical_provider_id(&self.harness) == canonical_id;
-        let custom_display = matched_override
-            .map(|(k, _)| k.to_string())
-            .or_else(|| {
-                if is_active && !self.harness.trim().is_empty() {
-                    Some(self.harness.trim().to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| {
-                let trimmed = id.trim();
-                if trimmed.is_empty() {
-                    canonical_id.clone()
-                } else {
-                    trimmed.to_string()
-                }
-            });
+        let ov = self.find_provider_override(&canonical_id).map(|(_, ov)| ov);
+        // Top-level command/args/model settings only apply to the active provider.
+        let active = (canonical_provider_id(&self.harness) == canonical_id).then_some(self);
 
-        let (display_name, default_proto, default_bin, default_args) = match canonical_id.as_str() {
-            "agy" => (
-                "Antigravity (agy)".to_string(),
-                ProviderProtocol::Acp,
-                "agy".to_string(),
-                vec!["acp".to_string(), "--stdio".to_string()],
-            ),
-            "claude" => (
-                "Claude Code".to_string(),
-                ProviderProtocol::ClaudeStreamJson,
-                "claude".to_string(),
-                Vec::new(),
-            ),
-            "codex" => (
-                "Codex".to_string(),
-                ProviderProtocol::CodexJsonl,
-                "codex".to_string(),
-                Vec::new(),
-            ),
-            "opencode" => (
-                "OpenCode".to_string(),
-                ProviderProtocol::Acp,
-                "opencode".to_string(),
-                vec!["acp".to_string()],
-            ),
-            _ => (
-                custom_display.clone(),
-                ProviderProtocol::Acp,
-                custom_display,
-                vec!["acp".to_string()],
-            ),
+        let builtin = |name: &str, protocol, args: &'static [&'static str]| {
+            (name.to_string(), protocol, canonical_id.clone(), args)
         };
+        let (display_name, default_protocol, default_command, default_args) =
+            match canonical_id.as_str() {
+                "agy" => builtin(
+                    "Antigravity (agy)",
+                    ProviderProtocol::Acp,
+                    &["acp", "--stdio"],
+                ),
+                "claude" => builtin("Claude Code", ProviderProtocol::ClaudeStreamJson, &[]),
+                "codex" => builtin("Codex", ProviderProtocol::CodexJsonl, &[]),
+                "opencode" => builtin("OpenCode", ProviderProtocol::Acp, &["acp"]),
+                _ => {
+                    let name = self.preferred_provider_key(id, &canonical_id);
+                    (name.clone(), ProviderProtocol::Acp, name, &["acp"][..])
+                }
+            };
 
-        let ov = matched_override.map(|(_, v)| v);
-
-        let protocol = ov.and_then(|o| o.protocol).unwrap_or(default_proto);
+        let protocol = ov.and_then(|o| o.protocol).unwrap_or(default_protocol);
         let command = ov
             .and_then(|o| o.command.clone())
-            .or_else(|| if is_active { self.command.clone() } else { None })
-            .unwrap_or(default_bin);
+            .or_else(|| active.and_then(|a| a.command.clone()))
+            .unwrap_or(default_command);
         let args = ov
             .and_then(|o| o.args.clone())
-            .or_else(|| if is_active { self.args.clone() } else { None })
-            .unwrap_or(default_args);
+            .or_else(|| active.and_then(|a| a.args.clone()))
+            .unwrap_or_else(|| default_args.iter().map(|arg| arg.to_string()).collect());
         let model = ov
             .and_then(|o| o.model.clone())
-            .or_else(|| if is_active { self.model.clone() } else { None })
+            .or_else(|| active.and_then(|a| a.model.clone()))
             .filter(|m| !m.trim().is_empty());
         let auth_method = ov
             .and_then(|o| o.auth_method.clone())
@@ -351,45 +305,39 @@ impl AiConfig {
         }
     }
 
-    fn find_provider_override(&self, canonical_id: &str) -> Option<(&str, &ProviderOverride)> {
-        if let Some((k, v)) = self.providers.get_key_value(canonical_id) {
-            return Some((k.as_str(), v));
-        }
-        self.providers
-            .iter()
-            .find(|(k, _)| canonical_provider_id(k) == canonical_id)
-            .map(|(k, v)| (k.as_str(), v))
+    /// Find a provider's override entry, whether it is keyed by canonical ID, alias, or other casing.
+    fn find_provider_override(&self, canonical_id: &str) -> Option<(&String, &ProviderOverride)> {
+        self.providers.get_key_value(canonical_id).or_else(|| {
+            self.providers
+                .iter()
+                .find(|(key, _)| canonical_provider_id(key) == canonical_id)
+        })
     }
 
-    fn existing_provider_key(&self, canonical_id: &str) -> Option<String> {
-        if self.providers.contains_key(canonical_id) {
-            return Some(canonical_id.to_string());
+    /// The `providers` key to use for a provider: an existing entry's key, else the canonical ID for
+    /// built-ins, else a custom provider's name in the casing the user wrote it.
+    fn preferred_provider_key(&self, raw_id: &str, canonical_id: &str) -> String {
+        if let Some((existing, _)) = self.find_provider_override(canonical_id) {
+            existing.clone()
+        } else if BUILTIN_PROVIDERS.contains(&canonical_id) {
+            canonical_id.to_string()
+        } else if canonical_provider_id(&self.harness) == canonical_id {
+            self.harness.trim().to_string()
+        } else {
+            raw_id.trim().to_string()
         }
-        self.providers
-            .keys()
-            .find(|k| canonical_provider_id(k) == canonical_id)
-            .cloned()
     }
 
     /// List all selectable providers (built-ins in order, plus any custom configured providers).
     pub fn list_providers(&self) -> Vec<ResolvedProvider> {
-        let mut entries: Vec<(String, String)> = BUILTIN_PROVIDERS
+        let mut seen = BTreeSet::new();
+        BUILTIN_PROVIDERS
             .iter()
-            .map(|s| ((*s).to_string(), (*s).to_string()))
-            .collect();
-        for key in self.providers.keys() {
-            let canon = canonical_provider_id(key);
-            if !entries.iter().any(|(c, _)| c == &canon) {
-                entries.push((canon, key.clone()));
-            }
-        }
-        let active_canon = canonical_provider_id(&self.harness);
-        if !entries.iter().any(|(c, _)| c == &active_canon) {
-            entries.push((active_canon, self.harness.trim().to_string()));
-        }
-        entries
-            .into_iter()
-            .map(|(_, id)| self.resolve_provider(&id))
+            .copied()
+            .chain(self.providers.keys().map(String::as_str))
+            .chain([self.harness.as_str()])
+            .filter(|id| seen.insert(canonical_provider_id(id)))
+            .map(|id| self.resolve_provider(id))
             .collect()
     }
 
@@ -403,47 +351,54 @@ impl AiConfig {
             // Migrate any top-level command/args/model onto the previous provider so switching away
             // neither loses the old provider's settings nor leaks them to the new provider.
             if self.command.is_some() || self.args.is_some() || self.model.is_some() {
-                let old_key = self
-                    .existing_provider_key(&old_canon)
-                    .unwrap_or_else(|| old_canon.clone());
+                let old_key = self.preferred_provider_key(&self.harness, &old_canon);
                 let entry = self.providers.entry(old_key).or_default();
-                if entry.command.is_none() {
-                    entry.command = self.command.take();
-                } else {
-                    self.command = None;
-                }
-                if entry.args.is_none() {
-                    entry.args = self.args.take();
-                } else {
-                    self.args = None;
-                }
-                if entry.model.is_none() {
-                    entry.model = self.model.take();
-                } else {
-                    self.model = None;
-                }
+                // `.or(..)` is eager, so the top-level value is cleared even when the override wins.
+                entry.command = entry.command.take().or(self.command.take());
+                entry.args = entry.args.take().or(self.args.take());
+                entry.model = entry.model.take().or(self.model.take());
             }
-            self.harness = new_canon.clone();
+            self.harness = self.preferred_provider_key(id, &new_canon);
         }
 
-        match model_update {
-            ModelUpdate::Keep => {}
-            ModelUpdate::Set(raw) => {
-                let normalized = raw
-                    .map(|m| m.trim().to_string())
-                    .filter(|m| !m.is_empty());
-                self.model = None;
-                if let Some(m) = normalized {
-                    let target_key = self
-                        .existing_provider_key(&new_canon)
-                        .unwrap_or_else(|| new_canon.clone());
-                    self.providers.entry(target_key).or_default().model = Some(m);
-                } else if let Some(target_key) = self.existing_provider_key(&new_canon)
-                    && let Some(ov) = self.providers.get_mut(&target_key)
-                {
-                    ov.model = None;
+        if let ModelUpdate::Set(raw) = model_update {
+            self.model = None;
+            let key = self.preferred_provider_key(id, &new_canon);
+            let normalized = raw.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+            if normalized.is_some() {
+                self.providers.entry(key).or_default().model = normalized;
+            } else if let Some(ov) = self.providers.get_mut(&key) {
+                ov.model = None;
+                if ov.is_empty() {
+                    self.providers.remove(&key);
                 }
             }
+        }
+    }
+
+    /// Set the effective `auto_approve` mode for a specific provider.
+    /// Does nothing when the effective value is already `enabled` (preserving explicit
+    /// `auto_approve = false` overrides), and preserves original provider key casing.
+    pub fn set_provider_auto_approve(&mut self, id: &str, enabled: bool) {
+        let canon = canonical_provider_id(id);
+        let current = self
+            .find_provider_override(&canon)
+            .and_then(|(_, ov)| ov.auto_approve)
+            .unwrap_or(self.auto_approve);
+        if current == enabled {
+            return;
+        }
+        let key = self.preferred_provider_key(id, &canon);
+        self.providers.entry(key).or_default().auto_approve = Some(enabled);
+    }
+
+    /// Set `auto_approve` for all providers (used for session-only CLI `--auto`), clearing
+    /// per-provider overrides in memory so every provider inherits the new setting while
+    /// preserving custom provider keys in the picker list.
+    pub fn set_all_auto_approve(&mut self, enabled: bool) {
+        self.auto_approve = enabled;
+        for ov in self.providers.values_mut() {
+            ov.auto_approve = None;
         }
     }
 }
@@ -454,34 +409,22 @@ pub fn is_command_on_path(bin: &str) -> bool {
     if p.components().count() > 1 {
         return is_executable_file(p);
     }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if is_executable_file(&candidate) {
-            return true;
-        }
-    }
-    false
+    std::env::var_os("PATH").is_some_and(|path_var| {
+        std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(bin)))
+    })
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    fs::metadata(path).is_ok_and(|meta| {
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = true;
+        meta.is_file() && executable
+    })
 }
 
 fn default_extension() -> String {
@@ -496,56 +439,19 @@ fn default_true() -> bool {
     true
 }
 
-fn default_preview_command() -> String {
-    "npm run dev".to_string()
-}
-
-fn default_preview_url() -> String {
-    "http://localhost:{port}/posts/{slug}".to_string()
-}
-
-fn default_port() -> u16 {
-    5173
-}
-
-fn default_harness() -> String {
-    "agy".to_string()
-}
-
-fn default_template_body() -> String {
-    "## {title}\n\n## What I changed\n\n\n## What I learned\n\n\n## Next steps\n\n".to_string()
-}
-
 fn default_fields() -> Vec<FieldSpec> {
+    let field = |name: &str, kind, required, default: Option<&str>| FieldSpec {
+        name: name.to_string(),
+        kind,
+        required,
+        default: default.map(str::to_string),
+        style: ListStyle::Csv,
+    };
     vec![
-        FieldSpec {
-            name: "title".to_string(),
-            kind: FieldKind::String,
-            required: true,
-            default: None,
-            style: ListStyle::Csv,
-        },
-        FieldSpec {
-            name: "date".to_string(),
-            kind: FieldKind::Date,
-            required: true,
-            default: Some("today".to_string()),
-            style: ListStyle::Csv,
-        },
-        FieldSpec {
-            name: "description".to_string(),
-            kind: FieldKind::String,
-            required: false,
-            default: None,
-            style: ListStyle::Csv,
-        },
-        FieldSpec {
-            name: "tags".to_string(),
-            kind: FieldKind::List,
-            required: false,
-            default: None,
-            style: ListStyle::Csv,
-        },
+        field("title", FieldKind::String, true, None),
+        field("date", FieldKind::Date, true, Some("today")),
+        field("description", FieldKind::String, false, None),
+        field("tags", FieldKind::List, false, None),
     ]
 }
 
@@ -573,16 +479,11 @@ impl LoadedProject {
 
 /// Walk up from `start_dir` looking for `galley.toml`.
 pub fn find_config(start_dir: &Path) -> Option<PathBuf> {
-    let mut current = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
-    loop {
-        let candidate = current.join(CONFIG_FILENAME);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        if !current.pop() {
-            return None;
-        }
-    }
+    let start = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    start
+        .ancestors()
+        .map(|dir| dir.join(CONFIG_FILENAME))
+        .find(|candidate| candidate.is_file())
 }
 
 pub fn load_project(start_dir: &Path) -> Result<LoadedProject> {
@@ -625,18 +526,13 @@ pub fn validate_config(config: &GalleyConfig) -> Result<()> {
     }
     let mut seen = BTreeSet::new();
     for field in &config.frontmatter.fields {
-        let name = field.name.as_str();
-        if name.trim().is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if !is_field_name(&field.name) {
             bail!(
                 "frontmatter field name '{}' must contain only ASCII letters, digits, '_' or '-'",
                 field.name
             );
         }
-        if !seen.insert(name) {
+        if !seen.insert(&field.name) {
             bail!("duplicate frontmatter field: {}", field.name);
         }
     }
@@ -650,6 +546,13 @@ pub fn validate_config(config: &GalleyConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn is_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Inspect a site repository and synthesize a sensible `galley.toml`.
@@ -674,39 +577,31 @@ pub fn detect_config(root: &Path) -> GalleyConfig {
         "content",
     ];
 
-    let content_dir = content_candidates
-        .iter()
-        .find(|&&rel| {
-            let p = canonical.join(rel);
-            p.is_dir() && (rel != "content" || has_markdown_samples(&p))
-        })
-        .copied()
-        .unwrap_or("src/content/posts")
-        .to_string();
-
-    let (format, quote_strings, extension, fields) = infer_frontmatter(&canonical.join(&content_dir));
-    let (preview_command, default_port, url) = infer_preview(&canonical, &content_dir);
+    // Sample posts once here and reuse them below for frontmatter and extension inference.
+    let (content_dir, samples) = content_candidates
+        .into_iter()
+        .map(|rel| (rel, canonical.join(rel)))
+        .filter(|(_, path)| path.is_dir())
+        .map(|(rel, path)| (rel, collect_sample_files(&path)))
+        .find(|(rel, samples)| *rel != "content" || !samples.is_empty())
+        .unwrap_or(("src/content/posts", Vec::new()));
+    let extension = samples
+        .first()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .unwrap_or("md");
 
     GalleyConfig {
         site: SiteConfig {
             name: site_name,
-            content_dir,
-            extension,
-            sort_by: "date".to_string(),
+            content_dir: content_dir.to_string(),
+            extension: extension.to_string(),
+            sort_by: default_sort_by(),
             sort_desc: true,
         },
-        frontmatter: FrontmatterConfig {
-            format,
-            quote_strings,
-            fields,
-        },
+        frontmatter: infer_frontmatter(&samples),
         template: TemplateConfig::default(),
-        preview: PreviewConfig {
-            command: preview_command,
-            url,
-            default_port,
-            port_regex: None,
-        },
+        preview: infer_preview(&canonical, content_dir),
         ai: AiConfig::default(),
     }
 }
@@ -715,8 +610,7 @@ pub fn write_config(path: &Path, config: &GalleyConfig) -> Result<()> {
     let toml_body = toml::to_string_pretty(config).context("Failed to serialize galley.toml")?;
     let content = format!("# Galley configuration\n\n{toml_body}");
     crate::content::write_file_atomic(path, &content)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(())
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
 /// Surgically update only the `[ai]` provider/model settings in an existing `galley.toml`,
@@ -728,79 +622,60 @@ pub fn patch_ai_config_in_toml(path: &Path, ai: &AiConfig) -> Result<()> {
         .parse::<toml_edit::DocumentMut>()
         .with_context(|| format!("Failed to parse {} for patching", path.display()))?;
 
-    if !doc.contains_key("ai") {
-        doc["ai"] = toml_edit::table();
-    }
-    let ai_is_inline = doc["ai"].is_inline_table();
-    let ai_table = doc["ai"]
+    let ai_item = doc.entry("ai").or_insert_with(toml_edit::table);
+    let ai_is_inline = ai_item.is_inline_table();
+    let ai_table = ai_item
         .as_table_like_mut()
         .context("[ai] in galley.toml must be a table")?;
 
-    set_or_remove_str(ai_table, "harness", Some(ai.harness.as_str()));
-    set_or_remove_str(ai_table, "model", ai.model.as_deref());
-    set_or_remove_str(ai_table, "command", ai.command.as_deref());
-    set_or_remove_str_array(ai_table, "args", ai.args.as_deref());
+    set_or_remove(ai_table, "harness", Some(&ai.harness));
+    set_or_remove(ai_table, "model", ai.model.as_ref());
+    set_or_remove(ai_table, "command", ai.command.as_ref());
+    set_or_remove_array(ai_table, "args", ai.args.as_deref());
+    // `false` is the default, so only write it over a value that is already there.
+    let has_auto_approve = ai_table.get("auto_approve").is_some_and(|i| i.is_value());
+    if ai.auto_approve || has_auto_approve {
+        set_or_remove(ai_table, "auto_approve", Some(ai.auto_approve));
+    }
 
-    let has_any_override = ai.providers.values().any(|ov| !is_override_empty(ov));
+    let has_any_override = ai.providers.values().any(|ov| !ov.is_empty());
     if has_any_override || ai_table.contains_key("providers") {
-        if !ai_table.contains_key("providers") {
-            let new_item = if ai_is_inline {
-                toml_edit::Item::Value(toml_edit::Value::InlineTable(
-                    toml_edit::InlineTable::new(),
-                ))
-            } else {
-                let mut tbl = toml_edit::Table::new();
-                tbl.set_implicit(true);
-                toml_edit::Item::Table(tbl)
-            };
-            ai_table.insert("providers", new_item);
-        }
+        // An implicit `[ai.providers]` renders only its `[ai.providers.<id>]` children.
         let providers_item = ai_table
-            .get_mut("providers")
-            .context("Failed to access [ai.providers]")?;
+            .entry("providers")
+            .or_insert_with(|| new_sub_table(ai_is_inline, true));
         let providers_is_inline = providers_item.is_inline_table();
         let providers_tbl = providers_item
             .as_table_like_mut()
             .context("[ai.providers] in galley.toml must be a table")?;
 
-        for (key, ov) in &ai.providers {
-            if is_override_empty(ov) {
-                providers_tbl.remove(key);
-                continue;
-            }
-            if !providers_tbl.contains_key(key) {
-                let entry_item = if providers_is_inline {
-                    toml_edit::Item::Value(toml_edit::Value::InlineTable(
-                        toml_edit::InlineTable::new(),
-                    ))
-                } else {
-                    toml_edit::table()
-                };
-                providers_tbl.insert(key, entry_item);
-            }
+        let stale_keys: Vec<String> = providers_tbl
+            .iter()
+            .map(|(key, _)| key.to_string())
+            .filter(|key| ai.providers.get(key).is_none_or(ProviderOverride::is_empty))
+            .collect();
+        for key in stale_keys {
+            providers_tbl.remove(&key);
+        }
+
+        for (key, ov) in ai.providers.iter().filter(|(_, ov)| !ov.is_empty()) {
             let entry_tbl = providers_tbl
-                .get_mut(key)
-                .and_then(|item| item.as_table_like_mut())
+                .entry(key)
+                .or_insert_with(|| new_sub_table(providers_is_inline, false))
+                .as_table_like_mut()
                 .with_context(|| format!("[ai.providers.{key}] in galley.toml must be a table"))?;
 
-            let proto_str = ov.protocol.map(|p| match p {
+            let protocol = ov.protocol.map(|p| match p {
                 ProviderProtocol::Acp => "acp",
                 ProviderProtocol::ClaudeStreamJson => "claude_stream_json",
                 ProviderProtocol::CodexJsonl => "codex_jsonl",
             });
-            set_or_remove_str(entry_tbl, "protocol", proto_str);
-            set_or_remove_str(entry_tbl, "command", ov.command.as_deref());
-            set_or_remove_str_array(entry_tbl, "args", ov.args.as_deref());
-            set_or_remove_str(entry_tbl, "model", ov.model.as_deref());
-            set_or_remove_str(entry_tbl, "auth_method", ov.auth_method.as_deref());
-            match ov.auto_approve {
-                Some(v) => {
-                    entry_tbl.insert("auto_approve", toml_edit::value(v));
-                }
-                None => {
-                    entry_tbl.remove("auto_approve");
-                }
-            }
+            set_or_remove(entry_tbl, "protocol", protocol);
+            set_or_remove(entry_tbl, "command", ov.command.as_ref());
+            set_or_remove_array(entry_tbl, "args", ov.args.as_deref());
+            set_or_remove(entry_tbl, "model", ov.model.as_ref());
+            set_or_remove(entry_tbl, "auth_method", ov.auth_method.as_ref());
+            set_or_remove(entry_tbl, "auto_approve", ov.auto_approve);
         }
         if providers_tbl.is_empty() {
             ai_table.remove("providers");
@@ -813,73 +688,60 @@ pub fn patch_ai_config_in_toml(path: &Path, ai: &AiConfig) -> Result<()> {
         .context("Patched galley.toml failed validation; original file left untouched")?;
     validate_config(&parsed)?;
     let mut expected_ai = ai.clone();
-    expected_ai.providers.retain(|_, ov| !is_override_empty(ov));
+    expected_ai.providers.retain(|_, ov| !ov.is_empty());
     if parsed.ai != expected_ai {
-        anyhow::bail!(
+        bail!(
             "Patched galley.toml did not match intended AI settings; original file left untouched"
         );
     }
 
     crate::content::write_file_atomic(path, &rendered)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(())
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
-fn is_override_empty(ov: &ProviderOverride) -> bool {
-    ov.protocol.is_none()
-        && ov.command.is_none()
-        && ov.args.is_none()
-        && ov.model.is_none()
-        && ov.auth_method.is_none()
-        && ov.auto_approve.is_none()
+/// An empty table in the same (inline or standard) style as its parent.
+fn new_sub_table(inline: bool, implicit: bool) -> toml_edit::Item {
+    if inline {
+        return toml_edit::value(toml_edit::InlineTable::new());
+    }
+    let mut table = toml_edit::Table::new();
+    table.set_implicit(implicit);
+    toml_edit::Item::Table(table)
 }
 
-fn set_or_remove_str(table: &mut dyn toml_edit::TableLike, key: &str, value: Option<&str>) {
-    match value {
-        Some(v) => {
-            if let Some(existing) = table.get_mut(key).and_then(|i| i.as_value_mut()) {
-                let decor = existing.decor().clone();
-                let mut next = toml_edit::Value::from(v);
-                *next.decor_mut() = decor;
-                *existing = next;
-            } else {
-                table.insert(key, toml_edit::value(v));
-            }
-        }
-        None => {
-            table.remove(key);
-        }
+/// Set or remove a scalar, keeping the comments and spacing around a value that is replaced.
+fn set_or_remove(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    value: Option<impl Into<toml_edit::Value>>,
+) {
+    let Some(value) = value else {
+        table.remove(key);
+        return;
+    };
+    let mut next = value.into();
+    if let Some(existing) = table.get_mut(key).and_then(|item| item.as_value_mut()) {
+        *next.decor_mut() = existing.decor().clone();
+        *existing = next;
+    } else {
+        table.insert(key, toml_edit::value(next));
     }
 }
 
-fn set_or_remove_str_array(
-    table: &mut dyn toml_edit::TableLike,
-    key: &str,
-    values: Option<&[String]>,
-) {
-    match values {
-        Some(list) => {
-            let mut arr = toml_edit::Array::new();
-            for item in list {
-                arr.push(item.as_str());
-            }
-            table.insert(key, toml_edit::value(arr));
-        }
-        None => {
-            table.remove(key);
-        }
+fn set_or_remove_array(table: &mut dyn toml_edit::TableLike, key: &str, values: Option<&[String]>) {
+    if let Some(list) = values {
+        table.insert(key, toml_edit::value(toml_edit::Array::from_iter(list)));
+    } else {
+        table.remove(key);
     }
 }
 
 fn title_case_slug(s: &str) -> String {
     s.split(['-', '_', ' '])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
+        .filter_map(|part| {
             let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
+            let first = chars.next()?;
+            Some(format!("{}{}", first.to_uppercase(), chars.as_str()))
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -892,131 +754,88 @@ fn collect_sample_files(content_dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
 
-    let mut samples = Vec::new();
-    for p in paths {
-        if p.is_file() {
-            if matches!(
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            let is_markdown = matches!(
                 p.extension().and_then(|e| e.to_str()),
                 Some("md" | "mdx" | "markdown")
-            ) {
-                samples.push(p);
+            );
+            if is_markdown && p.is_file() {
+                return Some(p);
             }
-        } else if p.is_dir() {
+            if !p.is_dir() {
+                return None;
+            }
             // Inspect first-level page bundles (`my-post/index.md` or `index.mdx`)
-            for idx_name in ["index.md", "index.mdx"] {
-                let candidate = p.join(idx_name);
-                if candidate.is_file() {
-                    samples.push(candidate);
-                    break;
-                }
-            }
-        }
-    }
-    samples
+            ["index.md", "index.mdx"]
+                .into_iter()
+                .map(|name| p.join(name))
+                .find(|index| index.is_file())
+        })
+        .collect()
 }
 
-fn has_markdown_samples(dir: &Path) -> bool {
-    !collect_sample_files(dir).is_empty()
-}
-
-fn infer_frontmatter(
-    content_dir: &Path,
-) -> (FrontmatterFormat, QuoteMode, String, Vec<FieldSpec>) {
-    let samples = collect_sample_files(content_dir);
-    let detected_ext = samples
-        .first()
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .unwrap_or("md")
-        .to_string();
-
+/// Infer the frontmatter schema from the first sample that has any recognizable fields.
+fn infer_frontmatter(samples: &[PathBuf]) -> FrontmatterConfig {
     for path in samples {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = fs::read_to_string(path) else {
             continue;
         };
-        let normalized = raw
-            .strip_prefix('\u{feff}')
-            .unwrap_or(&raw)
-            .replace("\r\n", "\n");
-        let (format, delim) = if normalized.starts_with("+++\n") {
-            (FrontmatterFormat::Toml, "+++")
-        } else if normalized.starts_with("---\n") {
-            (FrontmatterFormat::Yaml, "---")
-        } else {
+        let mut lines = raw.strip_prefix('\u{feff}').unwrap_or(&raw).lines();
+        let (format, delim, separator) = match lines.next() {
+            Some("+++") => (FrontmatterFormat::Toml, "+++", '='),
+            Some("---") => (FrontmatterFormat::Yaml, "---", ':'),
+            _ => continue,
+        };
+        let is_yaml = format == FrontmatterFormat::Yaml;
+        let Some(end) = lines.clone().position(|l| l.trim_end() == delim) else {
             continue;
         };
-
-        let lines: Vec<&str> = normalized.lines().collect();
-        let Some(end_rel) = lines
-            .iter()
-            .skip(1)
-            .position(|l| l.trim_end() == delim)
-        else {
-            continue;
-        };
-        let fm_lines = &lines[1..end_rel + 1];
 
         let mut fields = Vec::new();
         let mut seen = BTreeSet::new();
         let mut saw_quoted_yaml = false;
         let mut saw_unquoted_colon_in_yaml = false;
 
-        for &raw_line in fm_lines {
+        for raw_line in lines.take(end) {
             // For TOML, stop once a `[table]` section begins (e.g. Zola `[taxonomies]` / `[extra]`)
-            if format == FrontmatterFormat::Toml && raw_line.trim_start().starts_with('[') {
+            if !is_yaml && raw_line.trim_start().starts_with('[') {
                 break;
             }
             // Skip indented/nested YAML lines, list items, comments, and blank lines.
-            if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
-                continue;
-            }
             let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
+            if raw_line.starts_with([' ', '\t']) || line.starts_with(['#', '-']) {
                 continue;
             }
-
-            let sep = if format == FrontmatterFormat::Toml {
-                '='
-            } else {
-                ':'
-            };
-            let Some((k, v)) = line.split_once(sep) else {
+            let Some((k, v)) = line.split_once(separator) else {
                 continue;
             };
-            let key = k.trim().trim_matches(['"', '\'']).to_string();
-            if key.is_empty()
-                || !key
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                || !seen.insert(key.clone())
-            {
+            let key = k.trim().trim_matches(['"', '\'']);
+            if !is_field_name(key) || !seen.insert(key) {
                 continue;
             }
             let val = v.trim();
+            let wrapped_in = |open, close| val.starts_with(open) && val.ends_with(close);
 
-            if format == FrontmatterFormat::Yaml && !val.is_empty() {
-                if (val.starts_with('"') && val.ends_with('"'))
-                    || (val.starts_with('\'') && val.ends_with('\''))
-                {
+            if is_yaml {
+                if wrapped_in('"', '"') || wrapped_in('\'', '\'') {
                     saw_quoted_yaml = true;
                 } else if val.contains(": ") {
                     saw_unquoted_colon_in_yaml = true;
                 }
             }
 
-            let is_block_scalar = format == FrontmatterFormat::Yaml
-                && matches!(val, ">" | "|" | ">-" | "|-" | ">+" | "|+");
-
-            let is_date_key = matches!(
-                key.as_str(),
+            let is_block_scalar = is_yaml && matches!(val, ">" | "|" | ">-" | "|-" | ">+" | "|+");
+            let is_date = matches!(
+                key,
                 "date" | "pubDate" | "pub_date" | "published_at" | "created_at" | "updated_at"
             ) || looks_like_iso_date(val.trim_matches(['"', '\'']));
+            let is_list = matches!(key, "tags" | "categories") || wrapped_in('[', ']');
 
-            let (kind, default, style) = if is_date_key {
-                (FieldKind::Date, Some("today".to_string()), ListStyle::Csv)
-            } else if is_block_scalar {
-                (FieldKind::String, None, ListStyle::Csv)
-            } else if key == "tags" || key == "categories" || (val.starts_with('[') && val.ends_with(']')) {
+            let (kind, default, style) = if is_date {
+                (FieldKind::Date, Some("today"), ListStyle::Csv)
+            } else if is_list && !is_block_scalar {
                 let style = if val.starts_with('[') || val.is_empty() {
                     ListStyle::YamlArray
                 } else {
@@ -1025,7 +844,7 @@ fn infer_frontmatter(
                 (FieldKind::List, None, style)
             } else if val == "true" || val == "false" {
                 // Default booleans to false unless explicitly configured later (avoid defaulting `draft = true`)
-                (FieldKind::Bool, Some("false".to_string()), ListStyle::Csv)
+                (FieldKind::Bool, Some("false"), ListStyle::Csv)
             } else if val.is_empty() {
                 // Unknown empty root is likely a nested YAML mapping (e.g. `author:`), skip it.
                 continue;
@@ -1034,33 +853,29 @@ fn infer_frontmatter(
             };
 
             fields.push(FieldSpec {
-                required: key == "title" || key == "date" || key == "pubDate",
-                name: key,
+                name: key.to_string(),
                 kind,
-                default,
+                required: matches!(key, "title" | "date" | "pubDate"),
+                default: default.map(str::to_string),
                 style,
             });
         }
 
         if !fields.is_empty() {
-            let quote_mode = if format == FrontmatterFormat::Yaml
-                && saw_unquoted_colon_in_yaml
-                && !saw_quoted_yaml
-            {
+            let quote_strings = if saw_unquoted_colon_in_yaml && !saw_quoted_yaml {
                 QuoteMode::Never
             } else {
                 QuoteMode::Auto
             };
-            return (format, quote_mode, detected_ext, fields);
+            return FrontmatterConfig {
+                format,
+                quote_strings,
+                fields,
+            };
         }
     }
 
-    (
-        FrontmatterFormat::Yaml,
-        QuoteMode::Auto,
-        detected_ext,
-        default_fields(),
-    )
+    FrontmatterConfig::default()
 }
 
 fn looks_like_iso_date(s: &str) -> bool {
@@ -1068,86 +883,72 @@ fn looks_like_iso_date(s: &str) -> bool {
     prefix.len() == 10 && chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok()
 }
 
-fn infer_preview(root: &Path, content_dir: &str) -> (String, u16, String) {
+fn infer_preview(root: &Path, content_dir: &str) -> PreviewConfig {
     let route_prefix = detect_route_prefix(root, content_dir);
+    let (command, default_port) = detect_dev_server(root);
+    PreviewConfig {
+        command: command.to_string(),
+        url: format!("http://localhost:{{port}}/{route_prefix}/{{slug}}"),
+        default_port,
+        port_regex: None,
+    }
+}
 
-    let pkg_path = root.join("package.json");
-    if let Ok(raw) = fs::read_to_string(&pkg_path) {
-        let pm = if root.join("bun.lock").exists() || root.join("bun.lockb").exists() {
+/// Guess the dev-server command and its default port from the site's tooling files.
+fn detect_dev_server(root: &Path) -> (&'static str, u16) {
+    let exists = |name: &str| root.join(name).exists();
+
+    if let Ok(package_json) = fs::read_to_string(root.join("package.json")) {
+        let command = if exists("bun.lock") || exists("bun.lockb") {
             "bun run dev"
-        } else if root.join("pnpm-lock.yaml").exists() {
+        } else if exists("pnpm-lock.yaml") {
             "pnpm dev"
         } else {
             "npm run dev"
         };
-
-        let port = if raw.contains("\"astro\"") {
+        let port = if package_json.contains("\"astro\"") {
             4321
-        } else if raw.contains("\"next\"") {
+        } else if package_json.contains("\"next\"") {
             3000
         } else {
             5173
         };
-
-        return (
-            pm.to_string(),
-            port,
-            format!("http://localhost:{{port}}/{route_prefix}/{{slug}}"),
-        );
+        return (command, port);
     }
 
-    if root.join("hugo.toml").exists() || root.join("hugo.yaml").exists() {
-        return (
-            "hugo server -D".to_string(),
-            1313,
-            format!("http://localhost:{{port}}/{route_prefix}/{{slug}}"),
-        );
+    if exists("hugo.toml") || exists("hugo.yaml") {
+        return ("hugo server -D", 1313);
     }
 
     // Distinguish Hugo vs Zola when `config.toml` is present
-    if let Ok(cfg_raw) = fs::read_to_string(root.join("config.toml"))
+    if let Ok(site_config) = fs::read_to_string(root.join("config.toml"))
         && root.join("content").is_dir()
     {
-        if cfg_raw.contains("base_url") {
-            return (
-                "zola serve".to_string(),
-                1111,
-                format!("http://localhost:{{port}}/{route_prefix}/{{slug}}"),
-            );
-        } else if cfg_raw.contains("baseURL") {
-            return (
-                "hugo server -D".to_string(),
-                1313,
-                format!("http://localhost:{{port}}/{route_prefix}/{{slug}}"),
-            );
+        if site_config.contains("base_url") {
+            return ("zola serve", 1111);
+        } else if site_config.contains("baseURL") {
+            return ("hugo server -D", 1313);
         }
     }
 
-    (
-        "npm run dev".to_string(),
-        5173,
-        format!("http://localhost:{{port}}/{route_prefix}/{{slug}}"),
-    )
+    ("npm run dev", 5173)
 }
 
-fn detect_route_prefix(root: &Path, content_dir: &str) -> String {
+fn detect_route_prefix(root: &Path, content_dir: &str) -> &'static str {
     for candidate in ["src/App.tsx", "src/App.jsx", "src/routes.tsx"] {
-        if let Ok(src) = fs::read_to_string(root.join(candidate)) {
-            for prefix in ["devlog", "blog", "posts", "notes", "writing"] {
-                if src.contains(&format!("/{prefix}/:slug")) {
-                    return prefix.to_string();
-                }
-            }
+        if let Ok(src) = fs::read_to_string(root.join(candidate))
+            && let Some(prefix) = ["devlog", "blog", "posts", "notes", "writing"]
+                .into_iter()
+                .find(|prefix| src.contains(&format!("/{prefix}/:slug")))
+        {
+            return prefix;
         }
     }
 
-    if content_dir.contains("devlog") {
-        "devlog".to_string()
-    } else if content_dir.contains("blog") {
-        "blog".to_string()
-    } else {
-        "posts".to_string()
-    }
+    ["devlog", "blog"]
+        .into_iter()
+        .find(|prefix| content_dir.contains(prefix))
+        .unwrap_or("posts")
 }
 
 #[cfg(test)]
@@ -1399,6 +1200,144 @@ system_prompt = "Keep it crisp."
         let reloaded: GalleyConfig = toml::from_str(&updated).unwrap();
         assert_eq!(reloaded.ai.active_provider().id, "claude");
         assert_eq!(reloaded.ai.active_provider().model.as_deref(), Some("sonnet"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_approve_helpers_and_toml_patching_preserve_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "galley-auto-approve-patch-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("galley.toml");
+        let original = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "agy"
+# Keep this warning comment!
+auto_approve = false
+
+[ai.providers.codex]
+# Keep codex sandboxed!
+auto_approve = false
+"#;
+        fs::write(&path, original).unwrap();
+        let mut cfg: GalleyConfig = toml::from_str(original).unwrap();
+
+        // M3: saving codex with unchanged auto_approve = false preserves explicit override & comment
+        cfg.ai.set_provider_auto_approve("codex", false);
+        patch_ai_config_in_toml(&path, &cfg.ai).unwrap();
+        let after_codex = fs::read_to_string(&path).unwrap();
+        assert!(after_codex.contains("# Keep codex sandboxed!"));
+        assert!(after_codex.contains("[ai.providers.codex]"));
+        let reloaded_codex: GalleyConfig = toml::from_str(&after_codex).unwrap();
+        assert_eq!(
+            reloaded_codex.ai.providers.get("codex").and_then(|o| o.auto_approve),
+            Some(false)
+        );
+
+        // Enable per-provider auto_approve for agy without disturbing codex
+        cfg.ai.set_provider_auto_approve("agy", true);
+        assert!(cfg.ai.active_provider().auto_approve);
+        assert!(!cfg.ai.resolve_provider("codex").auto_approve);
+        patch_ai_config_in_toml(&path, &cfg.ai).unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# Keep this warning comment!"));
+        assert!(updated.contains("# Keep codex sandboxed!"));
+        let reloaded: GalleyConfig = toml::from_str(&updated).unwrap();
+        assert!(reloaded.ai.active_provider().auto_approve);
+        assert_eq!(
+            reloaded.ai.providers.get("codex").and_then(|o| o.auto_approve),
+            Some(false)
+        );
+
+        // Global set_all_auto_approve(true) enables all providers in memory
+        let mut session_ai = reloaded.ai.clone();
+        session_ai.set_all_auto_approve(true);
+        assert!(session_ai.resolve_provider("agy").auto_approve);
+        assert!(session_ai.resolve_provider("claude").auto_approve);
+        assert!(session_ai.resolve_provider("codex").auto_approve);
+
+        // M5: custom uppercase provider preserves original binary casing across toggles & save
+        let path_upper = dir.join("upper.toml");
+        let upper_toml = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "My-Agent"
+"#;
+        fs::write(&path_upper, upper_toml).unwrap();
+        let mut upper_cfg: GalleyConfig = toml::from_str(upper_toml).unwrap();
+        upper_cfg.ai.set_provider_auto_approve("My-Agent", true);
+        assert_eq!(upper_cfg.ai.active_provider().command, "My-Agent");
+        assert!(upper_cfg.ai.active_provider().auto_approve);
+        upper_cfg.ai.set_provider_auto_approve("My-Agent", false);
+        assert_eq!(upper_cfg.ai.active_provider().command, "My-Agent");
+        assert!(!upper_cfg.ai.active_provider().auto_approve);
+        patch_ai_config_in_toml(&path_upper, &upper_cfg.ai).unwrap();
+        let upper_reloaded: GalleyConfig =
+            toml::from_str(&fs::read_to_string(&path_upper).unwrap()).unwrap();
+        assert_eq!(upper_reloaded.ai.active_provider().command, "My-Agent");
+
+        // Inline table + alias (`claude-code`) updates cleanly in place
+        let path_alias = dir.join("alias.toml");
+        let alias_toml = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "claude"
+providers = { claude-code = { model = "opus" } }
+"#;
+        fs::write(&path_alias, alias_toml).unwrap();
+        let mut alias_cfg: GalleyConfig = toml::from_str(alias_toml).unwrap();
+        alias_cfg.ai.set_provider_auto_approve("claude", true);
+        patch_ai_config_in_toml(&path_alias, &alias_cfg.ai).unwrap();
+        let alias_reloaded: GalleyConfig =
+            toml::from_str(&fs::read_to_string(&path_alias).unwrap()).unwrap();
+        assert!(alias_reloaded.ai.active_provider().auto_approve);
+        assert_eq!(alias_reloaded.ai.active_provider().model.as_deref(), Some("opus"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 

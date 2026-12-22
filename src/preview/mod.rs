@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use regex::Regex;
-use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
@@ -31,14 +32,16 @@ pub enum PreviewEvent {
     PortDetected(u64, u16),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PreviewStatus {
+    #[default]
     Stopped,
     Starting,
     Running { port: u16 },
     Failed(String),
 }
 
+#[derive(Default)]
 pub struct PreviewServer {
     child: Option<Child>,
     /// Retained while any group member is alive so surviving grandchildren are still killed.
@@ -52,14 +55,7 @@ pub struct PreviewServer {
 
 impl PreviewServer {
     pub fn new() -> Self {
-        Self {
-            child: None,
-            pgid: None,
-            draining_pgids: Arc::new(Mutex::new(Vec::new())),
-            generation: 0,
-            status: PreviewStatus::Stopped,
-            logs: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn is_active(&self) -> bool {
@@ -95,10 +91,12 @@ impl PreviewServer {
         self.generation = self.generation.wrapping_add(1);
         let gen_id = self.generation;
 
-        let port_regex = match &cfg.port_regex {
-            Some(custom) => Some(Regex::new(custom).context("Invalid preview.port_regex")?),
-            None => None,
-        };
+        let port_regex = cfg
+            .port_regex
+            .as_deref()
+            .map(Regex::new)
+            .transpose()
+            .context("Invalid preview.port_regex")?;
 
         let mut cmd = build_shell_command(&cfg.command);
         cmd.current_dir(&cwd)
@@ -110,32 +108,24 @@ impl PreviewServer {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                self.status = PreviewStatus::Failed(err.to_string());
-                return Err(err).with_context(|| {
-                    format!("Failed to launch preview command '{}'", cfg.command)
-                });
-            }
-        };
+        let mut child = cmd
+            .spawn()
+            .inspect_err(|err| self.status = PreviewStatus::Failed(err.to_string()))
+            .with_context(|| format!("Failed to launch preview command '{}'", cfg.command))?;
 
         self.status = PreviewStatus::Starting;
         self.pgid = child.id();
-        let port_found = Arc::new(AtomicBool::new(false));
-
+        let relay = LogRelay {
+            gen_id,
+            tx,
+            port_regex,
+            port_found: Arc::default(),
+        };
         if let Some(stdout) = child.stdout.take() {
-            spawn_chunked_reader(
-                stdout,
-                gen_id,
-                tx.clone(),
-                port_regex.clone(),
-                Arc::clone(&port_found),
-            );
+            tokio::spawn(relay.clone().run(stdout));
         }
-
         if let Some(stderr) = child.stderr.take() {
-            spawn_chunked_reader(stderr, gen_id, tx, port_regex, port_found);
+            tokio::spawn(relay.run(stderr));
         }
 
         self.child = Some(child);
@@ -145,25 +135,16 @@ impl PreviewServer {
 
     /// Poll child exit without blocking. Prunes `pgid` once the entire process group is empty.
     pub fn poll_exit(&mut self) -> Option<Option<i32>> {
-        let child = self.child.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let code = status.code();
-                self.child = None;
-                if let Some(pgid) = self.pgid
-                    && !process_group_alive(pgid)
-                {
-                    self.pgid = None;
-                }
-                self.status = if status.success() {
-                    PreviewStatus::Stopped
-                } else {
-                    PreviewStatus::Failed(format!("Exited with code {:?}", code))
-                };
-                Some(code)
-            }
-            _ => None,
-        }
+        let status = self.child.as_mut()?.try_wait().ok()??;
+        let code = status.code();
+        self.child = None;
+        self.pgid = self.pgid.filter(|&pgid| process_group_alive(pgid));
+        self.status = if status.success() {
+            PreviewStatus::Stopped
+        } else {
+            PreviewStatus::Failed(format!("Exited with code {:?}", code))
+        };
+        Some(code)
     }
 
     pub fn stop(&mut self) {
@@ -178,19 +159,14 @@ impl PreviewServer {
             }
             let draining = Arc::clone(&self.draining_pgids);
             tokio::spawn(async move {
+                const GRACE: Duration = Duration::from_millis(600);
                 if let Some(mut c) = child {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(600),
-                        c.wait(),
-                    )
-                    .await;
+                    let _ = tokio::time::timeout(GRACE, c.wait()).await;
                     let _ = c.kill().await;
                 } else {
-                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    tokio::time::sleep(GRACE).await;
                 }
-                if process_group_alive(pgid) {
-                    signal_process_group(pgid, true);
-                }
+                kill_surviving_group(pgid);
                 // Prune PGID once drained so a recycled PGID is never signalled later on quit!
                 if let Ok(mut guard) = draining.lock() {
                     guard.retain(|&p| p != pgid);
@@ -210,20 +186,14 @@ impl PreviewServer {
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
-        if let Some(pgid) = self.pgid.take() {
-            pgids.push(pgid);
-        }
+        pgids.extend(self.pgid.take());
 
         for &pgid in &pgids {
             signal_process_group(pgid, false);
         }
         if !pgids.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            for &pgid in &pgids {
-                if process_group_alive(pgid) {
-                    signal_process_group(pgid, true);
-                }
-            }
+            std::thread::sleep(Duration::from_millis(150));
+            pgids.into_iter().for_each(kill_surviving_group);
         }
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
@@ -239,78 +209,75 @@ impl Drop for PreviewServer {
     }
 }
 
-/// Drain a child pipe splitting on BOTH `\n` and `\r`, capping line length at `MAX_LINE_BYTES`,
-/// and decoding UTF-8 lossily so progress bars, huge blobs, and invalid bytes never stall or OOM.
-fn spawn_chunked_reader<R: AsyncRead + Unpin + Send + 'static>(
-    stream: R,
+/// Forwards one preview process's output as events; cloned so stdout and stderr share `port_found`.
+#[derive(Clone)]
+struct LogRelay {
     gen_id: u64,
     tx: mpsc::UnboundedSender<PreviewEvent>,
     port_regex: Option<Regex>,
     port_found: Arc<AtomicBool>,
-) {
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stream);
-        let mut read_buf = [0u8; 4096];
+}
+
+impl LogRelay {
+    /// Drain a child pipe splitting on BOTH `\n` and `\r`, capping line length at
+    /// `MAX_LINE_BYTES`, and decoding UTF-8 lossily so progress bars, huge blobs, and invalid
+    /// bytes never stall or OOM.
+    async fn run(self, mut stream: impl AsyncRead + Unpin) {
+        let mut read_buf = vec![0u8; 8192];
         let mut line_buf: Vec<u8> = Vec::with_capacity(512);
         let mut truncated = false;
 
-        let flush = |line_buf: &mut Vec<u8>, truncated: &mut bool| {
-            if line_buf.is_empty() {
-                *truncated = false;
-                return;
-            }
-            let raw = String::from_utf8_lossy(line_buf);
-            let mut clean = sanitize_log_line(&raw);
-            if *truncated {
-                clean.push_str(" …[truncated]");
-            }
-            if !port_found.load(Ordering::Relaxed)
-                && let Some(port) = extract_port(&clean, port_regex.as_ref())
-                && !port_found.swap(true, Ordering::SeqCst)
-            {
-                let _ = tx.send(PreviewEvent::PortDetected(gen_id, port));
-            }
-            if !clean.is_empty() {
-                let _ = tx.send(PreviewEvent::Log(gen_id, clean));
-            }
-            line_buf.clear();
-            *truncated = false;
-        };
-
-        loop {
-            match reader.read(&mut read_buf).await {
-                Ok(0) | Err(_) => {
-                    flush(&mut line_buf, &mut truncated);
-                    break;
-                }
-                Ok(n) => {
-                    for &byte in &read_buf[..n] {
-                        if byte == b'\n' || byte == b'\r' {
-                            flush(&mut line_buf, &mut truncated);
-                        } else if line_buf.len() < MAX_LINE_BYTES {
-                            line_buf.push(byte);
-                        } else {
-                            truncated = true;
-                        }
-                    }
+        while let Ok(n @ 1..) = stream.read(&mut read_buf).await {
+            for &byte in &read_buf[..n] {
+                if byte == b'\n' || byte == b'\r' {
+                    self.send_line(&line_buf, truncated);
+                    line_buf.clear();
+                    truncated = false;
+                } else if line_buf.len() < MAX_LINE_BYTES {
+                    line_buf.push(byte);
+                } else {
+                    truncated = true;
                 }
             }
         }
-    });
+        self.send_line(&line_buf, truncated);
+    }
+
+    fn send_line(&self, line: &[u8], truncated: bool) {
+        if line.is_empty() {
+            return;
+        }
+        let mut clean = sanitize_log_line(&String::from_utf8_lossy(line));
+        if truncated {
+            clean.push_str(" …[truncated]");
+        }
+        if !self.port_found.load(Ordering::Relaxed)
+            && let Some(port) = extract_port(&clean, self.port_regex.as_ref())
+            && !self.port_found.swap(true, Ordering::SeqCst)
+        {
+            let _ = self.tx.send(PreviewEvent::PortDetected(self.gen_id, port));
+        }
+        if !clean.is_empty() {
+            let _ = self.tx.send(PreviewEvent::Log(self.gen_id, clean));
+        }
+    }
 }
 
 fn build_shell_command(command: &str) -> Command {
-    #[cfg(unix)]
-    {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(command);
-        cmd
-    }
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command);
-        cmd
+    let (shell, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    };
+    let mut cmd = Command::new(shell);
+    cmd.arg(flag).arg(command);
+    cmd
+}
+
+/// Escalate to SIGKILL for any group member that outlived its SIGTERM grace window.
+fn kill_surviving_group(pgid: u32) {
+    if process_group_alive(pgid) {
+        signal_process_group(pgid, true);
     }
 }
 
@@ -347,28 +314,16 @@ pub fn signal_process_group(pid: u32, force_kill: bool) {
 }
 
 pub fn open_in_browser(url: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(url);
-        c
+    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[url])
+    } else if cfg!(windows) {
+        ("cmd", &["/C", "start", "", url])
+    } else {
+        ("xdg-open", &[url])
     };
 
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    };
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-
-    let mut child = cmd
+    let mut child = std::process::Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -384,37 +339,26 @@ pub fn open_in_browser(url: &str) -> Result<()> {
 
 pub fn sanitize_log_line(input: &str) -> String {
     let stripped = ANSI_RE.replace_all(input, "");
-    stripped
-        .chars()
-        .filter(|&c| !c.is_control() || c == '\t')
-        .collect::<String>()
-        .replace('\t', "    ")
+    let mut clean = String::with_capacity(stripped.len());
+    for c in stripped.chars() {
+        if c == '\t' {
+            clean.push_str("    ");
+        } else if !c.is_control() {
+            clean.push(c);
+        }
+    }
+    clean
 }
 
+/// First valid non-zero port captured by any group of `custom_regex` (or the loopback URL pattern).
 pub fn extract_port(line: &str, custom_regex: Option<&Regex>) -> Option<u16> {
-    if let Some(re) = custom_regex {
-        for caps in re.captures_iter(line) {
-            for idx in 1..caps.len() {
-                if let Some(m) = caps.get(idx)
-                    && let Ok(port) = m.as_str().parse::<u16>()
-                    && port > 0
-                {
-                    return Some(port);
-                }
-            }
-        }
-        return None;
-    }
-
-    for caps in LOOPBACK_PORT_RE.captures_iter(line) {
-        if let Some(m) = caps.get(1)
-            && let Ok(port) = m.as_str().parse::<u16>()
-            && port > 0
-        {
-            return Some(port);
-        }
-    }
-    None
+    let re = custom_regex.unwrap_or(&LOOPBACK_PORT_RE);
+    re.captures_iter(line).find_map(|caps| {
+        caps.iter()
+            .skip(1)
+            .flatten()
+            .find_map(|m| m.as_str().parse().ok().filter(|&port: &u16| port > 0))
+    })
 }
 
 #[cfg(test)]

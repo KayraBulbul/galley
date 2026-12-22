@@ -1,10 +1,10 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -14,8 +14,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::config::{
-    FrontmatterFormat, LoadedProject, ModelUpdate, ResolvedProvider, canonical_provider_id,
-    patch_ai_config_in_toml,
+    BUILTIN_PROVIDERS, FrontmatterFormat, GalleyConfig, LoadedProject, ModelUpdate,
+    ProviderProtocol, ResolvedProvider, canonical_provider_id, patch_ai_config_in_toml,
 };
 use crate::content::{
     Post, TrashedPost, collect_all_tags, empty_trash, list_trashed_posts, load_all_posts,
@@ -34,6 +34,7 @@ use crate::harness::{
 use crate::preview::{PreviewEvent, PreviewServer, PreviewStatus, open_in_browser};
 use crate::tui::editor::{EditorAction, InlineEditor};
 use crate::tui::form::{FormMode, PostForm};
+use crate::tui::ui::RenderCache;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -108,56 +109,63 @@ pub struct GitPublishState {
 }
 
 impl GitPublishState {
+    fn new(generation: u64, busy: String) -> Self {
+        Self {
+            generation,
+            status: None,
+            selected_idx: 0,
+            editing_message: false,
+            message_input: String::new(),
+            message_cursor: 0,
+            message_touched: false,
+            busy: Some(busy),
+            error: None,
+        }
+    }
+
     fn set_message(&mut self, value: String) {
         self.message_cursor = value.chars().count();
         self.message_input = value;
     }
 
-    fn insert_char(&mut self, ch: char) {
-        let byte_idx = char_to_byte_idx(&self.message_input, self.message_cursor);
-        self.message_input.insert(byte_idx, ch);
-        self.message_cursor += 1;
-        self.message_touched = true;
-    }
-
-    fn backspace(&mut self) {
-        if self.message_cursor == 0 {
-            return;
-        }
-        let end = char_to_byte_idx(&self.message_input, self.message_cursor);
-        let start = char_to_byte_idx(&self.message_input, self.message_cursor - 1);
-        self.message_input.replace_range(start..end, "");
-        self.message_cursor -= 1;
-        self.message_touched = true;
-    }
-
-    fn delete_forward(&mut self) {
-        let len = self.message_input.chars().count();
-        if self.message_cursor >= len {
-            return;
-        }
-        let start = char_to_byte_idx(&self.message_input, self.message_cursor);
-        let end = char_to_byte_idx(&self.message_input, self.message_cursor + 1);
-        self.message_input.replace_range(start..end, "");
-        self.message_touched = true;
-    }
-
     pub fn checked_count(&self) -> usize {
         self.status
             .as_ref()
-            .map(|s| s.files.iter().filter(|f| f.selected).count())
-            .unwrap_or(0)
+            .map_or(0, |s| s.files.iter().filter(|f| f.selected).count())
+    }
+
+    fn file_count(&self) -> usize {
+        self.status.as_ref().map_or(0, |s| s.files.len())
+    }
+
+    /// Replace the message with the suggestion for `files` unless the user has typed their own.
+    fn suggest_message(&mut self, status: &GitRepoStatus) {
+        if !self.message_touched {
+            self.set_message(suggest_commit_message(
+                &status.files,
+                status.content_rel_prefix.as_deref(),
+            ));
+        }
     }
 
     fn refresh_suggested_message(&mut self) {
-        if self.message_touched {
-            return;
+        if let Some(status) = self.status.take() {
+            self.suggest_message(&status);
+            self.status = Some(status);
         }
-        if let Some(status) = &self.status {
-            let suggested =
-                suggest_commit_message(&status.files, status.content_rel_prefix.as_deref());
-            self.set_message(suggested);
+    }
+
+    /// Show a freshly loaded status, keeping the cursor and commit message consistent with it.
+    fn adopt_status(&mut self, mut status: GitRepoStatus, keep_selections: bool) {
+        if keep_selections {
+            preserve_git_selections(self.status.as_ref(), &mut status);
         }
+        self.selected_idx = self.selected_idx.min(status.files.len().saturating_sub(1));
+        self.suggest_message(&status);
+        if status.files.is_empty() {
+            self.editing_message = false;
+        }
+        self.status = Some(status);
     }
 }
 
@@ -168,39 +176,164 @@ pub struct ProviderPickerState {
     pub editing_model: bool,
     pub model_input: String,
     pub model_cursor: usize,
+    /// Tracks which provider rows had their `auto_approve` toggled during this picker session.
+    pub auto_approve_touched: Vec<bool>,
     pub error: Option<String>,
 }
 
 impl ProviderPickerState {
-    fn set_model_input(&mut self, value: String) {
-        self.model_cursor = value.chars().count();
-        self.model_input = value;
+    pub fn selected_auto_approve(&self) -> bool {
+        self.providers
+            .get(self.selected)
+            .is_some_and(|p| p.auto_approve)
     }
 
-    fn insert_char(&mut self, ch: char) {
-        let byte_idx = char_to_byte_idx(&self.model_input, self.model_cursor);
-        self.model_input.insert(byte_idx, ch);
-        self.model_cursor += 1;
+    pub fn enabled_auto_count(&self) -> usize {
+        self.providers.iter().filter(|p| p.auto_approve).count()
     }
 
-    fn backspace(&mut self) {
-        if self.model_cursor == 0 {
+    fn toggle_selected_auto(&mut self) {
+        if let Some(p) = self.providers.get_mut(self.selected) {
+            p.auto_approve = !p.auto_approve;
+            if let Some(touched) = self.auto_approve_touched.get_mut(self.selected) {
+                *touched = true;
+            }
+        }
+    }
+
+    fn toggle_all_auto(&mut self) {
+        if self.providers.is_empty() {
             return;
         }
-        let end = char_to_byte_idx(&self.model_input, self.model_cursor);
-        let start = char_to_byte_idx(&self.model_input, self.model_cursor - 1);
-        self.model_input.replace_range(start..end, "");
-        self.model_cursor -= 1;
+        let target = !self.providers.iter().all(|p| p.auto_approve);
+        for (i, p) in self.providers.iter_mut().enumerate() {
+            p.auto_approve = target;
+            if let Some(touched) = self.auto_approve_touched.get_mut(i) {
+                *touched = true;
+            }
+        }
     }
 
-    fn delete_forward(&mut self) {
-        let len = self.model_input.chars().count();
-        if self.model_cursor >= len {
+    fn touched_auto_updates(&self) -> Vec<(String, bool)> {
+        self.providers
+            .iter()
+            .zip(&self.auto_approve_touched)
+            .filter(|(_, touched)| **touched)
+            .map(|(p, _)| (provider_key(p).to_string(), p.auto_approve))
+            .collect()
+    }
+
+    /// Move the selection by `step` rows (wrapping) and show that provider's model override.
+    fn select_relative(&mut self, step: isize) {
+        let len = self.providers.len();
+        if len == 0 {
             return;
         }
-        let start = char_to_byte_idx(&self.model_input, self.model_cursor);
-        let end = char_to_byte_idx(&self.model_input, self.model_cursor + 1);
-        self.model_input.replace_range(start..end, "");
+        self.selected = (self.selected as isize + step).rem_euclid(len as isize) as usize;
+        self.model_input = self.providers[self.selected].model.clone().unwrap_or_default();
+        self.model_cursor = self.model_input.chars().count();
+        self.error = None;
+    }
+}
+
+/// The key a provider is stored under in `galley.toml`: its ID if built in, else its name.
+fn provider_key(provider: &ResolvedProvider) -> &str {
+    if BUILTIN_PROVIDERS.contains(&provider.id.as_str()) {
+        &provider.id
+    } else {
+        &provider.display_name
+    }
+}
+
+/// What a key press did to a single-line text input.
+enum LineEdit {
+    Ignored,
+    Moved,
+    /// An editing key; `changed` is false when there was nothing to delete.
+    Edited { changed: bool },
+}
+
+/// Apply a cursor or editing key to a single-line input whose `cursor` counts chars.
+fn edit_line(text: &mut String, cursor: &mut usize, key: KeyEvent) -> LineEdit {
+    let len = text.chars().count();
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let changed = match key.code {
+        KeyCode::Left => {
+            *cursor = cursor.saturating_sub(1);
+            return LineEdit::Moved;
+        }
+        KeyCode::Right => {
+            *cursor = (*cursor + 1).min(len);
+            return LineEdit::Moved;
+        }
+        KeyCode::Home => {
+            *cursor = 0;
+            return LineEdit::Moved;
+        }
+        KeyCode::End => {
+            *cursor = len;
+            return LineEdit::Moved;
+        }
+        KeyCode::Char('u') if ctrl => {
+            text.clear();
+            *cursor = 0;
+            true
+        }
+        KeyCode::Backspace if *cursor > 0 => {
+            *cursor -= 1;
+            text.remove(char_to_byte_idx(text, *cursor));
+            true
+        }
+        KeyCode::Delete if *cursor < len => {
+            text.remove(char_to_byte_idx(text, *cursor));
+            true
+        }
+        KeyCode::Backspace | KeyCode::Delete => false,
+        KeyCode::Char(c) if !ctrl && !c.is_control() => {
+            insert_char(text, cursor, c);
+            true
+        }
+        _ => return LineEdit::Ignored,
+    };
+    LineEdit::Edited { changed }
+}
+
+fn insert_char(text: &mut String, cursor: &mut usize, ch: char) {
+    text.insert(char_to_byte_idx(text, *cursor), ch);
+    *cursor += 1;
+}
+
+/// Pasted text flattened to one line: line breaks become spaces, other control chars are dropped.
+fn single_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+/// j/k/arrow, page and g/G scrolling shared by the read-only modals.
+fn scroll_by_key(code: KeyCode, scroll: u16, max: u16, page: u16) -> u16 {
+    match code {
+        KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1).min(max),
+        KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+        KeyCode::PageDown => scroll.saturating_add(page).min(max),
+        KeyCode::PageUp => scroll.saturating_sub(page),
+        KeyCode::Char('g') => 0,
+        KeyCode::Char('G') => max,
+        _ => scroll,
+    }
+}
+
+/// Mouse-wheel scrolling by three lines; other mouse events leave `scroll` unchanged.
+fn scroll_by_wheel(kind: MouseEventKind, scroll: u16, max: u16) -> u16 {
+    match kind {
+        MouseEventKind::ScrollDown => scroll.saturating_add(3).min(max),
+        MouseEventKind::ScrollUp => scroll.saturating_sub(3),
+        _ => scroll,
     }
 }
 
@@ -235,7 +368,11 @@ pub struct FormModalState {
     pub open_editor_after: bool,
 }
 
-#[derive(Debug, Clone)]
+const FORM_MODAL: Modal = Modal::Form(FormModalState {
+    open_editor_after: false,
+});
+
+#[derive(Debug, Clone, Hash)]
 pub enum ChatRole {
     User,
     Assistant,
@@ -243,7 +380,7 @@ pub enum ChatRole {
     System,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
@@ -280,6 +417,10 @@ pub struct Toast {
 
 pub struct App {
     pub project: LoadedProject,
+    /// True when launched with CLI `--auto` (session-only unless explicitly toggled by the user).
+    pub session_auto_from_cli: bool,
+    /// Canonical provider IDs whose Auto mode the user explicitly toggled in this session.
+    pub session_auto_explicit: HashSet<String>,
     pub posts: Vec<Post>,
     pub filtered_indices: Vec<usize>,
     pub selected_idx: usize,
@@ -299,6 +440,7 @@ pub struct App {
     pub max_logs_scroll: Cell<u16>,
     pub max_help_scroll: Cell<u16>,
     pub max_trash_preview_scroll: Cell<u16>,
+    pub render_cache: RefCell<RenderCache>,
 
     // Inline markdown editor (toggled with `i`)
     pub inline_editor: Option<InlineEditor>,
@@ -330,6 +472,7 @@ pub struct App {
     pub thought_preview: Option<String>,
     pub pending_permissions: VecDeque<PendingPermission>,
     pub active_turn_path: Option<PathBuf>,
+    pub active_turn_auto_approve: Option<bool>,
     pub cancel_requested_at: Option<Instant>,
 
     // Git publish async channel, generation & write lock
@@ -350,12 +493,26 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(
         project: LoadedProject,
         preview_tx: mpsc::UnboundedSender<PreviewEvent>,
         harness_tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
         git_tx: mpsc::UnboundedSender<(u64, GitEvent)>,
     ) -> Result<Self> {
+        Self::new_with_session_auto(project, false, preview_tx, harness_tx, git_tx)
+    }
+
+    pub fn new_with_session_auto(
+        mut project: LoadedProject,
+        session_auto_approve: bool,
+        preview_tx: mpsc::UnboundedSender<PreviewEvent>,
+        harness_tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
+        git_tx: mpsc::UnboundedSender<(u64, GitEvent)>,
+    ) -> Result<Self> {
+        if session_auto_approve {
+            project.config.ai.set_all_auto_approve(true);
+        }
         let (posts, warnings) = load_all_posts(&project.content_path(), &project.config)?;
         let all_tags = collect_all_tags(&posts);
         let filtered_indices: Vec<usize> = (0..posts.len()).collect();
@@ -375,6 +532,8 @@ impl App {
 
         let mut app = Self {
             project,
+            session_auto_from_cli: session_auto_approve,
+            session_auto_explicit: HashSet::new(),
             posts,
             filtered_indices,
             selected_idx: 0,
@@ -391,6 +550,7 @@ impl App {
             max_logs_scroll: Cell::new(0),
             max_help_scroll: Cell::new(0),
             max_trash_preview_scroll: Cell::new(0),
+            render_cache: RefCell::default(),
             inline_editor: None,
             filter_active: false,
             filter_query: String::new(),
@@ -412,6 +572,7 @@ impl App {
             thought_preview: None,
             pending_permissions: VecDeque::new(),
             active_turn_path: None,
+            active_turn_auto_approve: None,
             cancel_requested_at: None,
             git_tx,
             git_generation: 0,
@@ -430,6 +591,15 @@ impl App {
         Ok(app)
     }
 
+    /// Whether a running non-ACP turn (Claude/Codex) still has bypass active even after the user
+    /// toggled Auto off mid-turn.
+    pub fn auto_off_pending_next_turn(&self) -> bool {
+        !self.harness.provider.auto_approve
+            && self.harness.provider.protocol != ProviderProtocol::Acp
+            && self.harness_status == HarnessStatus::Thinking
+            && self.active_turn_auto_approve == Some(true)
+    }
+
     pub fn selected_post(&self) -> Option<&Post> {
         let idx = *self.filtered_indices.get(self.selected_idx)?;
         self.posts.get(idx)
@@ -440,14 +610,11 @@ impl App {
         self.snapshots.get(&post.path)?.last()
     }
 
-    pub fn post_has_diff(&self, path: &Path) -> bool {
-        let Some(snap) = self.snapshots.get(path).and_then(|s| s.last()) else {
-            return false;
-        };
-        self.posts
-            .iter()
-            .find(|p| p.path == path)
-            .is_some_and(|p| p.raw != snap.before_raw)
+    pub fn post_has_diff(&self, post: &Post) -> bool {
+        self.snapshots
+            .get(&post.path)
+            .and_then(|stack| stack.last())
+            .is_some_and(|snap| post.raw != snap.before_raw)
     }
 
     pub fn set_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
@@ -567,10 +734,8 @@ impl App {
             && self.harness_status == HarnessStatus::Thinking
             && cancelled_at.elapsed() >= Duration::from_secs(5)
         {
-            self.cancel_requested_at = None;
             self.thought_preview = None;
-            self.cancel_pending_permissions();
-            self.finalize_active_snapshot(false);
+            self.abort_active_turn();
             self.harness.send(HarnessCommand::ResetSession);
             self.harness_status = HarnessStatus::Ready {
                 agent_name: self.last_agent_name.clone(),
@@ -597,14 +762,11 @@ impl App {
         // Poll active post mtime every ~1s when not inline-editing
         if self.inline_editor.is_none()
             && self.tick_count.is_multiple_of(4)
-            && let Some((path, saved_mtime)) = self
-                .selected_post()
-                .map(|p| (p.path.clone(), p.modified))
+            && let Some(post) = self.selected_post()
+            && file_mtime(&post.path) != post.modified
         {
-            let disk_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-            if disk_mtime != saved_mtime {
-                self.reload_post_by_path(&path);
-            }
+            let path = post.path.clone();
+            self.reload_post_by_path(&path);
         }
     }
 
@@ -645,27 +807,18 @@ impl App {
                         self.last_agent_name = agent_name.clone();
                         self.cancel_requested_at = None;
                     }
-                    HarnessStatus::AuthRequired(msg) => {
+                    HarnessStatus::AuthRequired(msg) | HarnessStatus::Error(msg) => {
                         self.pending_permissions.clear();
                         self.thought_preview = None;
                         self.finalize_active_snapshot(false);
+                        self.active_turn_auto_approve = None;
                         self.cancel_requested_at = None;
-                        self.chat_messages.push(ChatMessage {
-                            role: ChatRole::System,
-                            content: format!("Authentication required:\n{msg}"),
-                        });
-                        self.chat_auto_scroll = true;
-                    }
-                    HarnessStatus::Error(msg) => {
-                        self.pending_permissions.clear();
-                        self.thought_preview = None;
-                        self.finalize_active_snapshot(false);
-                        self.cancel_requested_at = None;
-                        self.chat_messages.push(ChatMessage {
-                            role: ChatRole::System,
-                            content: format!("ACP error: {msg}"),
-                        });
-                        self.chat_auto_scroll = true;
+                        let content = if matches!(status, HarnessStatus::Error(_)) {
+                            format!("ACP error: {msg}")
+                        } else {
+                            format!("Authentication required:\n{msg}")
+                        };
+                        self.push_chat(ChatRole::System, content);
                     }
                     _ => {}
                 }
@@ -673,24 +826,13 @@ impl App {
             }
             HarnessEvent::AssistantChunk(chunk) => {
                 self.thought_preview = None;
-                let should_append = matches!(
-                    self.chat_messages.last(),
-                    Some(ChatMessage {
-                        role: ChatRole::Assistant,
-                        ..
-                    })
-                );
-                if should_append {
-                    if let Some(last) = self.chat_messages.last_mut() {
+                match self.chat_messages.last_mut() {
+                    Some(last) if matches!(last.role, ChatRole::Assistant) => {
                         last.content.push_str(&chunk);
+                        self.chat_auto_scroll = true;
                     }
-                } else {
-                    self.chat_messages.push(ChatMessage {
-                        role: ChatRole::Assistant,
-                        content: chunk,
-                    });
+                    _ => self.push_chat(ChatRole::Assistant, chunk),
                 }
-                self.chat_auto_scroll = true;
             }
             HarnessEvent::ThoughtChunk(chunk) => {
                 let preview = self.thought_preview.get_or_insert_with(String::new);
@@ -719,13 +861,11 @@ impl App {
                     if let Some(new_title) = title {
                         msg.content = new_title;
                     }
+                    self.chat_auto_scroll = true;
                 } else {
-                    self.chat_messages.push(ChatMessage {
-                        role: ChatRole::Tool { id, status },
-                        content: title.unwrap_or_else(|| "Working...".to_string()),
-                    });
+                    let content = title.unwrap_or_else(|| "Working...".to_string());
+                    self.push_chat(ChatRole::Tool { id, status }, content);
                 }
-                self.chat_auto_scroll = true;
                 if let Some(path) = self.active_turn_path.clone() {
                     self.reload_post_by_path(&path);
                 }
@@ -736,6 +876,18 @@ impl App {
                 kind,
                 options,
             } => {
+                // Cancel late permission requests arriving after the user pressed Stop.
+                if self.cancel_requested_at.is_some() {
+                    self.respond_permission(request_id, None);
+                    return;
+                }
+                // Auto-approve in-flight requests emitted before the actor processed SetAutoApprove(true).
+                if self.harness.provider.auto_approve
+                    && let Some(chosen) = pick_allow_option(&options, false)
+                {
+                    self.respond_permission(request_id, Some(chosen));
+                    return;
+                }
                 self.pending_permissions.push_back(PendingPermission {
                     request_id,
                     title,
@@ -752,77 +904,74 @@ impl App {
             }
             HarnessEvent::TurnComplete { .. } => {
                 self.thought_preview = None;
+                self.active_turn_auto_approve = None;
                 self.cancel_requested_at = None;
                 self.pending_permissions.clear();
                 self.finalize_active_snapshot(true);
             }
-            HarnessEvent::Error(err) => {
-                self.chat_messages.push(ChatMessage {
-                    role: ChatRole::System,
-                    content: format!("Error: {err}"),
-                });
-                self.chat_auto_scroll = true;
-            }
+            HarnessEvent::Error(err) => self.push_chat(ChatRole::System, format!("Error: {err}")),
         }
+    }
+
+    fn push_chat(&mut self, role: ChatRole, content: String) {
+        self.chat_messages.push(ChatMessage { role, content });
+        self.chat_auto_scroll = true;
+    }
+
+    fn respond_permission(&self, request_id: Value, option_id: Option<String>) {
+        self.harness.send(HarnessCommand::RespondPermission {
+            request_id,
+            option_id,
+        });
+    }
+
+    /// Drop everything tied to the turn in flight: pending prompts, its snapshot and its flags.
+    fn abort_active_turn(&mut self) {
+        self.cancel_pending_permissions();
+        self.finalize_active_snapshot(false);
+        self.active_turn_auto_approve = None;
+        self.cancel_requested_at = None;
     }
 
     pub fn handle_paste(&mut self, text: &str) {
         // Check active modal FIRST so pastes never leak into the inline editor behind a confirmation modal
-        if self.modal != Modal::None {
-            if matches!(self.modal, Modal::Form(_))
-                && let Some(form) = self.form.as_mut()
-            {
-                form.push_str(text);
-            } else if let Modal::ProviderPicker(ref mut picker) = self.modal
-                && picker.editing_model
-            {
-                let clean: String = text
-                    .replace(['\r', '\n'], " ")
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                for c in clean.chars() {
-                    picker.insert_char(c);
+        match &mut self.modal {
+            Modal::None => {}
+            Modal::Form(_) => {
+                if let Some(form) = self.form.as_mut() {
+                    form.push_str(text);
+                }
+                return;
+            }
+            Modal::ProviderPicker(picker) if picker.editing_model => {
+                for c in single_line(text).chars() {
+                    insert_char(&mut picker.model_input, &mut picker.model_cursor, c);
                 }
                 picker.error = None;
-            } else if let Modal::GitPublish(ref mut git_state) = self.modal
-                && git_state.editing_message
-                && git_state.busy.is_none()
-            {
-                let clean: String = text
-                    .replace(['\r', '\n'], " ")
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                for c in clean.chars() {
-                    git_state.insert_char(c);
-                }
-                git_state.error = None;
+                return;
             }
-            return;
+            Modal::GitPublish(git) if git.editing_message && git.busy.is_none() => {
+                for c in single_line(text).chars() {
+                    insert_char(&mut git.message_input, &mut git.message_cursor, c);
+                    git.message_touched = true;
+                }
+                git.error = None;
+                return;
+            }
+            _ => return,
         }
         if let Some(ed) = self.inline_editor.as_mut() {
             ed.insert_paste(text);
-            return;
-        }
-        if self.filter_active {
-            let clean: String = text
-                .replace(['\r', '\n'], " ")
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
-            self.filter_query.push_str(&clean);
+        } else if self.filter_active {
+            self.filter_query.push_str(&single_line(text));
             self.apply_filter();
-            return;
-        }
-        if self.focus == FocusPane::Chat && self.chat_open && self.pending_permissions.is_empty() {
-            let clean: String = text
-                .replace("\r\n", " ")
-                .replace(['\r', '\n'], " ")
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
-            self.chat_input.push_str(&clean);
+        } else if self.focus == FocusPane::Chat
+            && self.chat_open
+            && self.pending_permissions.is_empty()
+        {
+            // A CRLF pair becomes one space here rather than two.
+            self.chat_input
+                .push_str(&single_line(&text.replace("\r\n", " ")));
         }
     }
 
@@ -844,180 +993,60 @@ impl App {
         }
 
         // Dispatch to active modal first
-        match self.modal.clone() {
+        match &mut self.modal {
             Modal::None => {}
-            Modal::Form(_) => {
-                self.handle_form_key(key);
-                return;
-            }
-            Modal::ConfirmDelete { path, slug, .. } => {
-                match key.code {
-                    KeyCode::Char('y') => {
-                        self.confirm_delete_post(&path, &slug);
-                        self.modal = Modal::None;
-                    }
-                    KeyCode::Char('n') | KeyCode::Esc => {
-                        self.modal = Modal::None;
-                    }
-                    _ => {}
-                }
-                return;
-            }
-            Modal::ConfirmRevert { path, slug, .. } => {
-                match key.code {
-                    KeyCode::Char('y') => {
-                        self.execute_revert_snapshot(&path, &slug);
-                        self.modal = Modal::None;
-                    }
-                    KeyCode::Char('n') | KeyCode::Esc => {
-                        self.modal = Modal::None;
-                    }
-                    _ => {}
-                }
-                return;
-            }
-            Modal::ConfirmDiscardInlineEdit { quit_after } => {
-                match key.code {
-                    KeyCode::Char('y') => {
-                        self.inline_editor = None;
-                        self.modal = Modal::None;
-                        if quit_after {
-                            self.quit();
-                        } else {
-                            self.set_toast("Discarded inline edits", ToastKind::Info);
-                        }
-                    }
-                    KeyCode::Char('n') | KeyCode::Esc => {
-                        self.modal = Modal::None;
-                    }
-                    _ => {}
-                }
-                return;
-            }
-            Modal::ConfirmDiscardForm { quit_after } => {
-                match key.code {
-                    KeyCode::Char('y') => {
-                        self.form = None;
-                        self.modal = Modal::None;
-                        if quit_after {
-                            self.quit();
-                        }
-                    }
-                    KeyCode::Char('n') | KeyCode::Esc => {
-                        self.modal = Modal::Form(FormModalState {
-                            open_editor_after: false,
-                        });
-                    }
-                    _ => {}
-                }
-                return;
-            }
-            Modal::Diff { mut scroll } => {
-                let max = self.max_diff_scroll.get();
+            Modal::Form(_) => return self.handle_form_key(key),
+            Modal::ConfirmDelete { .. }
+            | Modal::ConfirmRevert { .. }
+            | Modal::ConfirmDiscardInlineEdit { .. }
+            | Modal::ConfirmDiscardForm { .. } => return self.handle_confirm_key(key),
+            Modal::Diff { scroll } => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') => {
                         self.modal = Modal::None;
-                        return;
                     }
                     KeyCode::Char('u') => {
                         self.modal = Modal::None;
                         self.prompt_revert_selected();
-                        return;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        scroll = scroll.saturating_add(1).min(max);
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
-                    KeyCode::PageDown => scroll = scroll.saturating_add(12).min(max),
-                    KeyCode::PageUp => scroll = scroll.saturating_sub(12),
-                    KeyCode::Char('g') => scroll = 0,
-                    KeyCode::Char('G') => scroll = max,
-                    _ => {}
+                    code => *scroll = scroll_by_key(code, *scroll, self.max_diff_scroll.get(), 12),
                 }
-                self.modal = Modal::Diff { scroll };
                 return;
             }
-            Modal::ServerLogs {
-                mut scroll,
-                mut follow,
-            } => {
+            Modal::ServerLogs { scroll, follow } => {
                 let max = self.max_logs_scroll.get();
+                // While following, scrolling starts from the bottom rather than the stale offset.
+                let from = if *follow { max } else { *scroll };
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('L') => {
                         self.modal = Modal::None;
-                        return;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if follow {
-                            scroll = max;
-                        }
-                        scroll = scroll.saturating_add(1).min(max);
-                        follow = scroll >= max;
+                    code @ (KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown) => {
+                        *scroll = scroll_by_key(code, from, max, 12);
+                        *follow = *scroll >= max;
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if follow {
-                            scroll = max;
-                        }
-                        follow = false;
-                        scroll = scroll.saturating_sub(1);
-                    }
-                    KeyCode::PageDown => {
-                        if follow {
-                            scroll = max;
-                        }
-                        scroll = scroll.saturating_add(12).min(max);
-                        follow = scroll >= max;
-                    }
-                    KeyCode::PageUp => {
-                        if follow {
-                            scroll = max;
-                        }
-                        follow = false;
-                        scroll = scroll.saturating_sub(12);
-                    }
-                    KeyCode::Char('g') => {
-                        follow = false;
-                        scroll = 0;
+                    code @ (KeyCode::Up | KeyCode::Char('k' | 'g') | KeyCode::PageUp) => {
+                        *scroll = scroll_by_key(code, from, max, 12);
+                        *follow = false;
                     }
                     KeyCode::Char('G') => {
-                        follow = true;
-                        scroll = max;
+                        *scroll = max;
+                        *follow = true;
                     }
                     _ => {}
                 }
-                self.modal = Modal::ServerLogs { scroll, follow };
                 return;
             }
-            Modal::ProviderPicker(_) => {
-                self.handle_provider_picker_key(key);
-                return;
-            }
-            Modal::GitPublish(_) => {
-                self.handle_git_publish_key(key);
-                return;
-            }
-            Modal::Trash(_) => {
-                self.handle_trash_key(key);
-                return;
-            }
-            Modal::Help { mut scroll } => {
-                let max = self.max_help_scroll.get();
+            Modal::ProviderPicker(_) => return self.handle_provider_picker_key(key),
+            Modal::GitPublish(_) => return self.handle_git_publish_key(key),
+            Modal::Trash(_) => return self.handle_trash_key(key),
+            Modal::Help { scroll } => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
                         self.modal = Modal::None;
-                        return;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        scroll = scroll.saturating_add(1).min(max);
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
-                    KeyCode::PageDown => scroll = scroll.saturating_add(10).min(max),
-                    KeyCode::PageUp => scroll = scroll.saturating_sub(10),
-                    KeyCode::Char('g') => scroll = 0,
-                    KeyCode::Char('G') => scroll = max,
-                    _ => {}
+                    code => *scroll = scroll_by_key(code, *scroll, self.max_help_scroll.get(), 10),
                 }
-                self.modal = Modal::Help { scroll };
                 return;
             }
         }
@@ -1115,41 +1144,32 @@ impl App {
             // Post lifecycle & editing
             KeyCode::Char('n') => {
                 self.form = Some(PostForm::new_post(&self.project.config));
-                self.modal = Modal::Form(FormModalState {
-                    open_editor_after: false,
-                });
+                self.modal = FORM_MODAL;
             }
-            KeyCode::Char('m') => {
-                if let Some(post) = self.selected_post().cloned() {
-                    self.form = Some(PostForm::edit_post(&post, &self.project.config));
-                    self.modal = Modal::Form(FormModalState {
-                        open_editor_after: false,
-                    });
-                } else {
-                    self.set_toast("No post selected", ToastKind::Warning);
+            KeyCode::Char('m') => match self.selected_post() {
+                Some(post) => {
+                    self.form = Some(PostForm::edit_post(post, &self.project.config));
+                    self.modal = FORM_MODAL;
                 }
-            }
+                None => self.warn_no_post(),
+            },
             KeyCode::Char('i') => {
                 self.open_inline_editor();
             }
-            KeyCode::Char('e') | KeyCode::Enter => {
-                if let Some(post) = self.selected_post() {
-                    self.pending_editor = Some(post.path.clone());
-                } else {
-                    self.set_toast("No post selected", ToastKind::Warning);
-                }
-            }
-            KeyCode::Char('d') => {
-                if let Some(post) = self.selected_post() {
+            KeyCode::Char('e') | KeyCode::Enter => match self.selected_post() {
+                Some(post) => self.pending_editor = Some(post.path.clone()),
+                None => self.warn_no_post(),
+            },
+            KeyCode::Char('d') => match self.selected_post() {
+                Some(post) => {
                     self.modal = Modal::ConfirmDelete {
                         path: post.path.clone(),
                         slug: post.slug.clone(),
                         title: post.title(),
                     };
-                } else {
-                    self.set_toast("No post selected", ToastKind::Warning);
                 }
-            }
+                None => self.warn_no_post(),
+            },
 
             // Preview controls
             KeyCode::Char('r') => {
@@ -1168,24 +1188,25 @@ impl App {
             }
 
             // AI drawer, provider picker, git publish, trash & diff/revert
-            KeyCode::Char('a') => self.toggle_or_focus_chat_drawer(),
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_auto_approve();
+            }
+            KeyCode::Char('a') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_or_focus_chat_drawer();
+            }
             KeyCode::Char('c') => self.open_git_publish(),
             KeyCode::Char('T') => self.open_trash_modal(),
             KeyCode::Char('P') => self.open_provider_picker(),
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_provider_picker();
             }
-            KeyCode::Char('v') => {
-                if let Some(post) = self.selected_post() {
-                    if self.post_has_diff(&post.path) {
-                        self.modal = Modal::Diff { scroll: 0 };
-                    } else {
-                        self.set_toast("No AI edits to diff for this post yet", ToastKind::Info);
-                    }
-                } else {
-                    self.set_toast("No post selected", ToastKind::Warning);
+            KeyCode::Char('v') => match self.selected_post() {
+                Some(post) if self.post_has_diff(post) => self.modal = Modal::Diff { scroll: 0 },
+                Some(_) => {
+                    self.set_toast("No AI edits to diff for this post yet", ToastKind::Info);
                 }
-            }
+                None => self.warn_no_post(),
+            },
             KeyCode::Char('u') => self.prompt_revert_selected(),
             KeyCode::Char('R') => {
                 self.reload_posts(None);
@@ -1195,44 +1216,74 @@ impl App {
         }
     }
 
+    /// `y` confirms and `n` / `Esc` dismisses whichever confirmation dialog is open.
+    fn handle_confirm_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return;
+        }
+        let confirmed = match key.code {
+            KeyCode::Char('y') => true,
+            KeyCode::Char('n') | KeyCode::Esc => false,
+            _ => return,
+        };
+        match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::ConfirmDelete { path, slug, .. } if confirmed => {
+                self.confirm_delete_post(&path, &slug);
+            }
+            Modal::ConfirmRevert { path, slug, .. } if confirmed => {
+                self.execute_revert_snapshot(&path, &slug);
+            }
+            Modal::ConfirmDiscardInlineEdit { quit_after } if confirmed => {
+                self.inline_editor = None;
+                if quit_after {
+                    self.quit();
+                } else {
+                    self.set_toast("Discarded inline edits", ToastKind::Info);
+                }
+            }
+            Modal::ConfirmDiscardForm { quit_after } if confirmed => {
+                self.form = None;
+                if quit_after {
+                    self.quit();
+                }
+            }
+            // Declining to discard the form goes back to editing it.
+            Modal::ConfirmDiscardForm { .. } => self.modal = FORM_MODAL,
+            _ => {}
+        }
+    }
+
+    fn warn_no_post(&mut self) {
+        self.set_toast("No post selected", ToastKind::Warning);
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         if self.modal != Modal::None {
             match &mut self.modal {
                 Modal::Diff { scroll } => {
-                    let max = self.max_diff_scroll.get();
-                    match mouse.kind {
-                        MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3).min(max),
-                        MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
-                        _ => {}
-                    }
+                    *scroll = scroll_by_wheel(mouse.kind, *scroll, self.max_diff_scroll.get());
+                }
+                Modal::Help { scroll } => {
+                    *scroll = scroll_by_wheel(mouse.kind, *scroll, self.max_help_scroll.get());
                 }
                 Modal::ServerLogs { scroll, follow } => {
                     let max = self.max_logs_scroll.get();
+                    let from = if *follow { max } else { *scroll };
                     match mouse.kind {
                         MouseEventKind::ScrollDown => {
-                            if *follow {
-                                *scroll = max;
-                            }
-                            *scroll = scroll.saturating_add(3).min(max);
+                            *scroll = scroll_by_wheel(mouse.kind, from, max);
                             *follow = *scroll >= max;
                         }
                         MouseEventKind::ScrollUp => {
-                            if *follow {
-                                *scroll = max;
-                            }
+                            *scroll = scroll_by_wheel(mouse.kind, from, max);
                             *follow = false;
-                            *scroll = scroll.saturating_sub(3);
                         }
                         _ => {}
                     }
                 }
                 Modal::GitPublish(state) => {
-                    if !state.editing_message
-                        && state.busy.is_none()
-                        && let Some(status) = &state.status
-                        && !status.files.is_empty()
-                    {
-                        let max_idx = status.files.len() - 1;
+                    if !state.editing_message && state.busy.is_none() && state.file_count() > 0 {
+                        let max_idx = state.file_count() - 1;
                         match mouse.kind {
                             MouseEventKind::ScrollDown => {
                                 state.selected_idx = (state.selected_idx + 1).min(max_idx);
@@ -1244,40 +1295,21 @@ impl App {
                         }
                     }
                 }
-                Modal::Trash(state) => {
-                    if state.confirm == TrashConfirm::None && !state.items.is_empty() {
-                        let max_idx = state.items.len() - 1;
-                        let mut changed = false;
-                        match mouse.kind {
-                            MouseEventKind::ScrollDown => {
-                                let next = (state.selected + 1).min(max_idx);
-                                if next != state.selected {
-                                    state.selected = next;
-                                    state.preview_scroll = 0;
-                                    changed = true;
-                                }
-                            }
-                            MouseEventKind::ScrollUp => {
-                                let prev = state.selected.saturating_sub(1);
-                                if prev != state.selected {
-                                    state.selected = prev;
-                                    state.preview_scroll = 0;
-                                    changed = true;
-                                }
-                            }
-                            _ => {}
+                Modal::Trash(state)
+                    if state.confirm == TrashConfirm::None && !state.items.is_empty() =>
+                {
+                    let target = match mouse.kind {
+                        MouseEventKind::ScrollDown => {
+                            (state.selected + 1).min(state.items.len() - 1)
                         }
-                        if changed && let Some(item) = state.items.get(state.selected) {
-                            state.preview_text = load_trashed_preview(&self.project.root, item);
-                        }
-                    }
-                }
-                Modal::Help { scroll } => {
-                    let max = self.max_help_scroll.get();
-                    match mouse.kind {
-                        MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3).min(max),
-                        MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
-                        _ => {}
+                        MouseEventKind::ScrollUp => state.selected.saturating_sub(1),
+                        _ => state.selected,
+                    };
+                    if target != state.selected {
+                        state.selected = target;
+                        state.preview_scroll = 0;
+                        state.preview_text =
+                            load_trashed_preview(&self.project.root, &state.items[target]);
                     }
                 }
                 _ => {}
@@ -1317,13 +1349,7 @@ impl App {
                 // Inner rows start at posts_r.y + 1; each ListItem is 2 lines tall
                 if row > posts_r.y && row + 1 < posts_r.y + posts_r.height {
                     let rel_y = (row - posts_r.y - 1) as usize;
-                    let clicked_idx = self.list_state.offset() + rel_y / 2;
-                    if clicked_idx < self.filtered_indices.len() && clicked_idx != self.selected_idx
-                    {
-                        self.selected_idx = clicked_idx;
-                        self.list_state.select(Some(clicked_idx));
-                        self.preview_scroll = 0;
-                    }
+                    self.select_post(self.list_state.offset() + rel_y / 2);
                 }
             } else if in_rect(preview_r) {
                 self.focus = FocusPane::Preview;
@@ -1351,41 +1377,43 @@ impl App {
                 FocusPane::Preview => {
                     self.preview_scroll = self.preview_scroll.saturating_add(3).min(max_prev);
                 }
-                FocusPane::Chat => {
-                    if self.chat_auto_scroll {
-                        self.chat_scroll = self.last_chat_max_scroll.get();
-                        self.chat_auto_scroll = false;
-                    }
-                    let max = self.last_chat_max_scroll.get();
-                    self.chat_scroll = self.chat_scroll.saturating_add(3).min(max);
-                    if self.chat_scroll >= max {
-                        self.chat_auto_scroll = true;
-                    }
-                }
+                FocusPane::Chat => self.scroll_chat(true, 3),
             },
             MouseEventKind::ScrollUp => match target_pane {
                 FocusPane::Posts => self.select_prev_post(),
                 FocusPane::Preview => self.preview_scroll = self.preview_scroll.saturating_sub(3),
-                FocusPane::Chat => {
-                    if self.chat_auto_scroll {
-                        self.chat_scroll = self.last_chat_max_scroll.get();
-                        self.chat_auto_scroll = false;
-                    }
-                    self.chat_scroll = self.chat_scroll.saturating_sub(3);
-                }
+                FocusPane::Chat => self.scroll_chat(false, 3),
             },
             _ => {}
         }
     }
 
+    /// Scroll the transcript; scrolling down to the end resumes following new output.
+    fn scroll_chat(&mut self, down: bool, amount: u16) {
+        let max = self.last_chat_max_scroll.get();
+        if self.chat_auto_scroll {
+            self.chat_scroll = max;
+        }
+        self.chat_scroll = if down {
+            self.chat_scroll.saturating_add(amount).min(max)
+        } else {
+            self.chat_scroll.saturating_sub(amount)
+        };
+        self.chat_auto_scroll = down && self.chat_scroll >= max;
+    }
+
     fn open_inline_editor(&mut self) {
-        let Some(post) = self.selected_post().cloned() else {
-            self.set_toast("No post selected", ToastKind::Warning);
-            return;
+        let Some(post) = self.selected_post() else {
+            return self.warn_no_post();
         };
         let raw = fs::read_to_string(&post.path).unwrap_or_else(|_| post.raw.clone());
-        let mtime = fs::metadata(&post.path).ok().and_then(|m| m.modified().ok());
-        self.inline_editor = Some(InlineEditor::open(post.slug, post.path, mtime, &raw));
+        let mtime = file_mtime(&post.path);
+        self.inline_editor = Some(InlineEditor::open(
+            post.slug.clone(),
+            post.path.clone(),
+            mtime,
+            &raw,
+        ));
         self.focus = FocusPane::Preview;
     }
 
@@ -1417,10 +1445,8 @@ impl App {
                 let expected_mtime = ed.loaded_mtime;
                 let text = ed.text();
 
-                let current_mtime = fs::metadata(&target_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-                if !force && expected_mtime.is_some() && current_mtime != expected_mtime {
+                if !force && expected_mtime.is_some() && file_mtime(&target_path) != expected_mtime
+                {
                     ed.save_conflict = true;
                     self.set_toast(
                         "File changed on disk! Press Ctrl+F to overwrite or Esc to discard.",
@@ -1583,10 +1609,7 @@ impl App {
                     return;
                 }
 
-                let current_mtime = fs::metadata(&target_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-                if form.loaded_mtime.is_some() && current_mtime != form.loaded_mtime {
+                if form.loaded_mtime.is_some() && file_mtime(&target_path) != form.loaded_mtime {
                     form.error = Some(
                         "File changed on disk while editing — press Esc and reopen [m]".to_string(),
                     );
@@ -1632,138 +1655,170 @@ impl App {
     }
 
     fn handle_chat_key(&mut self, key: KeyEvent) {
-        // Allow cycling panes even when a permission is pending so user can inspect the post first
-        if key.code == KeyCode::Tab {
-            self.cycle_focus();
-            return;
-        }
-        if key.code == KeyCode::BackTab {
-            self.cycle_focus_reverse();
-            return;
-        }
-
-        if let Some(perm) = self.pending_permissions.front().cloned() {
-            match key.code {
-                KeyCode::Char('y') => {
-                    if let Some(chosen) = pick_allow_option(&perm.options, false) {
-                        self.pending_permissions.pop_front();
-                        self.harness.send(HarnessCommand::RespondPermission {
-                            request_id: perm.request_id,
-                            option_id: Some(chosen),
-                        });
-                    } else {
-                        self.set_toast("Agent offered no allow option", ToastKind::Warning);
-                    }
-                    return;
-                }
-                KeyCode::Char('a') => {
-                    if let Some(chosen) = pick_allow_option(&perm.options, true) {
-                        self.pending_permissions.pop_front();
-                        self.harness.send(HarnessCommand::RespondPermission {
-                            request_id: perm.request_id,
-                            option_id: Some(chosen),
-                        });
-                    } else {
-                        self.set_toast("Agent offered no allow-always option", ToastKind::Warning);
-                    }
-                    return;
-                }
-                KeyCode::Char('n') => {
-                    self.pending_permissions.pop_front();
-                    let reject = pick_reject_option(&perm.options);
-                    self.harness.send(HarnessCommand::RespondPermission {
-                        request_id: perm.request_id,
-                        option_id: reject,
-                    });
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.chat_open = false;
-                    self.focus = FocusPane::Preview;
-                    return;
-                }
-                _ => return,
-            }
-        }
-
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let answering = !self.pending_permissions.is_empty();
         match key.code {
+            // Allow cycling panes even when a permission is pending so user can inspect the post first
+            KeyCode::Tab => self.cycle_focus(),
+            KeyCode::BackTab => self.cycle_focus_reverse(),
             KeyCode::Esc => {
                 self.chat_open = false;
                 self.focus = FocusPane::Preview;
             }
-            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if matches!(
-                    self.harness_status,
-                    HarnessStatus::Thinking | HarnessStatus::Connecting
-                ) {
-                    if self.harness_status == HarnessStatus::Thinking {
-                        self.cancel_requested_at = Some(Instant::now());
-                    }
-                    self.harness.send(HarnessCommand::Cancel);
-                    self.set_toast("Stopping AI request...", ToastKind::Info);
-                } else {
+            KeyCode::Char('y') if ctrl => self.toggle_auto_approve(),
+            KeyCode::Char('x') if ctrl => {
+                if !self.stop_ai_turn() && !answering {
                     self.set_toast("No active AI request to stop", ToastKind::Info);
                 }
             }
-            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.open_provider_picker();
+
+            // While a permission prompt is showing, the remaining keys only answer it.
+            KeyCode::Char('y') if answering => self.answer_permission(false),
+            KeyCode::Char('a') if answering && !ctrl => self.answer_permission(true),
+            KeyCode::Char('A') if answering && !ctrl => self.enable_auto_from_permission_prompt(),
+            KeyCode::Char('n') if answering && !ctrl => {
+                if let Some(perm) = self.pending_permissions.pop_front() {
+                    let reject = pick_reject_option(&perm.options);
+                    self.respond_permission(perm.request_id, reject);
+                }
             }
-            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            _ if answering => {}
+
+            KeyCode::Char('p') if ctrl => self.open_provider_picker(),
+            KeyCode::Char('r') if ctrl => {
                 self.chat_messages.clear();
                 self.thought_preview = None;
-                self.cancel_pending_permissions();
-                self.finalize_active_snapshot(false);
-                self.cancel_requested_at = None;
+                self.abort_active_turn();
                 self.harness.send(HarnessCommand::ResetSession);
                 self.set_toast("Started a fresh AI session", ToastKind::Info);
             }
             KeyCode::F(5) => {
-                self.cancel_pending_permissions();
-                self.finalize_active_snapshot(false);
-                self.cancel_requested_at = None;
+                self.abort_active_turn();
                 self.harness.send(HarnessCommand::Connect);
                 self.set_toast(
                     format!("Reconnecting {}...", self.harness.provider.display_name),
                     ToastKind::Info,
                 );
             }
-            KeyCode::PageUp => {
-                if self.chat_auto_scroll {
-                    self.chat_scroll = self.last_chat_max_scroll.get();
-                    self.chat_auto_scroll = false;
-                }
-                self.chat_scroll = self.chat_scroll.saturating_sub(8);
-            }
-            KeyCode::PageDown => {
-                if self.chat_auto_scroll {
-                    self.chat_scroll = self.last_chat_max_scroll.get();
-                    self.chat_auto_scroll = false;
-                }
-                let max = self.last_chat_max_scroll.get();
-                self.chat_scroll = self.chat_scroll.saturating_add(8).min(max);
-                if self.chat_scroll >= max {
-                    self.chat_auto_scroll = true;
-                }
-            }
+            KeyCode::PageUp => self.scroll_chat(false, 8),
+            KeyCode::PageDown => self.scroll_chat(true, 8),
             KeyCode::Backspace => {
                 self.chat_input.pop();
             }
-            KeyCode::Enter => {
-                self.send_chat_prompt();
-            }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
-                self.chat_input.push(c);
-            }
+            KeyCode::Enter => self.send_chat_prompt(),
+            KeyCode::Char(c) if !ctrl && !c.is_control() => self.chat_input.push(c),
             _ => {}
+        }
+    }
+
+    /// Stop the turn in flight, if any. Returns whether there was one.
+    fn stop_ai_turn(&mut self) -> bool {
+        let thinking = self.harness_status == HarnessStatus::Thinking;
+        if !thinking && self.harness_status != HarnessStatus::Connecting {
+            return false;
+        }
+        if thinking {
+            self.cancel_requested_at = Some(Instant::now());
+        }
+        self.cancel_pending_permissions();
+        self.harness.send(HarnessCommand::Cancel);
+        self.set_toast("Stopping AI request...", ToastKind::Info);
+        true
+    }
+
+    /// Answer the front permission prompt with the agent's allow option (once, or always).
+    fn answer_permission(&mut self, always: bool) {
+        let chosen = self
+            .pending_permissions
+            .front()
+            .and_then(|perm| pick_allow_option(&perm.options, always));
+        if chosen.is_none() {
+            let message = if always {
+                "Agent offered no allow-always option"
+            } else {
+                "Agent offered no allow option"
+            };
+            self.set_toast(message, ToastKind::Warning);
+        } else if let Some(perm) = self.pending_permissions.pop_front() {
+            self.respond_permission(perm.request_id, chosen);
         }
     }
 
     fn cancel_pending_permissions(&mut self) {
         while let Some(perm) = self.pending_permissions.pop_front() {
-            self.harness.send(HarnessCommand::RespondPermission {
-                request_id: perm.request_id,
-                option_id: None,
-            });
+            self.respond_permission(perm.request_id, None);
+        }
+    }
+
+    fn approve_pending_permissions(&mut self) -> usize {
+        let mut remaining = VecDeque::new();
+        while let Some(perm) = self.pending_permissions.pop_front() {
+            match pick_allow_option(&perm.options, false) {
+                Some(chosen) => self.respond_permission(perm.request_id, Some(chosen)),
+                None => remaining.push_back(perm),
+            }
+        }
+        let left = remaining.len();
+        self.pending_permissions = remaining;
+        left
+    }
+
+    pub fn toggle_auto_approve(&mut self) {
+        let next = !self.harness.provider.auto_approve;
+        self.set_active_auto_approve(next);
+    }
+
+    fn enable_auto_from_permission_prompt(&mut self) {
+        self.set_active_auto_approve(true);
+        if !self.pending_permissions.is_empty() {
+            self.set_toast("Auto ON · prompt needs [n]", ToastKind::Warning);
+        }
+    }
+
+    pub fn set_active_auto_approve(&mut self, enabled: bool) {
+        let active_key = provider_key(&self.harness.provider).to_string();
+        self.session_auto_explicit
+            .insert(canonical_provider_id(&active_key));
+        self.project
+            .config
+            .ai
+            .set_provider_auto_approve(&active_key, enabled);
+        self.harness.provider.auto_approve = enabled;
+        self.harness.send(HarnessCommand::SetAutoApprove(enabled));
+        let unapprovable_left = if enabled {
+            self.approve_pending_permissions()
+        } else {
+            0
+        };
+        let next_turn = self.harness.provider.protocol != ProviderProtocol::Acp
+            && self.harness_status == HarnessStatus::Thinking;
+        let is_codex = self.harness.provider.protocol == ProviderProtocol::CodexJsonl;
+
+        if enabled {
+            if unapprovable_left > 0 {
+                self.set_toast("Auto ON · prompt needs [n]", ToastKind::Warning);
+            } else if is_codex {
+                let msg = if next_turn {
+                    "Auto ON next turn (no sandbox)"
+                } else {
+                    "Auto ON (no sandbox) · ^P ^S saves"
+                };
+                self.set_toast(msg, ToastKind::Warning);
+            } else {
+                let msg = if next_turn {
+                    "Auto ON (next turn) · ^P ^S saves"
+                } else {
+                    "Auto ON · ^P ^S saves"
+                };
+                self.set_toast(msg, ToastKind::Success);
+            }
+        } else {
+            let msg = if next_turn {
+                "Auto OFF (next turn)"
+            } else {
+                "Auto OFF"
+            };
+            self.set_toast(msg, ToastKind::Info);
         }
     }
 
@@ -1811,13 +1866,10 @@ impl App {
                 after_raw: None,
             });
         self.active_turn_path = Some(post.path.clone());
+        self.active_turn_auto_approve = Some(self.harness.provider.auto_approve);
 
         self.chat_input.clear();
-        self.chat_messages.push(ChatMessage {
-            role: ChatRole::User,
-            content: prompt.clone(),
-        });
-        self.chat_auto_scroll = true;
+        self.push_chat(ChatRole::User, prompt.clone());
 
         let schema = self.describe_frontmatter_schema();
         let context = PostContext {
@@ -1854,34 +1906,15 @@ impl App {
     pub fn open_git_publish(&mut self) {
         self.git_generation = self.git_generation.wrapping_add(1);
         let gen_id = self.git_generation;
-        if let Some(in_flight) = self.git_action_busy.clone() {
-            // A previous commit/push is still running in the background; show busy state
-            // and wait for its ActionFinished event instead of racing a concurrent write.
-            self.modal = Modal::GitPublish(Box::new(GitPublishState {
-                generation: gen_id,
-                status: None,
-                selected_idx: 0,
-                editing_message: false,
-                message_input: String::new(),
-                message_cursor: 0,
-                message_touched: false,
-                busy: Some(in_flight),
-                error: None,
-            }));
-            return;
+        // A previous commit/push may still be running in the background; then show its busy state
+        // and wait for its ActionFinished event instead of racing a concurrent write.
+        let in_flight = self.git_action_busy.clone();
+        let loading = in_flight.is_none();
+        let busy = in_flight.unwrap_or_else(|| "Loading git status...".to_string());
+        self.modal = Modal::GitPublish(Box::new(GitPublishState::new(gen_id, busy)));
+        if loading {
+            self.spawn_git_status_load(gen_id);
         }
-        self.modal = Modal::GitPublish(Box::new(GitPublishState {
-            generation: gen_id,
-            status: None,
-            selected_idx: 0,
-            editing_message: false,
-            message_input: String::new(),
-            message_cursor: 0,
-            message_touched: false,
-            busy: Some("Loading git status...".to_string()),
-            error: None,
-        }));
-        self.spawn_git_status_load(gen_id);
     }
 
     fn spawn_git_status_load(&self, gen_id: u64) {
@@ -1899,7 +1932,7 @@ impl App {
     pub fn on_git_event(&mut self, gen_id: u64, event: GitEvent) {
         match event {
             GitEvent::StatusLoaded(res) => {
-                let Modal::GitPublish(mut state) = self.modal.clone() else {
+                let Modal::GitPublish(state) = &mut self.modal else {
                     return;
                 };
                 if state.generation != gen_id || self.git_action_busy.is_some() {
@@ -1907,29 +1940,12 @@ impl App {
                 }
                 state.busy = None;
                 match res {
-                    Ok(mut status) => {
-                        preserve_git_selections(state.status.as_ref(), &mut status);
-                        let suggested = suggest_commit_message(
-                            &status.files,
-                            status.content_rel_prefix.as_deref(),
-                        );
-                        state.selected_idx = state
-                            .selected_idx
-                            .min(status.files.len().saturating_sub(1));
-                        if !state.message_touched {
-                            state.set_message(suggested);
-                        }
-                        if status.files.is_empty() {
-                            state.editing_message = false;
-                        }
-                        state.status = Some(status);
+                    Ok(status) => {
+                        state.adopt_status(status, true);
                         state.error = None;
                     }
-                    Err(err) => {
-                        state.error = Some(err);
-                    }
+                    Err(err) => state.error = Some(err),
                 }
-                self.modal = Modal::GitPublish(state);
             }
             GitEvent::ActionFinished {
                 committed,
@@ -1939,7 +1955,10 @@ impl App {
                 error,
             } => {
                 self.git_action_busy = None;
-                let has_open_modal = matches!(&self.modal, Modal::GitPublish(_));
+                let open_state = match &mut self.modal {
+                    Modal::GitPublish(state) => Some(state),
+                    _ => None,
+                };
 
                 if let Some(err) = error {
                     let full_err = if committed {
@@ -1947,223 +1966,121 @@ impl App {
                     } else {
                         err
                     };
-                    if has_open_modal {
-                        if let Modal::GitPublish(mut state) = self.modal.clone() {
-                            state.busy = None;
-                            if let Some(mut st) = refreshed {
-                                if !committed {
-                                    preserve_git_selections(state.status.as_ref(), &mut st);
-                                }
-                                state.selected_idx =
-                                    state.selected_idx.min(st.files.len().saturating_sub(1));
-                                if committed {
-                                    state.message_touched = false;
-                                }
-                                if committed || !state.message_touched {
-                                    let suggested = suggest_commit_message(
-                                        &st.files,
-                                        st.content_rel_prefix.as_deref(),
-                                    );
-                                    state.set_message(suggested);
-                                }
-                                if st.files.is_empty() {
-                                    state.editing_message = false;
-                                }
-                                state.status = Some(st);
-                            }
-                            state.error = Some(full_err);
-                            self.modal = Modal::GitPublish(state);
-                        }
-                    } else {
+                    let Some(state) = open_state else {
                         self.set_toast(format!("Git failed: {full_err}"), ToastKind::Error);
+                        return;
+                    };
+                    state.busy = None;
+                    if let Some(status) = refreshed {
+                        // A commit consumed the old message and selection; a failure before it did not.
+                        state.message_touched &= !committed;
+                        state.adopt_status(status, !committed);
                     }
+                    state.error = Some(full_err);
                     return;
                 }
 
                 if pushed {
-                    if has_open_modal {
+                    if open_state.is_some() {
                         self.modal = Modal::None;
                     }
-                    self.set_toast(summary, ToastKind::Success);
-                } else {
-                    if has_open_modal
-                        && let Modal::GitPublish(mut state) = self.modal.clone()
-                    {
-                        state.busy = None;
-                        state.error = None;
-                        state.message_touched = false;
-                        if let Some(st) = refreshed {
-                            state.selected_idx =
-                                state.selected_idx.min(st.files.len().saturating_sub(1));
-                            let suggested = suggest_commit_message(
-                                &st.files,
-                                st.content_rel_prefix.as_deref(),
-                            );
-                            state.set_message(suggested);
-                            if st.files.is_empty() {
-                                state.editing_message = false;
-                            }
-                            state.status = Some(st);
-                        }
-                        self.modal = Modal::GitPublish(state);
+                } else if let Some(state) = open_state {
+                    state.busy = None;
+                    state.error = None;
+                    state.message_touched = false;
+                    if let Some(status) = refreshed {
+                        state.adopt_status(status, false);
                     }
-                    self.set_toast(summary, ToastKind::Success);
                 }
+                self.set_toast(summary, ToastKind::Success);
             }
         }
     }
 
     fn handle_git_publish_key(&mut self, key: KeyEvent) {
-        let Modal::GitPublish(mut state) = self.modal.clone() else {
-            return;
-        };
-
         if key.code == KeyCode::Esc {
             self.modal = Modal::None;
             return;
         }
-
-        if state.busy.is_some() || self.git_action_busy.is_some() {
+        // Taken out for the duration of the key press so `self` stays free for git actions.
+        let Modal::GitPublish(mut state) = std::mem::replace(&mut self.modal, Modal::None) else {
             return;
+        };
+        if state.busy.is_none() && self.git_action_busy.is_none() {
+            self.apply_git_publish_key(&mut state, key);
         }
+        self.modal = Modal::GitPublish(state);
+    }
 
-        let has_files = state
-            .status
-            .as_ref()
-            .is_some_and(|s| !s.files.is_empty());
+    fn apply_git_publish_key(&mut self, state: &mut GitPublishState, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let len = state.file_count();
+        let has_files = len > 0;
+
+        if state.editing_message {
+            let edit = edit_line(&mut state.message_input, &mut state.message_cursor, key);
+            if let LineEdit::Edited { changed } = edit {
+                state.message_touched |= changed;
+                state.error = None;
+            }
+            if !matches!(edit, LineEdit::Ignored) {
+                return;
+            }
+        }
+        let in_list = !state.editing_message && has_files;
 
         match key.code {
             KeyCode::Tab | KeyCode::BackTab if has_files => {
                 state.editing_message = !state.editing_message;
                 state.error = None;
             }
-            KeyCode::Down if !state.editing_message && has_files => {
-                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
-                if len > 0 {
-                    state.selected_idx = (state.selected_idx + 1) % len;
-                }
+            KeyCode::Down | KeyCode::Char('j') if in_list => {
+                state.selected_idx = (state.selected_idx + 1) % len;
             }
-            KeyCode::Up if !state.editing_message && has_files => {
-                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
-                if len > 0 {
-                    state.selected_idx = (state.selected_idx + len - 1) % len;
-                }
+            KeyCode::Up | KeyCode::Char('k') if in_list => {
+                state.selected_idx = (state.selected_idx + len - 1) % len;
             }
-            KeyCode::PageDown if !state.editing_message && has_files => {
-                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
-                if len > 0 {
-                    state.selected_idx = (state.selected_idx + 8).min(len - 1);
-                }
+            KeyCode::PageDown if in_list => {
+                state.selected_idx = (state.selected_idx + 8).min(len - 1);
             }
-            KeyCode::PageUp if !state.editing_message && has_files => {
-                state.selected_idx = state.selected_idx.saturating_sub(8);
-            }
-            KeyCode::Char('g') if !state.editing_message && has_files => {
-                state.selected_idx = 0;
-            }
-            KeyCode::Char('G') if !state.editing_message && has_files => {
-                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
-                state.selected_idx = len.saturating_sub(1);
-            }
-            KeyCode::Char('j') if !state.editing_message && has_files => {
-                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
-                if len > 0 {
-                    state.selected_idx = (state.selected_idx + 1) % len;
-                }
-            }
-            KeyCode::Char('k') if !state.editing_message && has_files => {
-                let len = state.status.as_ref().map(|s| s.files.len()).unwrap_or(0);
-                if len > 0 {
-                    state.selected_idx = (state.selected_idx + len - 1) % len;
-                }
-            }
-            KeyCode::Char(' ') if !state.editing_message && has_files => {
-                let mut err_msg = None;
+            KeyCode::PageUp if in_list => state.selected_idx = state.selected_idx.saturating_sub(8),
+            KeyCode::Char('g') if in_list => state.selected_idx = 0,
+            KeyCode::Char('G') if in_list => state.selected_idx = len - 1,
+            KeyCode::Char(' ') if in_list => {
+                state.error = None;
                 if let Some(status) = state.status.as_mut()
                     && let Some(file) = status.files.get_mut(state.selected_idx)
                 {
                     if file.kind == GitFileKind::Unmerged {
-                        err_msg = Some("Resolve merge conflicts before committing.".to_string());
+                        state.error = Some("Resolve merge conflicts before committing.".to_string());
                     } else {
                         file.selected = !file.selected;
                     }
                 }
-                state.error = err_msg;
                 state.refresh_suggested_message();
             }
-            KeyCode::Char('a') if !state.editing_message && has_files => {
+            KeyCode::Char('a') if in_list => {
                 if let Some(status) = state.status.as_mut() {
-                    let all_non_internal_selected = status
-                        .files
-                        .iter()
-                        .filter(|f| !f.is_galley_internal && f.kind != GitFileKind::Unmerged)
-                        .all(|f| f.selected);
-                    for f in &mut status.files {
-                        if f.kind == GitFileKind::Unmerged || f.is_galley_internal {
-                            continue;
-                        }
-                        f.selected = !all_non_internal_selected;
+                    let toggleable = |f: &GitChangedFile| {
+                        !f.is_galley_internal && f.kind != GitFileKind::Unmerged
+                    };
+                    let select = !status.files.iter().filter(|f| toggleable(f)).all(|f| f.selected);
+                    for f in status.files.iter_mut().filter(|f| toggleable(f)) {
+                        f.selected = select;
                     }
                 }
                 state.error = None;
                 state.refresh_suggested_message();
             }
-            KeyCode::Char('r')
-                if !state.editing_message && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
+            KeyCode::Char('r') if !state.editing_message && !ctrl => {
                 state.busy = Some("Refreshing git status...".to_string());
                 state.error = None;
-                let gen_id = state.generation;
-                self.modal = Modal::GitPublish(state);
-                self.spawn_git_status_load(gen_id);
-                return;
+                self.spawn_git_status_load(state.generation);
             }
-            KeyCode::Left if state.editing_message => {
-                state.message_cursor = state.message_cursor.saturating_sub(1);
-            }
-            KeyCode::Right if state.editing_message => {
-                let len = state.message_input.chars().count();
-                state.message_cursor = (state.message_cursor + 1).min(len);
-            }
-            KeyCode::Home if state.editing_message => {
-                state.message_cursor = 0;
-            }
-            KeyCode::End if state.editing_message => {
-                state.message_cursor = state.message_input.chars().count();
-            }
-            KeyCode::Char('u')
-                if state.editing_message && key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                state.set_message(String::new());
-                state.message_touched = true;
-                state.error = None;
-            }
-            KeyCode::Backspace if state.editing_message => {
-                state.backspace();
-                state.error = None;
-            }
-            KeyCode::Delete if state.editing_message => {
-                state.delete_forward();
-                state.error = None;
-            }
-            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.trigger_git_publish(&mut state, false);
-            }
-            KeyCode::Enter => {
-                self.trigger_git_publish(&mut state, true);
-            }
-            KeyCode::Char(c)
-                if state.editing_message
-                    && !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !c.is_control() =>
-            {
-                state.insert_char(c);
-                state.error = None;
-            }
+            KeyCode::Char('s') if ctrl => self.trigger_git_publish(state, false),
+            KeyCode::Enter => self.trigger_git_publish(state, true),
             _ => {}
         }
-
-        self.modal = Modal::GitPublish(state);
     }
 
     fn trigger_git_publish(&mut self, state: &mut GitPublishState, push_after: bool) {
@@ -2176,116 +2093,43 @@ impl App {
             return;
         };
 
-        if status.is_detached {
-            state.error =
-                Some("Cannot commit or push from a detached HEAD. Check out a branch first.".into());
-            return;
-        }
-        if status.has_unmerged || status.in_merge_or_rebase {
-            state.error = Some(
-                "Repository has an unfinished merge or rebase. Finish it in your terminal first."
-                    .into(),
-            );
-            return;
-        }
-
-        let selected_files: Vec<GitChangedFile> = status
-            .files
-            .iter()
-            .filter(|f| f.selected)
-            .cloned()
-            .collect();
-
-        if push_after && status.upstream.is_none() && status.default_remote.is_none() {
-            state.error = Some(
-                "No git remote configured. Use Ctrl+S to commit locally or add an origin remote."
-                    .into(),
-            );
-            return;
-        }
-
-        // Push-only path: no files checked, but local branch has commits ready to push.
-        if selected_files.is_empty() {
-            if push_after && status.can_push_existing_commits() {
-                state.error = None;
-                let target = status
-                    .upstream
-                    .clone()
-                    .or_else(|| {
-                        status
-                            .default_remote
-                            .as_ref()
-                            .map(|r| format!("{r}/{}", status.branch))
-                    })
-                    .unwrap_or_else(|| "remote".to_string());
-                let busy_msg = format!("Pushing to {target}...");
-                state.busy = Some(busy_msg.clone());
-                self.git_action_busy = Some(busy_msg);
-                let gen_id = state.generation;
-                let tx = self.git_tx.clone();
-                let root = self.project.root.clone();
-                let content_path = self.project.content_path();
-                tokio::spawn(async move {
-                    match git::push_branch(&status).await {
-                        Ok(dest) => {
-                            let refreshed = git::load_status(&root, &content_path).await.ok();
-                            let summary = if status.ahead > 0 {
-                                let plural = if status.ahead == 1 { "" } else { "s" };
-                                format!("Pushed {} commit{plural} to {dest}", status.ahead)
-                            } else {
-                                format!("Pushed branch '{}' to {dest}", status.branch)
-                            };
-                            let _ = tx.send((
-                                gen_id,
-                                GitEvent::ActionFinished {
-                                    committed: false,
-                                    pushed: true,
-                                    summary,
-                                    refreshed,
-                                    error: None,
-                                },
-                            ));
-                        }
-                        Err(err) => {
-                            let refreshed = git::load_status(&root, &content_path).await.ok();
-                            let _ = tx.send((
-                                gen_id,
-                                GitEvent::ActionFinished {
-                                    committed: false,
-                                    pushed: false,
-                                    summary: String::new(),
-                                    refreshed,
-                                    error: Some(err.to_string()),
-                                },
-                            ));
-                        }
-                    }
-                });
-                return;
-            }
-            if status.files.is_empty() {
-                if status.can_push_existing_commits() {
-                    state.error = Some(
-                        "Working tree is clean. Press Enter to push existing commits.".to_string(),
-                    );
-                } else {
-                    state.error = Some("Nothing to commit or push.".to_string());
-                }
-            } else {
-                state.error = Some("Select at least one file with Space to commit.".to_string());
-            }
-            return;
-        }
-
+        let selected_files: Vec<GitChangedFile> =
+            status.files.iter().filter(|f| f.selected).cloned().collect();
         let commit_msg = state.message_input.trim().to_string();
-        if commit_msg.is_empty() {
-            state.editing_message = true;
-            state.error = Some("Enter a commit message before committing.".to_string());
+        // Push-only path: no files checked, but local branch has commits ready to push.
+        let push_only =
+            selected_files.is_empty() && push_after && status.can_push_existing_commits();
+
+        let blocker = if status.is_detached {
+            Some("Cannot commit or push from a detached HEAD. Check out a branch first.")
+        } else if status.has_unmerged || status.in_merge_or_rebase {
+            Some("Repository has an unfinished merge or rebase. Finish it in your terminal first.")
+        } else if push_after && status.upstream.is_none() && status.default_remote.is_none() {
+            Some("No git remote configured. Use Ctrl+S to commit locally or add an origin remote.")
+        } else if push_only {
+            None
+        } else if !selected_files.is_empty() {
+            // A missing message is fixed right here in the modal, so move the focus to its input.
+            state.editing_message |= commit_msg.is_empty();
+            commit_msg
+                .is_empty()
+                .then_some("Enter a commit message before committing.")
+        } else if !status.files.is_empty() {
+            Some("Select at least one file with Space to commit.")
+        } else if status.can_push_existing_commits() {
+            Some("Working tree is clean. Press Enter to push existing commits.")
+        } else {
+            Some("Nothing to commit or push.")
+        };
+        if let Some(message) = blocker {
+            state.error = Some(message.to_string());
             return;
         }
 
         state.error = None;
-        let busy_msg = if push_after {
+        let busy_msg = if push_only {
+            format!("Pushing to {}...", status.push_target())
+        } else if push_after {
             "Committing and pushing...".to_string()
         } else {
             "Committing...".to_string()
@@ -2299,95 +2143,70 @@ impl App {
         let content_path = self.project.content_path();
 
         tokio::spawn(async move {
-            let sha = match git::commit_files(
-                &status.repo_root,
-                &status.files,
-                &selected_files,
-                &commit_msg,
-            )
-            .await
-            {
-                Ok(sha) => sha,
-                Err(err) => {
-                    let refreshed = git::load_status(&root, &content_path).await.ok();
-                    let _ = tx.send((
-                        gen_id,
-                        GitEvent::ActionFinished {
-                            committed: false,
-                            pushed: false,
-                            summary: String::new(),
-                            refreshed,
-                            error: Some(err.to_string()),
-                        },
-                    ));
-                    return;
+            let (committed, pushed, summary, error) = if push_only {
+                match git::push_branch(&status).await {
+                    Ok(dest) if status.ahead > 0 => {
+                        let plural = if status.ahead == 1 { "" } else { "s" };
+                        let summary = format!("Pushed {} commit{plural} to {dest}", status.ahead);
+                        (false, true, summary, None)
+                    }
+                    Ok(dest) => {
+                        let summary = format!("Pushed branch '{}' to {dest}", status.branch);
+                        (false, true, summary, None)
+                    }
+                    Err(err) => (false, false, String::new(), Some(err.to_string())),
+                }
+            } else {
+                match git::commit_files(&status.repo_root, &status.files, &selected_files, &commit_msg)
+                    .await
+                {
+                    Err(err) => (false, false, String::new(), Some(err.to_string())),
+                    Ok(sha) if !push_after => {
+                        let summary = format!("Committed {sha} locally (press Enter to push)");
+                        (true, false, summary, None)
+                    }
+                    Ok(sha) => {
+                        let push_status = git::load_status(&root, &content_path)
+                            .await
+                            .unwrap_or(status);
+                        match git::push_branch(&push_status).await {
+                            Ok(dest) => {
+                                let summary = format!("Committed {sha} and pushed to {dest}");
+                                (true, true, summary, None)
+                            }
+                            Err(err) => {
+                                let summary = format!("Committed {sha}, but push failed");
+                                (true, false, summary, Some(err.to_string()))
+                            }
+                        }
+                    }
                 }
             };
-
-            if !push_after {
-                let refreshed = git::load_status(&root, &content_path).await.ok();
-                let _ = tx.send((
-                    gen_id,
-                    GitEvent::ActionFinished {
-                        committed: true,
-                        pushed: false,
-                        summary: format!("Committed {sha} locally (press Enter to push)"),
-                        refreshed,
-                        error: None,
-                    },
-                ));
-                return;
-            }
-
-            let push_status = git::load_status(&root, &content_path)
-                .await
-                .unwrap_or(status);
-            match git::push_branch(&push_status).await {
-                Ok(dest) => {
-                    let refreshed = git::load_status(&root, &content_path).await.ok();
-                    let _ = tx.send((
-                        gen_id,
-                        GitEvent::ActionFinished {
-                            committed: true,
-                            pushed: true,
-                            summary: format!("Committed {sha} and pushed to {dest}"),
-                            refreshed,
-                            error: None,
-                        },
-                    ));
-                }
-                Err(err) => {
-                    let refreshed = git::load_status(&root, &content_path).await.ok();
-                    let _ = tx.send((
-                        gen_id,
-                        GitEvent::ActionFinished {
-                            committed: true,
-                            pushed: false,
-                            summary: format!("Committed {sha}, but push failed"),
-                            refreshed,
-                            error: Some(err.to_string()),
-                        },
-                    ));
-                }
-            }
+            let refreshed = git::load_status(&root, &content_path).await.ok();
+            let event = GitEvent::ActionFinished {
+                committed,
+                pushed,
+                summary,
+                refreshed,
+                error,
+            };
+            let _ = tx.send((gen_id, event));
         });
     }
 
     pub fn open_trash_modal(&mut self) {
         match list_trashed_posts(&self.project.root, &self.project.config) {
             Ok(items) => {
-                let preview_text = items
-                    .first()
-                    .map(|item| load_trashed_preview(&self.project.root, item))
-                    .unwrap_or_default();
-                self.modal = Modal::Trash(Box::new(TrashModalState {
+                let mut state = TrashModalState {
                     items,
                     selected: 0,
-                    preview_text,
+                    preview_text: String::new(),
                     preview_scroll: 0,
                     confirm: TrashConfirm::None,
                     error: None,
-                }));
+                };
+                self.reload_trash_preview(&mut state);
+                self.modal = Modal::Trash(Box::new(state));
             }
             Err(err) => {
                 self.set_toast(format!("Failed to read trash: {err}"), ToastKind::Error);
@@ -2395,7 +2214,9 @@ impl App {
         }
     }
 
+    /// Clamp the selection to the list and load the selected item's preview.
     fn reload_trash_preview(&self, state: &mut TrashModalState) {
+        state.selected = state.selected.min(state.items.len().saturating_sub(1));
         state.preview_scroll = 0;
         state.preview_text = state
             .items
@@ -2407,183 +2228,159 @@ impl App {
     fn refresh_trash_items(&self, state: &mut TrashModalState) {
         if let Ok(fresh) = list_trashed_posts(&self.project.root, &self.project.config) {
             state.items = fresh;
-            if state.selected >= state.items.len() {
-                state.selected = state.items.len().saturating_sub(1);
-            }
             self.reload_trash_preview(state);
         }
     }
 
     fn handle_trash_key(&mut self, key: KeyEvent) {
-        let Modal::Trash(mut state) = self.modal.clone() else {
+        // Taken out for the duration of the key press so `self` stays free for file operations.
+        let Modal::Trash(mut state) = std::mem::replace(&mut self.modal, Modal::None) else {
             return;
         };
+        if self.apply_trash_key(&mut state, key) {
+            self.modal = Modal::Trash(state);
+        }
+    }
+
+    /// Returns whether the trash modal stays open.
+    fn apply_trash_key(&mut self, state: &mut TrashModalState, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
         if state.confirm != TrashConfirm::None {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    match state.confirm {
-                        TrashConfirm::DeleteOne => {
-                            if let Some(item) = state.items.get(state.selected).cloned() {
-                                match permanently_delete_trashed(&self.project.root, &item) {
-                                    Ok(()) => {
-                                        state.items.remove(state.selected);
-                                        if state.selected >= state.items.len() {
-                                            state.selected = state.items.len().saturating_sub(1);
-                                        }
-                                        self.reload_trash_preview(&mut state);
-                                        state.confirm = TrashConfirm::None;
-                                        state.error = None;
-                                        self.set_toast(
-                                            format!("Permanently deleted '{}'", item.slug),
-                                            ToastKind::Info,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        state.confirm = TrashConfirm::None;
-                                        self.refresh_trash_items(&mut state);
-                                        state.error = Some(err.to_string());
-                                    }
-                                }
-                            } else {
-                                state.confirm = TrashConfirm::None;
-                            }
-                        }
-                        TrashConfirm::EmptyAll => match empty_trash(&self.project.root) {
-                            Ok(count) => {
-                                let plural = if count == 1 { "" } else { "s" };
-                                self.modal = Modal::None;
+            if ctrl {
+                return true;
+            }
+            let failure = match key.code {
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => None,
+                KeyCode::Char('y') | KeyCode::Char('Y') => match state.confirm {
+                    TrashConfirm::DeleteOne => {
+                        let Some(item) = state.items.get(state.selected).cloned() else {
+                            state.confirm = TrashConfirm::None;
+                            return true;
+                        };
+                        match permanently_delete_trashed(&self.project.root, &item) {
+                            Ok(()) => {
+                                state.items.remove(state.selected);
+                                self.reload_trash_preview(state);
                                 self.set_toast(
-                                    format!(
-                                        "Emptied trash ({count} post{plural} permanently deleted)"
-                                    ),
+                                    format!("Permanently deleted '{}'", item.slug),
                                     ToastKind::Info,
                                 );
-                                return;
+                                None
                             }
-                            Err(err) => {
-                                state.confirm = TrashConfirm::None;
-                                self.refresh_trash_items(&mut state);
-                                state.error = Some(err.to_string());
-                            }
-                        },
-                        TrashConfirm::None => {}
+                            Err(err) => Some(err),
+                        }
                     }
-                    self.modal = Modal::Trash(state);
-                    return;
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    state.confirm = TrashConfirm::None;
-                    state.error = None;
-                    self.modal = Modal::Trash(state);
-                    return;
-                }
-                _ => return,
+                    _ => match empty_trash(&self.project.root) {
+                        Ok(count) => {
+                            let plural = if count == 1 { "" } else { "s" };
+                            self.set_toast(
+                                format!("Emptied trash ({count} post{plural} permanently deleted)"),
+                                ToastKind::Info,
+                            );
+                            return false;
+                        }
+                        Err(err) => Some(err),
+                    },
+                },
+                _ => return true,
+            };
+            state.confirm = TrashConfirm::None;
+            // A failed delete may have changed the trash underneath us, so list it again.
+            if failure.is_some() {
+                self.refresh_trash_items(state);
             }
+            state.error = failure.map(|err| err.to_string());
+            return true;
         }
 
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T')) {
+            return false;
+        }
+        if state.items.is_empty() {
+            return true;
+        }
+        let last = state.items.len() - 1;
         let max_preview = self.max_trash_preview_scroll.get();
+        let select = |app: &Self, state: &mut TrashModalState, target: usize| {
+            let moved = target != state.selected;
+            if moved {
+                state.selected = target;
+                app.reload_trash_preview(state);
+            }
+            moved
+        };
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => {
-                self.modal = Modal::None;
-                return;
-            }
-            KeyCode::Down | KeyCode::Char('j') if !state.items.is_empty() => {
-                let next = (state.selected + 1).min(state.items.len() - 1);
-                if next != state.selected {
-                    state.selected = next;
-                    self.reload_trash_preview(&mut state);
+            KeyCode::Down | KeyCode::Char('j') => {
+                if select(self, state, (state.selected + 1).min(last)) {
                     state.error = None;
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') if !state.items.is_empty() => {
-                let prev = state.selected.saturating_sub(1);
-                if prev != state.selected {
-                    state.selected = prev;
-                    self.reload_trash_preview(&mut state);
+            KeyCode::Up | KeyCode::Char('k') => {
+                if select(self, state, state.selected.saturating_sub(1)) {
                     state.error = None;
                 }
             }
-            KeyCode::Char('g') if !state.items.is_empty() => {
-                if state.selected != 0 {
-                    state.selected = 0;
-                    self.reload_trash_preview(&mut state);
-                }
+            KeyCode::Char('g') => {
+                select(self, state, 0);
                 state.error = None;
             }
-            KeyCode::Char('G') if !state.items.is_empty() => {
-                let last = state.items.len() - 1;
-                if state.selected != last {
-                    state.selected = last;
-                    self.reload_trash_preview(&mut state);
-                }
+            KeyCode::Char('G') => {
+                select(self, state, last);
                 state.error = None;
             }
-            KeyCode::PageDown if !state.items.is_empty() => {
+            KeyCode::PageDown => {
                 state.preview_scroll = state.preview_scroll.saturating_add(10).min(max_preview);
             }
-            KeyCode::PageUp if !state.items.is_empty() => {
-                state.preview_scroll = state.preview_scroll.saturating_sub(10);
-            }
-            KeyCode::Char('d')
-                if key.modifiers.contains(KeyModifiers::CONTROL) && !state.items.is_empty() =>
-            {
+            KeyCode::PageUp => state.preview_scroll = state.preview_scroll.saturating_sub(10),
+            KeyCode::Char('d') if ctrl => {
                 state.preview_scroll = state.preview_scroll.saturating_add(10).min(max_preview);
             }
-            KeyCode::Char('u')
-                if key.modifiers.contains(KeyModifiers::CONTROL) && !state.items.is_empty() =>
-            {
+            KeyCode::Char('u') if ctrl => {
                 state.preview_scroll = state.preview_scroll.saturating_sub(10);
             }
-            KeyCode::Enter | KeyCode::Char('r') if !state.items.is_empty() => {
-                if let Some(item) = state.items.get(state.selected).cloned() {
-                    let content_dir = self.project.content_path();
-                    match restore_trashed_post(&self.project.root, &content_dir, &item) {
-                        Ok(restored_path) => {
-                            self.reload_posts(Some(&restored_path));
-                            self.preview_scroll = 0;
-                            state.items.remove(state.selected);
-                            if state.selected >= state.items.len() {
-                                state.selected = state.items.len().saturating_sub(1);
-                            }
-                            self.reload_trash_preview(&mut state);
-                            state.error = None;
-                            let rel = restored_path
-                                .strip_prefix(&self.project.root)
-                                .unwrap_or(&restored_path)
-                                .display()
-                                .to_string();
-                            let hidden_note = if !self.filter_query.is_empty()
-                                && self.selected_post().is_none_or(|p| p.path != restored_path)
-                            {
-                                " (hidden by '/' filter)"
-                            } else {
-                                ""
-                            };
-                            self.set_toast(
-                                format!("Restored to {rel}{hidden_note}"),
-                                ToastKind::Success,
-                            );
-                            if state.items.is_empty() {
-                                self.modal = Modal::None;
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            self.refresh_trash_items(&mut state);
-                            state.error = Some(err.to_string());
-                        }
+            KeyCode::Enter | KeyCode::Char('r') => {
+                let Some(item) = state.items.get(state.selected).cloned() else {
+                    return true;
+                };
+                let content_dir = self.project.content_path();
+                match restore_trashed_post(&self.project.root, &content_dir, &item) {
+                    Ok(restored_path) => {
+                        self.reload_posts(Some(&restored_path));
+                        self.preview_scroll = 0;
+                        state.items.remove(state.selected);
+                        self.reload_trash_preview(state);
+                        state.error = None;
+                        let rel = restored_path
+                            .strip_prefix(&self.project.root)
+                            .unwrap_or(&restored_path)
+                            .display()
+                            .to_string();
+                        let hidden_note = if !self.filter_query.is_empty()
+                            && self.selected_post().is_none_or(|p| p.path != restored_path)
+                        {
+                            " (hidden by '/' filter)"
+                        } else {
+                            ""
+                        };
+                        self.set_toast(
+                            format!("Restored to {rel}{hidden_note}"),
+                            ToastKind::Success,
+                        );
+                        return !state.items.is_empty();
+                    }
+                    Err(err) => {
+                        self.refresh_trash_items(state);
+                        state.error = Some(err.to_string());
                     }
                 }
             }
-            KeyCode::Char('d') | KeyCode::Delete
-                if !key.modifiers.contains(KeyModifiers::CONTROL) && !state.items.is_empty() =>
-            {
+            KeyCode::Char('d') | KeyCode::Delete if !ctrl => {
                 state.confirm = TrashConfirm::DeleteOne;
                 state.error = None;
             }
-            KeyCode::Char('X') if !state.items.is_empty() => {
-                self.refresh_trash_items(&mut state);
+            KeyCode::Char('X') => {
+                self.refresh_trash_items(state);
                 if !state.items.is_empty() {
                     state.confirm = TrashConfirm::EmptyAll;
                     state.error = None;
@@ -2591,190 +2388,180 @@ impl App {
             }
             _ => {}
         }
-
-        self.modal = Modal::Trash(state);
+        true
     }
 
     pub fn open_provider_picker(&mut self) {
         let providers = self.project.config.ai.list_providers();
-        let active_id = self.harness.provider.id.clone();
         let selected = providers
             .iter()
-            .position(|p| p.id == active_id)
+            .position(|p| p.id == self.harness.provider.id)
             .unwrap_or(0);
         let model_input = providers
             .get(selected)
             .and_then(|p| p.model.clone())
             .unwrap_or_default();
-        let model_cursor = model_input.chars().count();
         self.modal = Modal::ProviderPicker(ProviderPickerState {
+            auto_approve_touched: vec![false; providers.len()],
             providers,
             selected,
             editing_model: false,
+            model_cursor: model_input.chars().count(),
             model_input,
-            model_cursor,
             error: None,
         });
     }
 
     fn handle_provider_picker_key(&mut self, key: KeyEvent) {
-        let Modal::ProviderPicker(mut picker) = self.modal.clone() else {
+        if key.code == KeyCode::Esc {
+            self.modal = Modal::None;
+            return;
+        }
+        // Taken out for the duration of the key press so `self` stays free to switch providers.
+        let Modal::ProviderPicker(mut picker) = std::mem::replace(&mut self.modal, Modal::None)
+        else {
             return;
         };
+        if self.apply_provider_picker_key(&mut picker, key) {
+            self.modal = Modal::ProviderPicker(picker);
+        }
+    }
 
+    /// Returns whether the picker stays open.
+    fn apply_provider_picker_key(&mut self, picker: &mut ProviderPickerState, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let editing = picker.editing_model;
         match key.code {
-            KeyCode::Esc => {
-                self.modal = Modal::None;
-                return;
-            }
             KeyCode::Tab | KeyCode::BackTab => {
-                picker.editing_model = !picker.editing_model;
+                picker.editing_model = !editing;
                 picker.error = None;
             }
-            KeyCode::Down if !picker.editing_model => {
-                if !picker.providers.is_empty() {
-                    picker.selected = (picker.selected + 1) % picker.providers.len();
-                    let next_model = picker.providers[picker.selected]
-                        .model
-                        .clone()
-                        .unwrap_or_default();
-                    picker.set_model_input(next_model);
+            KeyCode::Char('y') if ctrl => {
+                picker.toggle_selected_auto();
+                picker.error = None;
+            }
+            KeyCode::Char(' ') if !editing => {
+                picker.toggle_selected_auto();
+                picker.error = None;
+            }
+            KeyCode::Char('a') if !editing && !ctrl => {
+                picker.toggle_all_auto();
+                picker.error = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') if !editing => picker.select_relative(1),
+            KeyCode::Up | KeyCode::Char('k') if !editing => picker.select_relative(-1),
+            // Ctrl+S also saves the choice to galley.toml; Enter applies it to this session only.
+            KeyCode::Char('s') if ctrl => return self.apply_picked_provider(picker, true),
+            KeyCode::Enter => return self.apply_picked_provider(picker, false),
+            _ if editing => {
+                let edit = edit_line(&mut picker.model_input, &mut picker.model_cursor, key);
+                if matches!(edit, LineEdit::Edited { .. }) {
                     picker.error = None;
                 }
-            }
-            KeyCode::Up if !picker.editing_model => {
-                if !picker.providers.is_empty() {
-                    picker.selected =
-                        (picker.selected + picker.providers.len() - 1) % picker.providers.len();
-                    let next_model = picker.providers[picker.selected]
-                        .model
-                        .clone()
-                        .unwrap_or_default();
-                    picker.set_model_input(next_model);
-                    picker.error = None;
-                }
-            }
-            KeyCode::Char('j') if !picker.editing_model => {
-                if !picker.providers.is_empty() {
-                    picker.selected = (picker.selected + 1) % picker.providers.len();
-                    let next_model = picker.providers[picker.selected]
-                        .model
-                        .clone()
-                        .unwrap_or_default();
-                    picker.set_model_input(next_model);
-                    picker.error = None;
-                }
-            }
-            KeyCode::Char('k') if !picker.editing_model => {
-                if !picker.providers.is_empty() {
-                    picker.selected =
-                        (picker.selected + picker.providers.len() - 1) % picker.providers.len();
-                    let next_model = picker.providers[picker.selected]
-                        .model
-                        .clone()
-                        .unwrap_or_default();
-                    picker.set_model_input(next_model);
-                    picker.error = None;
-                }
-            }
-            KeyCode::Left if picker.editing_model => {
-                picker.model_cursor = picker.model_cursor.saturating_sub(1);
-            }
-            KeyCode::Right if picker.editing_model => {
-                let len = picker.model_input.chars().count();
-                picker.model_cursor = (picker.model_cursor + 1).min(len);
-            }
-            KeyCode::Home if picker.editing_model => {
-                picker.model_cursor = 0;
-            }
-            KeyCode::End if picker.editing_model => {
-                picker.model_cursor = picker.model_input.chars().count();
-            }
-            KeyCode::Char('u')
-                if picker.editing_model && key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                picker.set_model_input(String::new());
-                picker.error = None;
-            }
-            KeyCode::Backspace if picker.editing_model => {
-                picker.backspace();
-                picker.error = None;
-            }
-            KeyCode::Delete if picker.editing_model => {
-                picker.delete_forward();
-                picker.error = None;
-            }
-            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if let Some(chosen) = picker.providers.get(picker.selected).cloned() {
-                    if !chosen.installed {
-                        picker.error = Some(format!(
-                            "'{}' was not found on PATH. Install it or pick another provider.",
-                            chosen.command
-                        ));
-                        self.modal = Modal::ProviderPicker(picker);
-                        return;
-                    }
-                    let model = Some(picker.model_input.trim().to_string())
-                        .filter(|m| !m.is_empty());
-                    if let Err(err) = self.switch_provider(&chosen.id, model, true) {
-                        picker.error = Some(err.to_string());
-                        self.modal = Modal::ProviderPicker(picker);
-                        return;
-                    }
-                    self.modal = Modal::None;
-                    return;
-                }
-            }
-            KeyCode::Enter => {
-                if let Some(chosen) = picker.providers.get(picker.selected).cloned() {
-                    if !chosen.installed {
-                        picker.error = Some(format!(
-                            "'{}' was not found on PATH. Install it or pick another provider.",
-                            chosen.command
-                        ));
-                        self.modal = Modal::ProviderPicker(picker);
-                        return;
-                    }
-                    let model = Some(picker.model_input.trim().to_string())
-                        .filter(|m| !m.is_empty());
-                    let _ = self.switch_provider(&chosen.id, model, false);
-                    self.modal = Modal::None;
-                    return;
-                }
-            }
-            KeyCode::Char(c)
-                if picker.editing_model
-                    && !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !c.is_control() =>
-            {
-                picker.insert_char(c);
-                picker.error = None;
             }
             _ => {}
         }
-
-        self.modal = Modal::ProviderPicker(picker);
+        true
     }
 
+    /// Switch to the selected provider. Returns whether the picker stays open (to show an error).
+    fn apply_picked_provider(&mut self, picker: &mut ProviderPickerState, persist: bool) -> bool {
+        let Some(chosen) = picker.providers.get(picker.selected) else {
+            return true;
+        };
+        if !chosen.installed {
+            picker.error = Some(format!(
+                "'{}' was not found on PATH. Install it or pick another provider.",
+                chosen.command
+            ));
+            return true;
+        }
+        let model = Some(picker.model_input.trim().to_string()).filter(|m| !m.is_empty());
+        let switched = self.switch_provider_inner(
+            provider_key(chosen),
+            model,
+            chosen.auto_approve,
+            &picker.touched_auto_updates(),
+            persist,
+        );
+        match switched {
+            Err(err) if persist => {
+                picker.error = Some(err.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
     pub fn switch_provider(
         &mut self,
         provider_id: &str,
         model: Option<String>,
+        auto_approve: bool,
+        persist_to_config: bool,
+    ) -> Result<()> {
+        let updates = [(provider_id.to_string(), auto_approve)];
+        self.switch_provider_inner(provider_id, model, auto_approve, &updates, persist_to_config)
+    }
+
+    fn switch_provider_inner(
+        &mut self,
+        provider_id: &str,
+        model: Option<String>,
+        chosen_auto_approve: bool,
+        auto_updates: &[(String, bool)],
         persist_to_config: bool,
     ) -> Result<()> {
         let target_canon = canonical_provider_id(provider_id);
+        let target_key = if BUILTIN_PROVIDERS.contains(&target_canon.as_str()) {
+            target_canon.as_str()
+        } else {
+            provider_id.trim()
+        };
         let normalized_model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
 
-        // Prepare candidate config and persist BEFORE shutting down the active harness so a failed
-        // disk write never kills the running backend or mutates in-memory state.
-        let mut next_ai = self.project.config.ai.clone();
-        next_ai.set_active_provider(&target_canon, ModelUpdate::Set(normalized_model));
-        let next_resolved = next_ai.active_provider();
+        // Prepare candidate session config and persist BEFORE shutting down the active
+        // harness so a failed disk write never kills the running backend or mutates in-memory state.
+        let mut next_session_ai = self.project.config.ai.clone();
+        for (key, enabled) in auto_updates {
+            next_session_ai.set_provider_auto_approve(key, *enabled);
+        }
+        next_session_ai.set_active_provider(target_key, ModelUpdate::Set(normalized_model.clone()));
+        let next_resolved = next_session_ai.active_provider();
+
+        let target_in_updates = auto_updates
+            .iter()
+            .any(|(k, _)| canonical_provider_id(k) == target_canon);
 
         if persist_to_config {
-            patch_ai_config_in_toml(&self.project.config_path, &next_ai)?;
+            // Re-read on-disk `[ai]` so external edits, CLI overrides, and session-only `--auto`
+            // are never clobbered or leaked onto disk.
+            let disk_raw = fs::read_to_string(&self.project.config_path)
+                .with_context(|| format!("Failed to read {}", self.project.config_path.display()))?;
+            let disk_cfg: GalleyConfig = toml::from_str(&disk_raw)
+                .with_context(|| format!("Failed to parse {}", self.project.config_path.display()))?;
+            let mut next_persisted_ai = disk_cfg.ai;
+            next_persisted_ai.set_active_provider(target_key, ModelUpdate::Set(normalized_model));
+            for (key, enabled) in auto_updates {
+                next_persisted_ai.set_provider_auto_approve(key, *enabled);
+            }
+            // If the user previously toggled the active provider via Ctrl+Y (without `--auto`) and
+            // opened Ctrl+P -> Ctrl+S without re-toggling it, persist that explicit toggle too.
+            if !target_in_updates
+                && (!self.session_auto_from_cli
+                    || self.session_auto_explicit.contains(&target_canon))
+            {
+                next_persisted_ai.set_provider_auto_approve(target_key, chosen_auto_approve);
+            }
+            patch_ai_config_in_toml(&self.project.config_path, &next_persisted_ai)?;
+        }
+
+        for (key, _) in auto_updates {
+            self.session_auto_explicit
+                .insert(canonical_provider_id(key));
         }
 
         let model_label = next_resolved
@@ -2782,37 +2569,120 @@ impl App {
             .as_deref()
             .map(|m| format!(" ({m})"))
             .unwrap_or_default();
+        let auto_label = if next_resolved.auto_approve {
+            " · auto"
+        } else {
+            ""
+        };
+        let is_codex = next_resolved.protocol == ProviderProtocol::CodexJsonl;
+        let codex_enabled_in_batch = auto_updates
+            .iter()
+            .any(|(k, enabled)| *enabled && canonical_provider_id(k) == "codex");
 
-        // If the active provider and effective model are unchanged, keep the live session and chat intact.
-        let unchanged = self.harness.provider.id == next_resolved.id
+        // If the active provider and effective model are unchanged, keep the live session and chat intact
+        // and apply any auto_approve change live without restarting the harness.
+        let same_backend = self.harness.provider.id == next_resolved.id
             && self.harness.provider.model == next_resolved.model
             && self.harness.provider.command == next_resolved.command
             && self.harness.provider.args == next_resolved.args;
-        if unchanged {
-            self.project.config.ai = next_ai;
-            let msg = if persist_to_config {
-                format!(
-                    "Saved default AI provider: {}{model_label}",
-                    next_resolved.display_name
+        if same_backend {
+            let auto_changed = self.harness.provider.auto_approve != next_resolved.auto_approve;
+            self.project.config.ai = next_session_ai;
+            if auto_changed {
+                self.harness.provider.auto_approve = next_resolved.auto_approve;
+                self.harness
+                    .send(HarnessCommand::SetAutoApprove(next_resolved.auto_approve));
+                if next_resolved.auto_approve {
+                    self.approve_pending_permissions();
+                }
+            }
+            let next_turn = self.harness.provider.protocol != ProviderProtocol::Acp
+                && self.harness_status == HarnessStatus::Thinking;
+            let batch_count = auto_updates.len();
+            let (msg, kind) = if batch_count > 1 {
+                if codex_enabled_in_batch {
+                    let m = if persist_to_config {
+                        format!("Saved {batch_count} auto (Codex no sandbox)")
+                    } else {
+                        format!("Updated {batch_count} auto (Codex no sandbox)")
+                    };
+                    (m, ToastKind::Warning)
+                } else {
+                    let m = if persist_to_config {
+                        format!("Saved auto for {batch_count} providers")
+                    } else {
+                        format!("Updated auto for {batch_count} providers")
+                    };
+                    (m, ToastKind::Success)
+                }
+            } else if auto_changed {
+                if next_resolved.auto_approve {
+                    if is_codex {
+                        let m = match (next_turn, persist_to_config) {
+                            (true, true) => "Auto ON next turn (no sandbox, saved)".to_string(),
+                            (true, false) => "Auto ON next turn (no sandbox)".to_string(),
+                            (false, true) => "Auto ON (no sandbox, saved)".to_string(),
+                            (false, false) => "Auto ON (no sandbox)".to_string(),
+                        };
+                        (m, ToastKind::Warning)
+                    } else {
+                        let m = match (next_turn, persist_to_config) {
+                            (true, true) => "Auto ON next turn (saved)".to_string(),
+                            (true, false) => "Auto ON (next turn)".to_string(),
+                            (false, true) => "Auto ON (saved)".to_string(),
+                            (false, false) => "Auto ON".to_string(),
+                        };
+                        (m, ToastKind::Success)
+                    }
+                } else {
+                    let m = match (next_turn, persist_to_config) {
+                        (true, true) => "Auto OFF next turn (saved)".to_string(),
+                        (true, false) => "Auto OFF (next turn)".to_string(),
+                        (false, true) => "Auto OFF (saved)".to_string(),
+                        (false, false) => "Auto OFF".to_string(),
+                    };
+                    (m, ToastKind::Info)
+                }
+            } else if batch_count == 1 && !target_in_updates {
+                if codex_enabled_in_batch {
+                    let m = if persist_to_config {
+                        "Saved Codex auto (no sandbox)".to_string()
+                    } else {
+                        "Codex auto ON (no sandbox)".to_string()
+                    };
+                    (m, ToastKind::Warning)
+                } else {
+                    let m = if persist_to_config {
+                        "Saved provider auto setting".to_string()
+                    } else {
+                        "Updated provider auto setting".to_string()
+                    };
+                    (m, ToastKind::Success)
+                }
+            } else if persist_to_config {
+                (
+                    format!("Saved {}{model_label}{auto_label}", next_resolved.id),
+                    ToastKind::Info,
                 )
             } else {
-                format!(
-                    "Already using {}{model_label}",
-                    next_resolved.display_name
+                (
+                    format!("Using {}{model_label}{auto_label}", next_resolved.id),
+                    ToastKind::Info,
                 )
             };
-            self.set_toast(msg, ToastKind::Info);
+            self.set_toast(msg, kind);
             return Ok(());
         }
 
         // Shut down previous harness cleanly and finalize any in-flight snapshot
         self.cancel_pending_permissions();
         self.finalize_active_snapshot(false);
+        self.active_turn_auto_approve = None;
         self.cancel_requested_at = None;
         self.thought_preview = None;
         self.harness.send(HarnessCommand::Shutdown);
 
-        self.project.config.ai = next_ai;
+        self.project.config.ai = next_session_ai;
 
         let next_gen = self.harness.generation.wrapping_add(1);
         self.last_agent_name = next_resolved.display_name.clone();
@@ -2829,18 +2699,25 @@ impl App {
             self.harness.send(HarnessCommand::Connect);
         }
 
-        let saved_note = if persist_to_config {
-            " and saved to galley.toml"
+        let saved_note = if persist_to_config { " (saved)" } else { "" };
+        let (msg, kind) = if (is_codex && next_resolved.auto_approve) || codex_enabled_in_batch {
+            (
+                format!(
+                    "Switched to {}{model_label} · auto (no sandbox){saved_note}",
+                    next_resolved.id
+                ),
+                ToastKind::Warning,
+            )
         } else {
-            ""
+            (
+                format!(
+                    "Switched to {}{model_label}{auto_label}{saved_note}",
+                    next_resolved.display_name
+                ),
+                ToastKind::Success,
+            )
         };
-        self.set_toast(
-            format!(
-                "Switched AI provider to {}{model_label}{saved_note}",
-                next_resolved.display_name
-            ),
-            ToastKind::Success,
-        );
+        self.set_toast(msg, kind);
         Ok(())
     }
 
@@ -2872,11 +2749,7 @@ impl App {
             self.pending_browser_open = None;
             self.set_toast("Stopped preview server", ToastKind::Info);
         } else {
-            match self.preview.start(
-                self.project.root.clone(),
-                &self.project.config.preview,
-                self.preview_tx.clone(),
-            ) {
+            match self.start_preview() {
                 Ok(()) => self.set_toast(
                     format!("Starting '{}'...", self.project.config.preview.command),
                     ToastKind::Info,
@@ -2886,10 +2759,17 @@ impl App {
         }
     }
 
+    fn start_preview(&mut self) -> Result<()> {
+        self.preview.start(
+            self.project.root.clone(),
+            &self.project.config.preview,
+            self.preview_tx.clone(),
+        )
+    }
+
     fn open_selected_in_browser(&mut self) {
         let Some(post) = self.selected_post() else {
-            self.set_toast("No post selected", ToastKind::Warning);
-            return;
+            return self.warn_no_post();
         };
         let slug = post.slug.clone();
 
@@ -2905,11 +2785,7 @@ impl App {
                 );
             }
             PreviewStatus::Stopped | PreviewStatus::Failed(_) => {
-                match self.preview.start(
-                    self.project.root.clone(),
-                    &self.project.config.preview,
-                    self.preview_tx.clone(),
-                ) {
+                match self.start_preview() {
                     Ok(()) => {
                         self.pending_browser_open = Some((slug, Instant::now()));
                         self.set_toast(
@@ -2959,8 +2835,7 @@ impl App {
 
     fn prompt_revert_selected(&mut self) {
         let Some(post) = self.selected_post().cloned() else {
-            self.set_toast("No post selected", ToastKind::Warning);
-            return;
+            return self.warn_no_post();
         };
         if self.harness_status == HarnessStatus::Thinking
             && self.active_turn_path.as_deref() == Some(post.path.as_path())
@@ -3035,28 +2910,21 @@ impl App {
         }
     }
 
-    fn select_next_post(&mut self) {
-        if self.filtered_indices.is_empty() {
-            return;
-        }
-        let next = (self.selected_idx + 1).min(self.filtered_indices.len() - 1);
-        if next != self.selected_idx {
-            self.selected_idx = next;
-            self.list_state.select(Some(next));
+    fn select_post(&mut self, target: usize) {
+        if target < self.filtered_indices.len() && target != self.selected_idx {
+            self.selected_idx = target;
+            self.list_state.select(Some(target));
             self.preview_scroll = 0;
         }
     }
 
+    fn select_next_post(&mut self) {
+        let last = self.filtered_indices.len().saturating_sub(1);
+        self.select_post((self.selected_idx + 1).min(last));
+    }
+
     fn select_prev_post(&mut self) {
-        if self.filtered_indices.is_empty() {
-            return;
-        }
-        let prev = self.selected_idx.saturating_sub(1);
-        if prev != self.selected_idx {
-            self.selected_idx = prev;
-            self.list_state.select(Some(prev));
-            self.preview_scroll = 0;
-        }
+        self.select_post(self.selected_idx.saturating_sub(1));
     }
 
     fn cycle_focus(&mut self) {
@@ -3119,15 +2987,16 @@ mod tests {
         let initial_gen = app.harness.generation;
 
         // M3: failed Ctrl+S persist must leave active provider, generation, and chat untouched
-        let err = app.switch_provider("claude", Some("sonnet".into()), true);
+        let err = app.switch_provider("claude", Some("sonnet".into()), true, true);
         assert!(err.is_err());
         assert_eq!(app.harness.provider.id, "agy");
         assert_eq!(app.project.config.ai.harness, "agy");
+        assert!(!app.harness.provider.auto_approve);
         assert_eq!(app.harness.generation, initial_gen);
         assert_eq!(app.chat_messages.len(), 1);
 
         // L8: selecting the already-active provider & model must not reset chat or bump generation
-        app.switch_provider("agy", None, false).unwrap();
+        app.switch_provider("agy", None, false, false).unwrap();
         assert_eq!(app.harness.generation, initial_gen);
         assert_eq!(app.chat_messages.len(), 1);
 
@@ -3338,6 +3207,362 @@ mod tests {
         );
 
         app.quit();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_toggles_live_approves_pending_permissions_and_persists_via_picker() {
+        let base = std::env::temp_dir().join(format!(
+            "galley-app-auto-mode-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let posts_dir = base.join("posts");
+        fs::create_dir_all(&posts_dir).unwrap();
+        let config_path = base.join("galley.toml");
+        let initial_toml = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "My-Mock"
+auto_approve = false
+
+[ai.providers.My-Mock]
+protocol = "acp"
+command = "python3"
+args = ["-u", "-c", "import sys; sys.stdin.read()"]
+
+[ai.providers.codex]
+# Keep codex sandboxed
+auto_approve = false
+"#;
+        fs::write(&config_path, initial_toml).unwrap();
+        let cfg: crate::config::GalleyConfig = toml::from_str(initial_toml).unwrap();
+
+        // H1: Launch with session `--auto` ON, untick Auto for My-Mock, and save with real Ctrl+S.
+        // Disk must keep global auto_approve = false and codex auto_approve = false!
+        let project_h1 = LoadedProject {
+            root: base.clone(),
+            config_path: config_path.clone(),
+            config: cfg.clone(),
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (htx, _hrx) = mpsc::unbounded_channel();
+        let (gtx, _grx) = mpsc::unbounded_channel();
+        let mut app = App::new_with_session_auto(project_h1, true, ptx, htx, gtx).unwrap();
+        assert!(app.harness.provider.auto_approve);
+        assert!(app.project.config.ai.resolve_provider("codex").auto_approve);
+
+        app.chat_messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: "Keep me".into(),
+        });
+
+        // M-B: Under `--auto`, editing ONLY a model and pressing Ctrl+S (without touching Auto)
+        // must NOT leak `auto_approve = true` onto disk for that provider!
+        app.open_provider_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for ch in "fast-model".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        let disk_after_mb = fs::read_to_string(&config_path).unwrap();
+        let parsed_mb: crate::config::GalleyConfig = toml::from_str(&disk_after_mb).unwrap();
+        assert!(!parsed_mb.ai.auto_approve, "--auto leaked to top-level");
+        assert!(
+            !parsed_mb.ai.resolve_provider("My-Mock").auto_approve,
+            "--auto leaked to chosen provider when user only changed model"
+        );
+        assert_eq!(
+            parsed_mb.ai.resolve_provider("My-Mock").model.as_deref(),
+            Some("fast-model")
+        );
+        assert_eq!(
+            parsed_mb.ai.providers.get("codex").and_then(|o| o.auto_approve),
+            Some(false)
+        );
+        // Session itself still keeps Auto ON under `--auto`!
+        assert!(app.harness.provider.auto_approve);
+        let gen_after_model = app.harness.generation;
+
+        // M-A: External edit to galley.toml (adding a custom provider table) must survive Ctrl+S!
+        let externally_edited = format!(
+            "{disk_after_mb}\n[ai.providers.hand-added]\ncommand = \"hand-cli\"\nauto_approve = false\n"
+        );
+        fs::write(&config_path, externally_edited).unwrap();
+
+        // Open picker, untick Auto via Space, save via real Ctrl+S -> preserves hand-added table & codex opt-out
+        app.open_provider_picker();
+        if let Modal::ProviderPicker(ref picker) = app.modal {
+            assert!(picker.selected_auto_approve());
+        } else {
+            panic!("Expected ProviderPicker");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        assert!(!app.harness.provider.auto_approve);
+        // Same backend -> did not restart harness
+        assert_eq!(app.harness.generation, gen_after_model);
+
+        let disk_after_h1 = fs::read_to_string(&config_path).unwrap();
+        let parsed_h1: crate::config::GalleyConfig = toml::from_str(&disk_after_h1).unwrap();
+        assert!(!parsed_h1.ai.auto_approve, "--auto leaked to top-level config");
+        assert_eq!(
+            parsed_h1.ai.providers.get("codex").and_then(|o| o.auto_approve),
+            Some(false),
+            "codex explicit opt-out was deleted"
+        );
+        assert!(
+            parsed_h1.ai.providers.contains_key("hand-added"),
+            "Ctrl+S deleted an externally hand-added provider table!"
+        );
+        assert!(disk_after_h1.contains("# Keep codex sandboxed"));
+
+        // Low #2: A custom provider whose only setting is `auto_approve = false` stays listed under `--auto`
+        let mut custom_only_cfg = parsed_h1.clone();
+        custom_only_cfg.ai.providers.insert(
+            "OnlyAuto".into(),
+            crate::config::ProviderOverride {
+                auto_approve: Some(false),
+                ..Default::default()
+            },
+        );
+        custom_only_cfg.ai.set_all_auto_approve(true);
+        assert!(
+            custom_only_cfg
+                .ai
+                .list_providers()
+                .iter()
+                .any(|p| p.display_name == "OnlyAuto"),
+            "Custom provider with only auto_approve disappeared under --auto"
+        );
+
+        // M-D: Ctrl+Y must NEVER confirm a destructive dialog (ConfirmDelete)
+        fs::write(posts_dir.join("keep.md"), "---\ntitle: Keep\n---\n\nBody\n").unwrap();
+        app.reload_posts(None);
+        assert_eq!(app.posts.len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::ConfirmDelete { .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(app.modal, Modal::ConfirmDelete { .. }),
+            "Ctrl+Y must not confirm delete modal!"
+        );
+        assert_eq!(app.posts.len(), 1, "Ctrl+Y deleted the post!");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.modal, Modal::None);
+
+        // Ctrl+Y toggles Auto ON in normal mode without opening chat; Ctrl+A does not toggle Auto
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(!app.harness.provider.auto_approve);
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(!app.chat_open);
+        assert!(app.harness.provider.auto_approve);
+        assert_eq!(app.harness.generation, gen_after_model);
+
+        // M1: Late PermissionRequest arriving while auto_approve is ON must NOT queue
+        app.on_harness_event((
+            app.harness.generation,
+            HarnessEvent::PermissionRequest {
+                request_id: serde_json::json!(42),
+                title: "Late edit".into(),
+                kind: "edit".into(),
+                options: vec![PermissionOption {
+                    option_id: "allow_late".into(),
+                    name: "Allow".into(),
+                    kind: "allow_once".into(),
+                }],
+            },
+        ));
+        assert!(
+            app.pending_permissions.is_empty(),
+            "Late permission request should auto-approve instead of queueing"
+        );
+
+        // Toggle Auto OFF with Ctrl+Y, then test Enter in Provider Picker (real key)
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(!app.harness.provider.auto_approve);
+        app.open_provider_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, Modal::None);
+        assert!(app.harness.provider.auto_approve);
+        assert_eq!(app.harness.generation, gen_after_model);
+
+        // Multi-provider batch toggle in Provider Picker: mark multiple rows with Space and save once,
+        // then toggle all with `a` and save once!
+        app.open_provider_picker();
+        // Currently on My-Mock (index 4, auto=true); toggle My-Mock OFF, move to agy (0) and toggle ON,
+        // move to claude (1) and toggle ON, move back to My-Mock (4) and press Ctrl+S once.
+        let (len, mock_idx, agy_idx, claude_idx) = if let Modal::ProviderPicker(ref picker) = app.modal {
+            let m = picker.providers.iter().position(|p| p.id == "my-mock").unwrap();
+            let a = picker.providers.iter().position(|p| p.id == "agy").unwrap();
+            let c = picker.providers.iter().position(|p| p.id == "claude").unwrap();
+            assert_eq!(picker.selected, m);
+            (picker.providers.len(), m, a, c)
+        } else {
+            panic!("Expected ProviderPicker");
+        };
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // My-Mock -> OFF
+        // Step to agy
+        let steps_to_agy = (agy_idx + len - mock_idx) % len;
+        for _ in 0..steps_to_agy {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // agy -> OFF (was ON from --auto)
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // agy -> ON (touched!)
+        // Step to claude
+        let steps_to_claude = (claude_idx + len - agy_idx) % len;
+        for _ in 0..steps_to_claude {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // claude -> OFF
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // claude -> ON (touched!)
+        // Return to My-Mock so we stay on the installed mock provider and save all 3 in one Ctrl+S
+        let steps_back = (mock_idx + len - claude_idx) % len;
+        for _ in 0..steps_back {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        let batch_disk: crate::config::GalleyConfig =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(!batch_disk.ai.resolve_provider("My-Mock").auto_approve);
+        assert!(batch_disk.ai.resolve_provider("agy").auto_approve);
+        assert!(batch_disk.ai.resolve_provider("claude").auto_approve);
+        assert!(!batch_disk.ai.resolve_provider("codex").auto_approve);
+
+        // Toggle all with `a` -> enables every provider (including My-Mock and codex), then Ctrl+S saves all at once
+        app.open_provider_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        if let Modal::ProviderPicker(ref picker) = app.modal {
+            assert_eq!(picker.enabled_auto_count(), picker.providers.len());
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        let all_on_disk: crate::config::GalleyConfig =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(all_on_disk.ai.resolve_provider("My-Mock").auto_approve);
+        assert!(all_on_disk.ai.resolve_provider("agy").auto_approve);
+        assert!(all_on_disk.ai.resolve_provider("claude").auto_approve);
+        assert!(all_on_disk.ai.resolve_provider("codex").auto_approve);
+        assert!(all_on_disk.ai.resolve_provider("opencode").auto_approve);
+
+        // Toggle all again with `a` -> disables every provider in one shot
+        app.open_provider_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        if let Modal::ProviderPicker(ref picker) = app.modal {
+            assert_eq!(picker.enabled_auto_count(), 0);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        let all_off_disk: crate::config::GalleyConfig =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(!all_off_disk.ai.resolve_provider("My-Mock").auto_approve);
+        assert!(!all_off_disk.ai.resolve_provider("agy").auto_approve);
+        assert!(!all_off_disk.ai.resolve_provider("claude").auto_approve);
+        assert!(!all_off_disk.ai.resolve_provider("codex").auto_approve);
+        assert!(!all_off_disk.ai.resolve_provider("opencode").auto_approve);
+
+        app.quit();
+
+        // End-to-end test: pressing `[A]` on a real mock ACP permission prompt actually sends
+        // RespondPermission so the agent finishes the turn!
+        let mock_script = r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgy"}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s1"}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":9,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"s1",
+                "toolCall":{"title":"Edit post.md","kind":"edit"},
+                "options":[
+                    {"optionId":"allow_real","name":"Allow","kind":"allow_once"},
+                    {"optionId":"reject_real","name":"Reject","kind":"reject_once"}
+                ]
+            }
+        }), flush=True)
+        resp = json.loads(sys.stdin.readline())
+        assert resp["id"] == 9
+        assert resp["result"]["outcome"]["optionId"] == "allow_real"
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"approved-ok"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        let mut cfg2 = detect_config(&base);
+        cfg2.site.content_dir = "posts".into();
+        cfg2.ai.harness = "mock-acp".into();
+        cfg2.ai.command = Some("python3".into());
+        cfg2.ai.args = Some(vec!["-u".into(), "-c".into(), mock_script.into()]);
+        fs::write(posts_dir.join("demo.md"), "---\ntitle: Demo\n---\n\nHi\n").unwrap();
+        let project2 = LoadedProject {
+            root: base.clone(),
+            config_path: config_path.clone(),
+            config: cfg2,
+        };
+        let (ptx2, _prx2) = mpsc::unbounded_channel();
+        let (htx2, mut hrx2) = mpsc::unbounded_channel();
+        let (gtx2, _grx2) = mpsc::unbounded_channel();
+        let mut app2 = App::new(project2, ptx2, htx2, gtx2).unwrap();
+
+        // Open chat & send prompt
+        app2.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(4), hrx2.recv()).await {
+            app2.on_harness_event(ev);
+            if matches!(app2.harness_status, HarnessStatus::Ready { .. }) {
+                break;
+            }
+        }
+        app2.chat_input = "Polish".into();
+        app2.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        // Wait for PermissionRequest, then press `A` to auto-approve & turn Auto ON
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(4), hrx2.recv()).await {
+            app2.on_harness_event(ev);
+            if !app2.pending_permissions.is_empty() {
+                app2.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+                assert!(app2.harness.provider.auto_approve);
+                assert!(app2.pending_permissions.is_empty());
+            }
+            if app2.chat_messages.iter().any(|m| m.content.contains("approved-ok")) {
+                break;
+            }
+        }
+        assert!(
+            app2.chat_messages
+                .iter()
+                .any(|m| m.content.contains("approved-ok")),
+            "[A] must send RespondPermission so the agent completes the turn"
+        );
+
+        app2.quit();
         let _ = fs::remove_dir_all(&base);
     }
 }

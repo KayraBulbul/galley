@@ -35,79 +35,74 @@ impl Mocha {
     pub const CRUST: Color = Color::Rgb(17, 17, 27);
 }
 
+pub fn fg(color: Color) -> Style {
+    Style::default().fg(color)
+}
+
+pub fn bg(color: Color) -> Style {
+    Style::default().bg(color)
+}
+
+pub fn bold(color: Color) -> Style {
+    fg(color).add_modifier(Modifier::BOLD)
+}
+
 pub fn base() -> Style {
-    Style::default().fg(Mocha::TEXT).bg(Mocha::BASE)
+    fg(Mocha::TEXT).bg(Mocha::BASE)
 }
 
 pub fn surface() -> Style {
-    Style::default().fg(Mocha::TEXT).bg(Mocha::MANTLE)
+    fg(Mocha::TEXT).bg(Mocha::MANTLE)
 }
 
 pub fn border_focused() -> Style {
-    Style::default().fg(Mocha::MAUVE)
+    fg(Mocha::MAUVE)
 }
 
 pub fn border_unfocused() -> Style {
-    Style::default().fg(Mocha::SURFACE2)
+    fg(Mocha::SURFACE2)
 }
 
 pub fn title_focused() -> Style {
-    Style::default()
-        .fg(Mocha::MAUVE)
-        .add_modifier(Modifier::BOLD)
+    bold(Mocha::MAUVE)
 }
 
 pub fn title_unfocused() -> Style {
-    Style::default().fg(Mocha::SUBTEXT0)
+    fg(Mocha::SUBTEXT0)
 }
 
 pub fn selected_row() -> Style {
-    Style::default()
-        .fg(Mocha::TEXT)
-        .bg(Mocha::SURFACE0)
-        .add_modifier(Modifier::BOLD)
+    bold(Mocha::TEXT).bg(Mocha::SURFACE0)
 }
 
 pub fn muted() -> Style {
-    Style::default().fg(Mocha::OVERLAY1)
+    fg(Mocha::OVERLAY1)
 }
 
 pub fn subtext() -> Style {
-    Style::default().fg(Mocha::SUBTEXT0)
+    fg(Mocha::SUBTEXT0)
 }
 
 pub fn key_hint() -> Style {
-    Style::default()
-        .fg(Mocha::CRUST)
-        .bg(Mocha::LAVENDER)
-        .add_modifier(Modifier::BOLD)
+    pill(Mocha::LAVENDER)
 }
 
 pub fn pill(bg: Color) -> Style {
-    Style::default()
-        .fg(Mocha::CRUST)
-        .bg(bg)
-        .add_modifier(Modifier::BOLD)
+    bold(Mocha::CRUST).bg(bg)
 }
 
 pub fn tag_chip() -> Style {
-    Style::default().fg(Mocha::TEAL).bg(Mocha::SURFACE0)
+    fg(Mocha::TEAL).bg(Mocha::SURFACE0)
 }
 
 pub fn error_style() -> Style {
-    Style::default()
-        .fg(Mocha::RED)
-        .add_modifier(Modifier::BOLD)
+    bold(Mocha::RED)
 }
 
 pub fn success_style() -> Style {
-    Style::default()
-        .fg(Mocha::GREEN)
-        .add_modifier(Modifier::BOLD)
+    bold(Mocha::GREEN)
 }
 
 pub fn warning_style() -> Style {
-    Style::default()
-        .fg(Mocha::PEACH)
-        .add_modifier(Modifier::BOLD)
+    bold(Mocha::PEACH)
 }

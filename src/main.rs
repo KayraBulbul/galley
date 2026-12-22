@@ -13,7 +13,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::config::{
-    CONFIG_FILENAME, ModelUpdate, detect_config, find_config, load_project, write_config,
+    CONFIG_FILENAME, LoadedProject, ModelUpdate, detect_config, find_config, load_project,
+    write_config,
 };
 use crate::content::{
     FieldValue, Post, default_field_value, render_template, save_new_post, unique_slug,
@@ -37,6 +38,10 @@ struct Cli {
     /// Override the model passed to the AI provider
     #[arg(long)]
     model: Option<String>,
+
+    /// Auto-approve AI tool and edit permission requests for this session
+    #[arg(long, visible_alias = "auto-approve")]
+    auto: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -66,8 +71,7 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
     let target_dir = match cli.dir {
         Some(d) => d,
@@ -90,25 +94,22 @@ async fn main() -> Result<()> {
         ),
         None => {
             let mut project = load_project(&target_dir)?;
-            if let Some(provider) = cli.provider {
-                let model_update = match cli.model {
-                    Some(m) => ModelUpdate::Set(Some(m)),
-                    None => ModelUpdate::Keep,
-                };
-                project
-                    .config
-                    .ai
-                    .set_active_provider(&provider, model_update);
-            } else if let Some(model) = cli.model {
-                let current = project.config.ai.harness.clone();
-                project
-                    .config
-                    .ai
-                    .set_active_provider(&current, ModelUpdate::Set(Some(model)));
-            }
-            tui::run(project).await
+            let ai = &mut project.config.ai;
+            let provider = cli.provider.unwrap_or_else(|| ai.harness.clone());
+            let model_update = cli
+                .model
+                .map_or(ModelUpdate::Keep, |model| ModelUpdate::Set(Some(model)));
+            // A no-op when neither `--provider` nor `--model` was given.
+            ai.set_active_provider(&provider, model_update);
+            run_tui(project, cli.auto)
         }
     }
+}
+
+/// Only the TUI needs the async runtime, so `init` and `new` never start its worker threads.
+#[tokio::main]
+async fn run_tui(project: LoadedProject, session_auto_approve: bool) -> Result<()> {
+    tui::run(project, session_auto_approve).await
 }
 
 fn cmd_init(target_dir: &Path, force: bool) -> Result<()> {
@@ -157,24 +158,20 @@ fn cmd_new(
     description: Option<&str>,
 ) -> Result<()> {
     let project = load_project(target_dir)?;
-    let desired = slug_override.unwrap_or(title);
+    let content_dir = project.content_path();
     let slug = unique_slug(
-        &project.content_path(),
-        desired,
+        &content_dir,
+        slug_override.unwrap_or(title),
         &project.config.site.extension,
     )?;
 
     let mut fields = Vec::new();
     let mut date = String::new();
     for spec in &project.config.frontmatter.fields {
-        let val = match spec.name.as_str() {
-            "title" => FieldValue::Text(title.to_string()),
-            "description" if description.is_some() => {
-                FieldValue::Text(description.unwrap_or_default().to_string())
-            }
-            "tags" if tags.is_some() => {
-                FieldValue::List(content::parse_csv_list(tags.unwrap_or_default()))
-            }
+        let val = match (spec.name.as_str(), description, tags) {
+            ("title", ..) => FieldValue::Text(title.to_string()),
+            ("description", Some(text), _) => FieldValue::Text(text.to_string()),
+            ("tags", _, Some(csv)) => FieldValue::List(content::parse_csv_list(csv)),
             _ => default_field_value(spec),
         };
         if spec.name == "date" {
@@ -185,11 +182,10 @@ fn cmd_new(
 
     let body = render_template(&project.config, title, &slug, &date);
     let ext = project.config.site.extension.trim_start_matches('.');
-    let path = project.content_path().join(format!("{slug}.{ext}"));
 
     let post = Post {
-        slug: slug.clone(),
-        path: path.clone(),
+        path: content_dir.join(format!("{slug}.{ext}")),
+        slug,
         fields,
         present_keys: HashSet::new(),
         raw_frontmatter: None,
@@ -201,6 +197,6 @@ fn cmd_new(
     };
 
     save_new_post(&post, &project.config)?;
-    println!("Created {}", path.display());
+    println!("Created {}", post.path.display());
     Ok(())
 }

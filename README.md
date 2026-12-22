@@ -27,9 +27,10 @@ galley init
 # Launch the studio
 galley
 
-# Override provider or model for a single session
+# Override provider, model, or enable auto-approve for a single session
 galley --provider claude --model sonnet
 galley --provider codex --model o4-mini
+galley --auto
 ```
 
 ### AI provider setup
@@ -43,7 +44,9 @@ galley --provider codex --model o4-mini
 | Codex | `codex` | Codex `exec --json` | `codex login` |
 | OpenCode | `opencode` | ACP (`opencode acp`) | `opencode auth login` |
 
-Press `P` in normal mode (or `Ctrl+p` from the main view or AI drawer; ignored inside forms, modals, and the inline editor) to open the provider picker. Select a provider, press `Tab` to edit an optional model override (`Ctrl+u` clears, arrow keys move cursor), press `Enter` to switch for the current session, or press `Ctrl+s` to save that provider and model to `galley.toml` while keeping your comments and formatting intact.
+Press `P` in normal mode (or `Ctrl+p` from the main view or AI drawer; ignored inside forms, modals, and the inline editor) to open the provider picker. Move across providers and press `Space` (or `Ctrl+y`, which also works while editing the model) to mark or unmark **Auto-approve** on multiple providers, or press `a` to toggle Auto-approve for all providers at once. Press `Tab` to edit an optional model override (`Ctrl+u` clears, arrow keys move cursor), press `Enter` to apply for the current session, or press `Ctrl+s` to save the active provider, model, and all toggled auto-approve settings to `galley.toml` at once while keeping your comments and formatting intact.
+
+You can also toggle **Auto mode** live for the active provider at any time with `Ctrl+y` (from the main workspace or AI chat drawer), or press `A` directly on an interactive permission prompt to turn Auto mode on and approve pending requests immediately. Launching with `galley --auto` (or `--auto-approve`) enables Auto mode for all providers for the current session only without modifying `galley.toml`.
 
 If an ACP provider requires authentication on first connect, run its login command in your terminal and press `F5` inside the AI drawer to reconnect. ACP providers apply model overrides via `session/set_config_option` (falling back to `session/set_model`), and surface a notice if the server rejects or does not support the override.
 
@@ -68,7 +71,7 @@ command = "my-acp-cli"
 args = ["--stdio"]
 ```
 
-For `claude`, setting `auto_approve = false` uses `--permission-mode acceptEdits`, while `auto_approve = true` uses `--permission-mode bypassPermissions`. For `codex`, `auto_approve = false` uses `--sandbox workspace-write` on the first turn and `-c sandbox_mode="workspace-write"` on resumed turns, while `auto_approve = true` passes `--dangerously-bypass-approvals-and-sandbox`. ACP providers (`agy`, `opencode`, and custom ACP servers) surface interactive permission prompts (`[y]` allow once, `[a]` always, `[n]` reject) when `auto_approve = false`. Setting `[ai.providers.<name>].auto_approve` overrides the top-level setting for that provider.
+Galley's Auto mode (`auto_approve = true`) means full auto-approval (distinct from provider-specific classifier modes such as Claude's `--permission-mode auto`). For `claude`, setting `auto_approve = false` uses `--permission-mode acceptEdits`, while `auto_approve = true` uses `--permission-mode bypassPermissions`. For `codex`, `auto_approve = false` uses `--sandbox workspace-write` on the first turn and `-c sandbox_mode="workspace-write"` on resumed turns, while `auto_approve = true` passes `--dangerously-bypass-approvals-and-sandbox`. ACP providers (`agy`, `opencode`, and custom ACP servers) surface interactive permission prompts (`[y]` allow once, `[a]` always if offered, `[A]` turn on Auto mode, `[n]` reject) when `auto_approve = false`, and auto-approve every request when `auto_approve = true`. Setting `[ai.providers.<name>].auto_approve` overrides the top-level setting for that provider.
 
 ## Keybindings
 
@@ -88,8 +91,9 @@ For `claude`, setting `auto_approve = false` uses `--permission-mode acceptEdits
 | `L` | View dev server logs |
 | `c` | Open Git Publish modal (`Space` toggle files, `r` refresh, `Tab` edit message, `Enter` commit and push, `Ctrl+s` commit only) |
 | `a` | Toggle and focus AI chat drawer (`Esc` closes even while thinking) |
+| `Ctrl+y` | Toggle AI Auto mode for the active provider (`A` also works on permission prompts) |
 | `Ctrl+x` (in chat) | Stop an active AI turn |
-| `P` / `Ctrl+p` | Open AI provider and model picker |
+| `P` / `Ctrl+p` | Open AI provider, model, and auto-approve picker (`Space` marks providers, `a` toggles all, `Ctrl+s` saves all) |
 | `v` | View unified diff hunks of AI edits |
 | `u` | Revert last AI turn (with confirmation) |
 | `Ctrl+r` / `F5` (in chat) | Reset AI session or reconnect provider |

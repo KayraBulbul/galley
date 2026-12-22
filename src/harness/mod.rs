@@ -1,6 +1,8 @@
 pub mod acp;
-pub mod claude;
-pub mod codex;
+mod claude;
+mod cli;
+mod codex;
+mod process;
 
 use std::path::PathBuf;
 
@@ -8,6 +10,9 @@ use serde_json::Value;
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
+use self::claude::ClaudeTurn;
+use self::cli::run_cli_actor;
+use self::codex::CodexTurn;
 use crate::config::{ProviderProtocol, ResolvedProvider};
 
 pub const MAX_HARNESS_STDOUT_LINE: usize = 8 * 1024 * 1024; // 8 MiB safety cap
@@ -49,6 +54,7 @@ pub enum HarnessCommand {
         request_id: Value,
         option_id: Option<String>,
     },
+    SetAutoApprove(bool),
     Cancel,
     ResetSession,
     Shutdown,
@@ -80,6 +86,55 @@ pub enum HarnessEvent {
 /// Event tagged with the provider instance generation so stale events from a replaced provider are dropped.
 pub type TaggedHarnessEvent = (u64, HarnessEvent);
 
+/// A backend's outgoing event channel, with shorthands for the events all backends emit.
+/// Sends are best-effort: a closed channel just means the UI has moved on.
+struct EventSender {
+    tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
+    generation: u64,
+    /// Shown while the backend is ready.
+    agent_name: String,
+}
+
+impl EventSender {
+    fn send(&self, event: HarnessEvent) {
+        let _ = self.tx.send((self.generation, event));
+    }
+
+    fn status(&self, status: HarnessStatus) {
+        self.send(HarnessEvent::Status(status));
+    }
+
+    fn ready(&self) {
+        self.status(HarnessStatus::Ready {
+            agent_name: self.agent_name.clone(),
+        });
+    }
+
+    fn error(&self, message: impl Into<String>) {
+        self.send(HarnessEvent::Error(message.into()));
+    }
+
+    fn turn_complete(&self, stop_reason: Option<String>) {
+        self.send(HarnessEvent::TurnComplete { stop_reason });
+    }
+
+    fn assistant_chunk(&self, text: &str) {
+        self.send(HarnessEvent::AssistantChunk(text.to_string()));
+    }
+
+    fn thought_chunk(&self, text: &str) {
+        self.send(HarnessEvent::ThoughtChunk(text.to_string()));
+    }
+
+    fn tool_call(&self, id: &str, title: Option<String>, status: &str) {
+        self.send(HarnessEvent::ToolCall {
+            id: id.to_string(),
+            title,
+            status: status.to_string(),
+        });
+    }
+}
+
 pub struct HarnessHandle {
     tx: mpsc::UnboundedSender<HarnessCommand>,
     pub generation: u64,
@@ -93,37 +148,22 @@ impl HarnessHandle {
         generation: u64,
         tagged_tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
     ) -> Self {
-        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<HarnessEvent>();
-        tokio::spawn(async move {
-            while let Some(ev) = raw_rx.recv().await {
-                if tagged_tx.send((generation, ev)).is_err() {
-                    break;
-                }
-            }
-        });
-
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let events = EventSender {
+            tx: tagged_tx,
+            generation,
+            agent_name: provider.display_name.clone(),
+        };
+        let config = provider.clone();
         match provider.protocol {
-            ProviderProtocol::Acp => {
-                tokio::spawn(acp::run_acp_actor(cwd, provider.clone(), cmd_rx, raw_tx));
-            }
+            ProviderProtocol::Acp => tokio::spawn(acp::run_acp_actor(cwd, config, cmd_rx, events)),
             ProviderProtocol::ClaudeStreamJson => {
-                tokio::spawn(claude::run_claude_actor(
-                    cwd,
-                    provider.clone(),
-                    cmd_rx,
-                    raw_tx,
-                ));
+                tokio::spawn(run_cli_actor::<ClaudeTurn>(cwd, config, cmd_rx, events))
             }
             ProviderProtocol::CodexJsonl => {
-                tokio::spawn(codex::run_codex_actor(
-                    cwd,
-                    provider.clone(),
-                    cmd_rx,
-                    raw_tx,
-                ));
+                tokio::spawn(run_cli_actor::<CodexTurn>(cwd, config, cmd_rx, events))
             }
-        }
+        };
 
         Self {
             tx: cmd_tx,
@@ -137,8 +177,17 @@ impl HarnessHandle {
     }
 }
 
+/// The elements of a JSON array, or nothing for any other value.
+fn array_items(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
 pub fn build_contextual_prompt(user_prompt: &str, ctx: &PostContext) -> String {
-    let mut preamble = format!(
+    let author_instructions = match ctx.custom_instructions.as_deref().map(str::trim) {
+        None | Some("") => String::new(),
+        Some(extra) => format!("- Author instructions: {extra}\n"),
+    };
+    format!(
         "[Galley Publishing Studio Context]\n\
          You are assisting the author inside Galley while editing the markdown post at:\n\
          - File: {}\n\
@@ -148,19 +197,14 @@ pub fn build_contextual_prompt(user_prompt: &str, ctx: &PostContext) -> String {
          - Preserve the author's authentic voice unless asked to change tone.\n\
          - When asked to edit, restructure, fix grammar, or fill in frontmatter (description/tags), edit the file directly and reply with a concise summary of what you changed.\n\
          - When asked for ideas, critique, or feedback only, reply concisely without modifying the file.\n\
-         - Keep frontmatter strictly valid according to the schema above.\n",
+         - Keep frontmatter strictly valid according to the schema above.\n\
+         {author_instructions}\n\
+         [Author request]\n\
+         {user_prompt}",
         ctx.path.display(),
         ctx.slug,
         ctx.frontmatter_schema,
-    );
-
-    if let Some(extra) = &ctx.custom_instructions
-        && !extra.trim().is_empty()
-    {
-        preamble.push_str(&format!("- Author instructions: {}\n", extra.trim()));
-    }
-
-    format!("{preamble}\n[Author request]\n{user_prompt}")
+    )
 }
 
 pub async fn read_capped_line<R: AsyncBufReadExt + Unpin>(
@@ -175,15 +219,9 @@ pub async fn read_capped_line<R: AsyncBufReadExt + Unpin>(
             return Ok(total);
         }
         let newline_pos = available.iter().position(|&b| b == b'\n');
-        let consume = match newline_pos {
-            Some(pos) => pos + 1,
-            None => available.len(),
-        };
-        if buf.len() < max_bytes {
-            let remaining = max_bytes - buf.len();
-            let to_copy = consume.min(remaining);
-            buf.extend_from_slice(&available[..to_copy]);
-        }
+        let consume = newline_pos.map_or(available.len(), |pos| pos + 1);
+        let room = max_bytes.saturating_sub(buf.len());
+        buf.extend_from_slice(&available[..consume.min(room)]);
         total += consume;
         reader.consume(consume);
         if newline_pos.is_some() {
