@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,7 @@ use crate::harness::{
 use crate::preview::{PreviewEvent, PreviewServer, PreviewStatus, open_in_browser};
 use crate::tui::editor::{EditorAction, InlineEditor};
 use crate::tui::form::{FormMode, PostForm};
+use crate::tui::ui::RenderCache;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -288,7 +289,7 @@ pub struct FormModalState {
     pub open_editor_after: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub enum ChatRole {
     User,
     Assistant,
@@ -296,7 +297,7 @@ pub enum ChatRole {
     System,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
@@ -356,6 +357,7 @@ pub struct App {
     pub max_logs_scroll: Cell<u16>,
     pub max_help_scroll: Cell<u16>,
     pub max_trash_preview_scroll: Cell<u16>,
+    pub render_cache: RefCell<RenderCache>,
 
     // Inline markdown editor (toggled with `i`)
     pub inline_editor: Option<InlineEditor>,
@@ -465,6 +467,7 @@ impl App {
             max_logs_scroll: Cell::new(0),
             max_help_scroll: Cell::new(0),
             max_trash_preview_scroll: Cell::new(0),
+            render_cache: RefCell::default(),
             inline_editor: None,
             filter_active: false,
             filter_query: String::new(),
@@ -524,14 +527,11 @@ impl App {
         self.snapshots.get(&post.path)?.last()
     }
 
-    pub fn post_has_diff(&self, path: &Path) -> bool {
-        let Some(snap) = self.snapshots.get(path).and_then(|s| s.last()) else {
-            return false;
-        };
-        self.posts
-            .iter()
-            .find(|p| p.path == path)
-            .is_some_and(|p| p.raw != snap.before_raw)
+    pub fn post_has_diff(&self, post: &Post) -> bool {
+        self.snapshots
+            .get(&post.path)
+            .and_then(|stack| stack.last())
+            .is_some_and(|snap| post.raw != snap.before_raw)
     }
 
     pub fn set_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
@@ -1296,7 +1296,7 @@ impl App {
             }
             KeyCode::Char('v') => {
                 if let Some(post) = self.selected_post() {
-                    if self.post_has_diff(&post.path) {
+                    if self.post_has_diff(post) {
                         self.modal = Modal::Diff { scroll: 0 };
                     } else {
                         self.set_toast("No AI edits to diff for this post yet", ToastKind::Info);
