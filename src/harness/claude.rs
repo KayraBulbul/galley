@@ -1,8 +1,8 @@
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::EventSender;
 use super::cli::CliTurn;
+use super::{EventSender, array_items};
 use crate::config::ResolvedProvider;
 
 /// Per-turn parser state for `claude -p --output-format stream-json`.
@@ -58,7 +58,7 @@ impl CliTurn for ClaudeTurn {
         match msg["type"].as_str() {
             Some("stream_event") => self.handle_stream_event(&msg["event"], events),
             Some("assistant") => {
-                for block in content_blocks(msg) {
+                for block in array_items(&msg["message"]["content"]) {
                     match block["type"].as_str() {
                         Some("text") if !self.streamed_text => {
                             if let Some(text) = block["text"].as_str() {
@@ -77,7 +77,7 @@ impl CliTurn for ClaudeTurn {
                 }
             }
             Some("user") => {
-                for block in content_blocks(msg) {
+                for block in array_items(&msg["message"]["content"]) {
                     if block["type"] == "tool_result"
                         && let Some(id) = block["tool_use_id"].as_str()
                     {
@@ -151,10 +151,6 @@ impl ClaudeTurn {
         events.turn_complete(stop_reason);
         events.ready();
     }
-}
-
-fn content_blocks(msg: &Value) -> impl Iterator<Item = &Value> {
-    msg["message"]["content"].as_array().into_iter().flatten()
 }
 
 fn summarize_claude_tool(name: &str, input: &Value) -> String {

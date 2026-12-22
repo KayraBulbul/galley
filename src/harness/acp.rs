@@ -1,20 +1,28 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::mpsc;
+use tokio::io::AsyncWriteExt;
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::config::ResolvedProvider;
-use crate::harness::{
-    HarnessCommand, HarnessEvent, HarnessStatus, MAX_HARNESS_STDERR_LINE, MAX_HARNESS_STDOUT_LINE,
-    PermissionOption, PostContext, build_contextual_prompt, read_capped_line,
+use super::process::{
+    ProcessGroup, StreamMsg, push_stderr_line, spawn_stderr_reader, spawn_stdout_reader,
 };
-use crate::preview::{process_group_alive, signal_process_group};
+use super::{
+    EventSender, HarnessCommand, HarnessEvent, HarnessStatus, PermissionOption, PostContext,
+    array_items, build_contextual_prompt,
+};
+use crate::config::ResolvedProvider;
+
+const KILL_GRACE: Duration = Duration::from_millis(80);
+/// JSON-RPC "method not found".
+const METHOD_NOT_FOUND: i64 = -32601;
+
+/// A user prompt and the post it is about, held until a session can take it.
+type QueuedPrompt = (String, PostContext);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActorState {
@@ -28,104 +36,77 @@ enum ActorState {
     Failed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum PendingRequest {
     Initialize,
     Authenticate,
     NewSession {
-        pending_prompt: Option<(String, PostContext)>,
+        pending_prompt: Option<QueuedPrompt>,
     },
     SetConfigOption {
         session_id: String,
         model: String,
-        pending_prompt: Option<(String, PostContext)>,
+        pending_prompt: Option<QueuedPrompt>,
     },
     SetModel {
         session_id: String,
         model: String,
         prior_error: Option<String>,
-        pending_prompt: Option<(String, PostContext)>,
+        pending_prompt: Option<QueuedPrompt>,
     },
     Prompt {
         session_id: String,
     },
 }
 
+impl PendingRequest {
+    /// The session this request was made for, if it already existed.
+    fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::SetConfigOption { session_id, .. }
+            | Self::SetModel { session_id, .. }
+            | Self::Prompt { session_id } => Some(session_id),
+            Self::Initialize | Self::Authenticate | Self::NewSession { .. } => None,
+        }
+    }
+}
+
 struct AcpProcess {
-    child: Child,
-    pgid: Option<u32>,
-    stdin: BufWriter<ChildStdin>,
+    group: ProcessGroup,
+    stdin: ChildStdin,
 }
 
 impl AcpProcess {
     async fn send_json(&mut self, value: &Value) -> Result<()> {
-        let mut line = serde_json::to_string(value)?;
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await?;
+        let mut line = serde_json::to_vec(value)?;
+        line.push(b'\n');
+        self.stdin.write_all(&line).await?;
         self.stdin.flush().await?;
         Ok(())
     }
-
-    async fn shutdown_async(&mut self) {
-        let _ = self.child.try_wait();
-        if let Some(pgid) = self.pgid.take() {
-            signal_process_group(pgid, false);
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            if process_group_alive(pgid) {
-                signal_process_group(pgid, true);
-            }
-        }
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
-    }
-
-    fn shutdown_sync(&mut self) {
-        let _ = self.child.try_wait();
-        if let Some(pgid) = self.pgid.take() {
-            signal_process_group(pgid, false);
-            std::thread::sleep(Duration::from_millis(80));
-            if process_group_alive(pgid) {
-                signal_process_group(pgid, true);
-            }
-        }
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
-    }
-}
-
-impl Drop for AcpProcess {
-    fn drop(&mut self) {
-        self.shutdown_sync();
-    }
-}
-
-enum StdoutMsg {
-    Line(u64, String),
-    Eof(u64),
-    Err(u64, String),
 }
 
 struct Actor {
     cwd: PathBuf,
     provider: ResolvedProvider,
-    event_tx: mpsc::UnboundedSender<HarnessEvent>,
-    stdout_tx: mpsc::UnboundedSender<StdoutMsg>,
-    stderr_tx: mpsc::UnboundedSender<String>,
+    events: EventSender,
+    stdout_tx: UnboundedSender<(u64, StreamMsg)>,
+    stderr_tx: UnboundedSender<(u64, String)>,
 
     state: ActorState,
     process: Option<AcpProcess>,
     conn_gen: u64,
     next_id: u64,
     pending: HashMap<u64, PendingRequest>,
-    agent_name: String,
     offered_auth_methods: Vec<(String, Option<String>)>,
     session_id: Option<String>,
     /// `None` means the newly created session is unbound and ready to bind to the first post prompted.
     active_slug: Option<String>,
     session_primed: bool,
     tried_auth: bool,
+    /// Set from a cancel request until its turn ends; late permission requests are then refused.
     cancelling: bool,
-    queued_prompt: Option<(String, PostContext)>,
+    queued_prompt: Option<QueuedPrompt>,
     stderr_tail: Vec<String>,
 }
 
@@ -133,15 +114,14 @@ impl Actor {
     fn new(
         cwd: PathBuf,
         provider: ResolvedProvider,
-        event_tx: mpsc::UnboundedSender<HarnessEvent>,
-        stdout_tx: mpsc::UnboundedSender<StdoutMsg>,
-        stderr_tx: mpsc::UnboundedSender<String>,
+        events: EventSender,
+        stdout_tx: UnboundedSender<(u64, StreamMsg)>,
+        stderr_tx: UnboundedSender<(u64, String)>,
     ) -> Self {
-        let agent_name = provider.display_name.clone();
         Self {
             cwd,
             provider,
-            event_tx,
+            events,
             stdout_tx,
             stderr_tx,
             state: ActorState::Disconnected,
@@ -149,7 +129,6 @@ impl Actor {
             conn_gen: 0,
             next_id: 1,
             pending: HashMap::new(),
-            agent_name,
             offered_auth_methods: Vec::new(),
             session_id: None,
             active_slug: None,
@@ -161,10 +140,41 @@ impl Actor {
         }
     }
 
-    fn alloc_id(&mut self) -> u64 {
+    /// Send a message to the agent. Does nothing while no agent is running.
+    async fn send(&mut self, msg: &Value) -> Result<()> {
+        match self.process.as_mut() {
+            Some(proc) => proc.send_json(msg).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Send a JSON-RPC request, returning its ID, or `None` while no agent is running.
+    async fn send_request(&mut self, method: &str, params: Value) -> Result<Option<u64>> {
         let id = self.next_id;
         self.next_id += 1;
-        id
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))
+        .await?;
+        Ok(self.process.is_some().then_some(id))
+    }
+
+    async fn send_set_model(&mut self, session_id: &str, model: &str) -> Result<Option<u64>> {
+        let params = json!({ "sessionId": session_id, "modelId": model });
+        self.send_request("session/set_model", params).await
+    }
+
+    async fn stop_process(&mut self) {
+        if let Some(mut proc) = self.process.take() {
+            proc.group.kill(KILL_GRACE).await;
+        }
+    }
+
+    fn is_current_session(&self, session_id: Option<&str>) -> bool {
+        session_id.is_some() && session_id == self.session_id.as_deref()
     }
 
     fn clear_queued_prompts(&mut self) {
@@ -184,29 +194,20 @@ impl Actor {
     async fn fail_and_cleanup(&mut self, message: String) {
         // Bump conn_gen first so any already-buffered stdout lines from the dead process are dropped.
         self.conn_gen = self.conn_gen.wrapping_add(1);
-        if let Some(mut p) = self.process.take() {
-            p.shutdown_async().await;
-        }
+        self.stop_process().await;
         self.session_id = None;
         self.active_slug = None;
         self.pending.clear();
         self.queued_prompt = None;
         self.cancelling = false;
         self.state = ActorState::Failed;
-        let _ = self
-            .event_tx
-            .send(HarnessEvent::TurnComplete { stop_reason: None });
-        let _ = self
-            .event_tx
-            .send(HarnessEvent::Status(HarnessStatus::Error(message)));
+        self.events.turn_complete(None);
+        self.events.status(HarnessStatus::Error(message));
     }
 
-    async fn connect(&mut self, initial_prompt: Option<(String, PostContext)>) {
-        if let Some(mut p) = self.process.take() {
-            p.shutdown_async().await;
-        }
+    async fn connect(&mut self, initial_prompt: Option<QueuedPrompt>) {
+        self.stop_process().await;
         self.conn_gen = self.conn_gen.wrapping_add(1);
-        let conn_gen = self.conn_gen;
         self.pending.clear();
         self.session_id = None;
         self.active_slug = None;
@@ -218,45 +219,48 @@ impl Actor {
         self.stderr_tail.clear();
 
         self.state = ActorState::Initializing;
-        let _ = self
-            .event_tx
-            .send(HarnessEvent::Status(HarnessStatus::Connecting));
+        self.events.status(HarnessStatus::Connecting);
 
-        match spawn_acp_process(
+        if let Err(message) = self.spawn_and_initialize().await {
+            self.stop_process().await;
+            self.state = ActorState::Failed;
+            self.queued_prompt = None;
+            self.events.status(HarnessStatus::Error(message));
+        }
+    }
+
+    async fn spawn_and_initialize(&mut self) -> Result<(), String> {
+        let proc = spawn_acp_process(
             &self.cwd,
             &self.provider,
-            conn_gen,
+            self.conn_gen,
             self.stdout_tx.clone(),
             self.stderr_tx.clone(),
-        ) {
-            Ok(mut proc) => {
-                let id = self.alloc_id();
-                let req = build_initialize_request(id);
-                if let Err(err) = proc.send_json(&req).await {
-                    proc.shutdown_async().await;
-                    self.state = ActorState::Failed;
-                    self.queued_prompt = None;
-                    let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Error(
-                        format!("Failed to send initialize: {err}"),
-                    )));
-                } else {
-                    self.pending.insert(id, PendingRequest::Initialize);
-                    self.process = Some(proc);
-                }
+        )
+        .map_err(|err| err.to_string())?;
+        self.process = Some(proc);
+
+        let params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": "galley",
+                "version": env!("CARGO_PKG_VERSION")
             }
-            Err(err) => {
-                self.state = ActorState::Failed;
-                self.queued_prompt = None;
-                let _ = self
-                    .event_tx
-                    .send(HarnessEvent::Status(HarnessStatus::Error(err.to_string())));
-            }
+        });
+        let id = self
+            .send_request("initialize", params)
+            .await
+            .map_err(|err| format!("Failed to send initialize: {err}"))?;
+        if let Some(id) = id {
+            self.pending.insert(id, PendingRequest::Initialize);
         }
+        Ok(())
     }
 
     async fn send_cancel_if_in_turn(&mut self) {
         if self.state == ActorState::InTurn
-            && let (Some(proc), Some(sid)) = (self.process.as_mut(), self.session_id.as_deref())
+            && let Some(sid) = &self.session_id
         {
             self.cancelling = true;
             let notif = json!({
@@ -264,84 +268,75 @@ impl Actor {
                 "method": "session/cancel",
                 "params": { "sessionId": sid }
             });
-            let _ = proc.send_json(&notif).await;
+            let _ = self.send(&notif).await;
         }
     }
 
-    async fn start_new_session(&mut self, pending_prompt: Option<(String, PostContext)>) {
+    async fn start_new_session(&mut self, pending_prompt: Option<QueuedPrompt>) {
         self.session_id = None;
         self.active_slug = None;
         self.session_primed = false;
         self.cancelling = false;
         self.state = ActorState::CreatingSession;
 
-        let id = self.alloc_id();
-        let req = build_session_new_request(id, &self.cwd);
-        if let Some(proc) = self.process.as_mut() {
-            if let Err(err) = proc.send_json(&req).await {
+        let params = json!({ "cwd": self.cwd.to_string_lossy(), "mcpServers": [] });
+        match self.send_request("session/new", params).await {
+            Ok(Some(id)) => {
+                if pending_prompt.is_some() {
+                    self.events.status(HarnessStatus::Thinking);
+                }
+                self.pending
+                    .insert(id, PendingRequest::NewSession { pending_prompt });
+            }
+            Ok(None) => {}
+            Err(err) => {
                 self.fail_and_cleanup(format!("Failed to start ACP session: {err}"))
                     .await;
-                return;
             }
-            if pending_prompt.is_some() {
-                let _ = self
-                    .event_tx
-                    .send(HarnessEvent::Status(HarnessStatus::Thinking));
-            }
-            self.pending
-                .insert(id, PendingRequest::NewSession { pending_prompt });
         }
     }
 
     async fn dispatch_prompt_on_current_session(&mut self, text: String, ctx: PostContext) {
-        let Some(sid) = self.session_id.clone() else {
+        let Some(session_id) = self.session_id.clone() else {
             self.fail_and_cleanup("ACP session lost before prompt dispatch".to_string())
                 .await;
             return;
         };
 
-        self.active_slug = Some(ctx.slug.clone());
-        let full_text = if !self.session_primed {
+        let full_text = if self.session_primed {
+            text
+        } else {
             self.session_primed = true;
             build_contextual_prompt(&text, &ctx)
-        } else {
-            text
         };
+        self.active_slug = Some(ctx.slug);
 
-        let id = self.alloc_id();
-        let req = build_session_prompt_request(id, &sid, &full_text);
-        if let Some(proc) = self.process.as_mut() {
-            if let Err(err) = proc.send_json(&req).await {
-                self.state = ActorState::Idle;
-                let _ = self
-                    .event_tx
-                    .send(HarnessEvent::Error(format!("Failed to send prompt: {err}")));
-                let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                    agent_name: self.agent_name.clone(),
-                }));
-            } else {
+        let params = json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": full_text }]
+        });
+        match self.send_request("session/prompt", params).await {
+            Ok(Some(id)) => {
                 self.cancelling = false;
                 self.state = ActorState::InTurn;
-                self.pending.insert(
-                    id,
-                    PendingRequest::Prompt {
-                        session_id: sid,
-                    },
-                );
-                let _ = self
-                    .event_tx
-                    .send(HarnessEvent::Status(HarnessStatus::Thinking));
+                self.pending
+                    .insert(id, PendingRequest::Prompt { session_id });
+                self.events.status(HarnessStatus::Thinking);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.state = ActorState::Idle;
+                self.events.error(format!("Failed to send prompt: {err}"));
+                self.events.ready();
             }
         }
     }
 
+    /// Returns `false` once the actor should stop.
     async fn handle_command(&mut self, cmd: HarnessCommand) -> bool {
         match cmd {
             HarnessCommand::Shutdown => {
                 self.send_cancel_if_in_turn().await;
-                if let Some(mut p) = self.process.take() {
-                    p.shutdown_async().await;
-                }
                 return false;
             }
             HarnessCommand::Connect => {
@@ -366,18 +361,13 @@ impl Actor {
                 request_id,
                 option_id,
             } => {
-                if let Some(proc) = self.process.as_mut() {
-                    let resp = build_permission_response(request_id, option_id);
-                    if let Err(err) = proc.send_json(&resp).await {
-                        let _ = self.event_tx.send(HarnessEvent::Error(format!(
-                            "Failed to send permission response: {err}"
-                        )));
-                    }
+                let resp = build_permission_response(request_id, option_id);
+                if let Err(err) = self.send(&resp).await {
+                    self.events
+                        .error(format!("Failed to send permission response: {err}"));
                 }
             }
-            HarnessCommand::SetAutoApprove(enabled) => {
-                self.provider.auto_approve = enabled;
-            }
+            HarnessCommand::SetAutoApprove(enabled) => self.provider.auto_approve = enabled,
             HarnessCommand::SendPrompt { text, context } => match self.state {
                 ActorState::Disconnected | ActorState::Failed | ActorState::AuthRequired => {
                     self.connect(Some((text, context))).await;
@@ -387,16 +377,15 @@ impl Actor {
                 | ActorState::CreatingSession => {
                     self.queued_prompt = Some((text, context));
                 }
-                ActorState::InTurn => {
-                    let _ = self.event_tx.send(HarnessEvent::Error(
-                        "An AI turn is already running. Wait for completion or press Ctrl+X to stop."
-                            .to_string(),
-                    ));
-                }
+                ActorState::InTurn => self.events.error(
+                    "An AI turn is already running. Wait for completion or press Ctrl+X to stop.",
+                ),
                 ActorState::Idle => {
                     let can_reuse = self.session_id.is_some()
-                        && (self.active_slug.is_none()
-                            || self.active_slug.as_deref() == Some(context.slug.as_str()));
+                        && self
+                            .active_slug
+                            .as_ref()
+                            .is_none_or(|slug| *slug == context.slug);
                     if can_reuse {
                         self.dispatch_prompt_on_current_session(text, context).await;
                     } else {
@@ -408,320 +397,202 @@ impl Actor {
         true
     }
 
-    async fn handle_incoming_line(&mut self, line: &str) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            return;
-        };
-
-        // 1) Server -> Client notification (method present, no id)
-        if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
-            if msg.get("id").is_none() {
-                self.handle_notification(method, &msg);
-                return;
+    async fn handle_message(&mut self, msg: &Value) {
+        if let Some(method) = msg["method"].as_str() {
+            match msg.get("id") {
+                // 1) Server -> Client notification (method present, no id)
+                None => self.handle_notification(method, msg),
+                // 2) Server -> Client request (method + id)
+                Some(id) => self.handle_server_request(method, id.clone(), msg).await,
             }
-
-            // 2) Server -> Client request (method + id)
-            self.handle_server_request(method, &msg).await;
             return;
         }
 
         // 3) Response to our outgoing JSON-RPC request (supports numeric or stringified numeric IDs)
-        let parsed_id = msg.get("id").and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-        });
+        let id = &msg["id"];
+        let parsed_id = id
+            .as_u64()
+            .or_else(|| id.as_str().and_then(|s| s.parse().ok()));
         if let Some(id) = parsed_id
             && let Some(kind) = self.pending.remove(&id)
         {
-            self.handle_response(kind, &msg).await;
+            self.handle_response(kind, msg).await;
         }
     }
 
     fn handle_notification(&self, method: &str, msg: &Value) {
-        if method != "session/update" {
-            return;
-        }
-
+        let params = &msg["params"];
         // Drop ALL updates while `session_id` is None (e.g. during ResetSession) or when sessionId does not match!
-        let notif_sid = msg.pointer("/params/sessionId").and_then(|v| v.as_str());
-        if self.session_id.is_none() || notif_sid != self.session_id.as_deref() {
+        if method != "session/update" || !self.is_current_session(params["sessionId"].as_str()) {
             return;
         }
 
-        let Some(update) = msg.pointer("/params/update") else {
-            return;
-        };
-        let kind = update
-            .get("sessionUpdate")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
+        let update = &params["update"];
+        let kind = update["sessionUpdate"].as_str().unwrap_or("");
         match kind {
             "agent_message_chunk" => {
-                if let Some(text) = update.pointer("/content/text").and_then(|v| v.as_str()) {
-                    let _ = self
-                        .event_tx
-                        .send(HarnessEvent::AssistantChunk(text.to_string()));
+                if let Some(text) = update["content"]["text"].as_str() {
+                    self.events.assistant_chunk(text);
                 }
             }
             "agent_thought_chunk" => {
-                if let Some(text) = update.pointer("/content/text").and_then(|v| v.as_str()) {
-                    let _ = self
-                        .event_tx
-                        .send(HarnessEvent::ThoughtChunk(text.to_string()));
+                if let Some(text) = update["content"]["text"].as_str() {
+                    self.events.thought_chunk(text);
                 }
             }
             "tool_call" | "tool_call_update" => {
-                let id = update
-                    .get("toolCallId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tool")
-                    .to_string();
-                let title = update
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .or_else(|| {
-                        if kind == "tool_call" {
-                            update
-                                .get("kind")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string())
-                        } else {
-                            None
-                        }
-                    });
-                let status = update
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("running")
-                    .to_string();
-                let _ = self.event_tx.send(HarnessEvent::ToolCall {
-                    id,
-                    title,
-                    status,
-                });
+                let mut title = update["title"].as_str().filter(|s| !s.is_empty());
+                if title.is_none() && kind == "tool_call" {
+                    title = update["kind"].as_str();
+                }
+                self.events.tool_call(
+                    update["toolCallId"].as_str().unwrap_or("tool"),
+                    title.map(String::from),
+                    update["status"].as_str().unwrap_or("running"),
+                );
             }
             _ => {}
         }
     }
 
-    async fn handle_server_request(&mut self, method: &str, msg: &Value) {
-        let Some(request_id) = msg.get("id").cloned() else {
-            return;
-        };
-
-        if method == "session/request_permission" {
-            // Cancel any permission request arriving while no session is active, belonging to an old
-            // session, or after the user requested cancel for the active turn!
-            let req_sid = msg.pointer("/params/sessionId").and_then(|v| v.as_str());
-            if self.session_id.is_none() || req_sid != self.session_id.as_deref() || self.cancelling
-            {
-                if let Some(proc) = self.process.as_mut() {
-                    let _ = proc
-                        .send_json(&build_permission_response(request_id, None))
-                        .await;
-                }
-                return;
-            }
-
-            let title = msg
-                .pointer("/params/toolCall/title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Tool action")
-                .to_string();
-            let kind = msg
-                .pointer("/params/toolCall/kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("edit")
-                .to_string();
-
-            let options: Vec<PermissionOption> = msg
-                .pointer("/params/options")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|opt| {
-                            let option_id = opt.get("optionId")?.as_str()?.to_string();
-                            let name = opt
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(&option_id)
-                                .to_string();
-                            let kind = opt
-                                .get("kind")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            Some(PermissionOption {
-                                option_id,
-                                name,
-                                kind,
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            if self.provider.auto_approve
-                && let Some(chosen) = pick_allow_option(&options, false)
-            {
-                if let Some(proc) = self.process.as_mut() {
-                    let resp = build_permission_response(request_id, Some(chosen));
-                    let _ = proc.send_json(&resp).await;
-                }
-                return;
-            }
-
-            let _ = self.event_tx.send(HarnessEvent::PermissionRequest {
-                request_id,
-                title,
-                kind,
-                options,
-            });
-        } else if let Some(proc) = self.process.as_mut() {
+    async fn handle_server_request(&mut self, method: &str, request_id: Value, msg: &Value) {
+        if method != "session/request_permission" {
             let resp = json!({
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "error": {
-                    "code": -32601,
+                    "code": METHOD_NOT_FOUND,
                     "message": format!("Method not supported by galley: {method}")
                 }
             });
-            let _ = proc.send_json(&resp).await;
-        }
-    }
-
-    async fn handle_response(&mut self, kind: PendingRequest, msg: &Value) {
-        if let Some(err) = msg.get("error") {
-            let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-            let message = err
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown ACP error")
-                .to_string();
-
-            match kind {
-                PendingRequest::NewSession { pending_prompt } => {
-                    let needs_auth = code == -32000 || message.to_lowercase().contains("auth");
-                    if needs_auth && !self.tried_auth {
-                        self.tried_auth = true;
-                        if pending_prompt.is_some() {
-                            self.queued_prompt = pending_prompt;
-                        }
-                        if let Some(method_id) = self.select_auth_method() {
-                            self.state = ActorState::Authenticating;
-                            let id = self.alloc_id();
-                            let req = build_authenticate_request(id, &method_id);
-                            if let Some(proc) = self.process.as_mut()
-                                && proc.send_json(&req).await.is_ok()
-                            {
-                                self.pending.insert(id, PendingRequest::Authenticate);
-                                return;
-                            }
-                        }
-                    }
-                    if needs_auth {
-                        self.state = ActorState::AuthRequired;
-                        let hint = self.format_auth_hint(&message);
-                        let _ = self
-                            .event_tx
-                            .send(HarnessEvent::Status(HarnessStatus::AuthRequired(hint)));
-                    } else {
-                        self.fail_and_cleanup(message).await;
-                    }
-                }
-                PendingRequest::Authenticate => {
-                    self.state = ActorState::AuthRequired;
-                    let hint = self.format_auth_hint(&message);
-                    let _ = self
-                        .event_tx
-                        .send(HarnessEvent::Status(HarnessStatus::AuthRequired(hint)));
-                }
-                PendingRequest::Prompt { session_id } => {
-                    if self.session_id.as_deref() != Some(session_id.as_str()) {
-                        return;
-                    }
-                    self.cancelling = false;
-                    self.state = ActorState::Idle;
-                    let _ = self.event_tx.send(HarnessEvent::Error(message));
-                    let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                        agent_name: self.agent_name.clone(),
-                    }));
-                    let _ = self
-                        .event_tx
-                        .send(HarnessEvent::TurnComplete { stop_reason: None });
-                }
-                PendingRequest::SetConfigOption {
-                    session_id,
-                    model,
-                    pending_prompt,
-                } => {
-                    if self.session_id.as_deref() != Some(session_id.as_str()) {
-                        return;
-                    }
-                    // Fall back to pre-v1 `session/set_model` on any error from `set_config_option`
-                    // (e.g. -32601 unsupported method or -32602 missing config option).
-                    let id = self.alloc_id();
-                    let req = build_session_set_model_request(id, &session_id, &model);
-                    if let Some(proc) = self.process.as_mut()
-                        && proc.send_json(&req).await.is_ok()
-                    {
-                        self.pending.insert(
-                            id,
-                            PendingRequest::SetModel {
-                                session_id,
-                                model,
-                                prior_error: if code == -32601 { None } else { Some(message) },
-                                pending_prompt,
-                            },
-                        );
-                        return;
-                    }
-                    let _ = self.event_tx.send(HarnessEvent::Error(format!(
-                        "Model override '{model}' was not applied by {}: {message}",
-                        self.agent_name
-                    )));
-                    self.finish_session_ready(pending_prompt).await;
-                }
-                PendingRequest::SetModel {
-                    session_id,
-                    model,
-                    prior_error,
-                    pending_prompt,
-                } => {
-                    if self.session_id.as_deref() != Some(session_id.as_str()) {
-                        return;
-                    }
-                    let reason = if code == -32601 {
-                        prior_error.unwrap_or(message)
-                    } else {
-                        message
-                    };
-                    let _ = self.event_tx.send(HarnessEvent::Error(format!(
-                        "Model override '{model}' was not applied by {}: {reason}",
-                        self.agent_name
-                    )));
-                    self.finish_session_ready(pending_prompt).await;
-                }
-                PendingRequest::Initialize => {
-                    self.fail_and_cleanup(format!("ACP initialize failed: {message}"))
-                        .await;
-                }
-            }
+            let _ = self.send(&resp).await;
             return;
         }
 
-        let result = msg.get("result").unwrap_or(&Value::Null);
+        let params = &msg["params"];
+        // Cancel any permission request arriving while no session is active, belonging to an old
+        // session, or after the user requested cancel for the active turn!
+        if self.cancelling || !self.is_current_session(params["sessionId"].as_str()) {
+            let _ = self
+                .send(&build_permission_response(request_id, None))
+                .await;
+            return;
+        }
 
+        let options = parse_permission_options(&params["options"]);
+        if self.provider.auto_approve
+            && let Some(chosen) = pick_allow_option(&options, false)
+        {
+            let resp = build_permission_response(request_id, Some(chosen));
+            let _ = self.send(&resp).await;
+            return;
+        }
+
+        let tool_call = &params["toolCall"];
+        self.events.send(HarnessEvent::PermissionRequest {
+            request_id,
+            title: tool_call["title"]
+                .as_str()
+                .unwrap_or("Tool action")
+                .to_string(),
+            kind: tool_call["kind"].as_str().unwrap_or("edit").to_string(),
+            options,
+        });
+    }
+
+    async fn handle_response(&mut self, kind: PendingRequest, msg: &Value) {
+        // Ignore replies to requests made for a session that has since been replaced.
+        if let Some(session_id) = kind.session_id()
+            && !self.is_current_session(Some(session_id))
+        {
+            return;
+        }
+        if let Some(err) = msg.get("error") {
+            let code = err["code"].as_i64().unwrap_or(0);
+            let message = err["message"].as_str().unwrap_or("Unknown ACP error");
+            self.handle_error_response(kind, code, message.to_string())
+                .await;
+        } else {
+            self.handle_result(kind, &msg["result"]).await;
+        }
+    }
+
+    async fn handle_error_response(&mut self, kind: PendingRequest, code: i64, message: String) {
+        match kind {
+            PendingRequest::NewSession { pending_prompt } => {
+                let needs_auth = code == -32000 || message.to_lowercase().contains("auth");
+                if !needs_auth {
+                    self.fail_and_cleanup(message).await;
+                    return;
+                }
+                if !self.tried_auth {
+                    self.tried_auth = true;
+                    if pending_prompt.is_some() {
+                        self.queued_prompt = pending_prompt;
+                    }
+                    if let Some(method_id) = self.select_auth_method() {
+                        self.state = ActorState::Authenticating;
+                        let params = json!({ "methodId": method_id });
+                        if let Ok(Some(id)) = self.send_request("authenticate", params).await {
+                            self.pending.insert(id, PendingRequest::Authenticate);
+                            return;
+                        }
+                    }
+                }
+                self.require_auth(&message);
+            }
+            PendingRequest::Authenticate => self.require_auth(&message),
+            PendingRequest::Prompt { .. } => {
+                self.cancelling = false;
+                self.state = ActorState::Idle;
+                self.events.error(message);
+                self.events.ready();
+                self.events.turn_complete(None);
+            }
+            PendingRequest::SetConfigOption {
+                session_id,
+                model,
+                pending_prompt,
+            } => {
+                // Fall back to pre-v1 `session/set_model` on any error from `set_config_option`
+                // (e.g. -32601 unsupported method or -32602 missing config option).
+                if let Ok(Some(id)) = self.send_set_model(&session_id, &model).await {
+                    let req = PendingRequest::SetModel {
+                        session_id,
+                        model,
+                        prior_error: (code != METHOD_NOT_FOUND).then_some(message),
+                        pending_prompt,
+                    };
+                    self.pending.insert(id, req);
+                    return;
+                }
+                self.report_model_not_applied(&model, &message);
+                self.finish_session_ready(pending_prompt).await;
+            }
+            PendingRequest::SetModel {
+                model,
+                prior_error,
+                pending_prompt,
+                ..
+            } => {
+                // An unsupported fallback says less than the error that led to it.
+                let reason = prior_error
+                    .filter(|_| code == METHOD_NOT_FOUND)
+                    .unwrap_or(message);
+                self.report_model_not_applied(&model, &reason);
+                self.finish_session_ready(pending_prompt).await;
+            }
+            PendingRequest::Initialize => {
+                self.fail_and_cleanup(format!("ACP initialize failed: {message}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_result(&mut self, kind: PendingRequest, result: &Value) {
         match kind {
             PendingRequest::Initialize => {
-                if let Some(ver) = result.get("protocolVersion").and_then(|v| v.as_u64())
+                if let Some(ver) = result["protocolVersion"].as_u64()
                     && ver != 1
                 {
                     self.fail_and_cleanup(format!(
@@ -730,27 +601,15 @@ impl Actor {
                     .await;
                     return;
                 }
-
-                if let Some(name) = result.pointer("/agentInfo/name").and_then(|v| v.as_str()) {
-                    self.agent_name = name.to_string();
+                if let Some(name) = result["agentInfo"]["name"].as_str() {
+                    self.events.agent_name = name.to_string();
                 }
-
-                self.offered_auth_methods = result
-                    .get("authMethods")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|m| {
-                                let id = m.get("id")?.as_str()?.to_string();
-                                let desc = m
-                                    .get("description")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from);
-                                Some((id, desc))
-                            })
-                            .collect()
+                self.offered_auth_methods = array_items(&result["authMethods"])
+                    .filter_map(|method| {
+                        let id = method["id"].as_str()?.to_string();
+                        Some((id, method["description"].as_str().map(String::from)))
                     })
-                    .unwrap_or_default();
+                    .collect();
 
                 let queued = self.queued_prompt.take();
                 self.start_new_session(queued).await;
@@ -760,121 +619,102 @@ impl Actor {
                 self.start_new_session(queued).await;
             }
             PendingRequest::NewSession { pending_prompt } => {
-                let sid = result
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string());
-
-                // Never spin in a loop if an agent returns a response without a valid `sessionId`
-                let Some(sid) = sid else {
-                    self.fail_and_cleanup(
-                        "ACP agent returned `session/new` without a valid sessionId".to_string(),
-                    )
-                    .await;
-                    return;
-                };
-
-                self.session_id = Some(sid.clone());
-                self.session_primed = false;
-
-                if let Some(model) = self.provider.model.clone() {
-                    let has_config_options = result
-                        .get("configOptions")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|a| !a.is_empty());
-                    let use_set_model_directly =
-                        !has_config_options && result.get("models").is_some();
-
-                    let id = self.alloc_id();
-                    if use_set_model_directly {
-                        let req = build_session_set_model_request(id, &sid, &model);
-                        if let Some(proc) = self.process.as_mut()
-                            && proc.send_json(&req).await.is_ok()
-                        {
-                            self.pending.insert(
-                                id,
-                                PendingRequest::SetModel {
-                                    session_id: sid,
-                                    model,
-                                    prior_error: None,
-                                    pending_prompt,
-                                },
-                            );
-                            return;
-                        }
-                    } else {
-                        let config_id = find_model_config_id(result);
-                        let req = build_session_set_config_option_request(
-                            id, &sid, &config_id, &model,
-                        );
-                        if let Some(proc) = self.process.as_mut()
-                            && proc.send_json(&req).await.is_ok()
-                        {
-                            self.pending.insert(
-                                id,
-                                PendingRequest::SetConfigOption {
-                                    session_id: sid,
-                                    model,
-                                    pending_prompt,
-                                },
-                            );
-                            return;
-                        }
-                    }
-                    let _ = self.event_tx.send(HarnessEvent::Error(format!(
-                        "Failed to send model override '{model}' to {}",
-                        self.agent_name
-                    )));
-                }
-
+                self.handle_session_created(result, pending_prompt).await;
+            }
+            PendingRequest::SetConfigOption { pending_prompt, .. }
+            | PendingRequest::SetModel { pending_prompt, .. } => {
                 self.finish_session_ready(pending_prompt).await;
             }
-            PendingRequest::SetConfigOption {
-                session_id,
-                pending_prompt,
-                ..
-            }
-            | PendingRequest::SetModel {
-                session_id,
-                pending_prompt,
-                ..
-            } => {
-                if self.session_id.as_deref() != Some(session_id.as_str()) {
-                    return;
-                }
-                self.finish_session_ready(pending_prompt).await;
-            }
-            PendingRequest::Prompt { session_id } => {
-                if self.session_id.as_deref() != Some(session_id.as_str()) {
-                    return;
-                }
-                let stop_reason = result
-                    .get("stopReason")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
+            PendingRequest::Prompt { .. } => {
                 self.cancelling = false;
                 self.state = ActorState::Idle;
-                let _ = self
-                    .event_tx
-                    .send(HarnessEvent::TurnComplete { stop_reason });
-                let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                    agent_name: self.agent_name.clone(),
-                }));
+                self.events
+                    .turn_complete(result["stopReason"].as_str().map(String::from));
+                self.events.ready();
             }
         }
     }
 
-    async fn finish_session_ready(&mut self, pending_prompt: Option<(String, PostContext)>) {
+    async fn handle_session_created(
+        &mut self,
+        result: &Value,
+        pending_prompt: Option<QueuedPrompt>,
+    ) {
+        // Never spin in a loop if an agent returns a response without a valid `sessionId`
+        let Some(session_id) = result["sessionId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+        else {
+            self.fail_and_cleanup(
+                "ACP agent returned `session/new` without a valid sessionId".to_string(),
+            )
+            .await;
+            return;
+        };
+
+        self.session_id = Some(session_id.clone());
+        self.session_primed = false;
+
+        if let Some(model) = self.provider.model.clone() {
+            let has_config_options = array_items(&result["configOptions"]).next().is_some();
+            if !has_config_options && result.get("models").is_some() {
+                if let Ok(Some(id)) = self.send_set_model(&session_id, &model).await {
+                    let req = PendingRequest::SetModel {
+                        session_id,
+                        model,
+                        prior_error: None,
+                        pending_prompt,
+                    };
+                    self.pending.insert(id, req);
+                    return;
+                }
+            } else {
+                let params = json!({
+                    "sessionId": session_id,
+                    "configId": find_model_config_id(result),
+                    "value": model
+                });
+                let sent = self.send_request("session/set_config_option", params).await;
+                if let Ok(Some(id)) = sent {
+                    let req = PendingRequest::SetConfigOption {
+                        session_id,
+                        model,
+                        pending_prompt,
+                    };
+                    self.pending.insert(id, req);
+                    return;
+                }
+            }
+            self.events.error(format!(
+                "Failed to send model override '{model}' to {}",
+                self.events.agent_name
+            ));
+        }
+
+        self.finish_session_ready(pending_prompt).await;
+    }
+
+    async fn finish_session_ready(&mut self, pending_prompt: Option<QueuedPrompt>) {
         self.state = ActorState::Idle;
-        let next_prompt = pending_prompt.or_else(|| self.queued_prompt.take());
-        if let Some((text, ctx)) = next_prompt {
+        if let Some((text, ctx)) = pending_prompt.or_else(|| self.queued_prompt.take()) {
             self.dispatch_prompt_on_current_session(text, ctx).await;
         } else {
-            let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                agent_name: self.agent_name.clone(),
-            }));
+            self.events.ready();
         }
+    }
+
+    fn report_model_not_applied(&self, model: &str, reason: &str) {
+        self.events.error(format!(
+            "Model override '{model}' was not applied by {}: {reason}",
+            self.events.agent_name
+        ));
+    }
+
+    fn require_auth(&mut self, server_message: &str) {
+        self.state = ActorState::AuthRequired;
+        let hint = self.format_auth_hint(server_message);
+        self.events.status(HarnessStatus::AuthRequired(hint));
     }
 
     fn select_auth_method(&self) -> Option<String> {
@@ -888,34 +728,25 @@ impl Actor {
     }
 
     fn format_auth_hint(&self, server_message: &str) -> String {
-        if let Some((_, Some(desc))) = self.offered_auth_methods.first()
-            && !desc.trim().is_empty()
-            && self.provider.command != "agy"
-        {
-            return format!("{server_message}\n{desc}, then press F5 to reconnect.");
-        }
         let bin = &self.provider.command;
-        if bin == "agy" {
-            format!(
-                "{server_message}\nRun `agy acp --login` in your terminal, then press F5 to reconnect."
-            )
-        } else {
-            format!(
-                "{server_message}\nAuthenticate `{bin}` in your terminal, then press F5 to reconnect."
-            )
-        }
+        let step = match self.offered_auth_methods.first() {
+            _ if bin == "agy" => "Run `agy acp --login` in your terminal",
+            Some((_, Some(desc))) if !desc.trim().is_empty() => desc,
+            _ => &format!("Authenticate `{bin}` in your terminal"),
+        };
+        format!("{server_message}\n{step}, then press F5 to reconnect.")
     }
 }
 
-pub async fn run_acp_actor(
+pub(super) async fn run_acp_actor(
     cwd: PathBuf,
     provider: ResolvedProvider,
-    mut cmd_rx: mpsc::UnboundedReceiver<HarnessCommand>,
-    event_tx: mpsc::UnboundedSender<HarnessEvent>,
+    mut cmd_rx: UnboundedReceiver<HarnessCommand>,
+    events: EventSender,
 ) {
-    let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<StdoutMsg>();
-    let (stderr_tx, mut stderr_rx) = mpsc::unbounded_channel::<String>();
-    let mut actor = Actor::new(cwd, provider, event_tx, stdout_tx, stderr_tx);
+    let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel();
+    let (stderr_tx, mut stderr_rx) = mpsc::unbounded_channel();
+    let mut actor = Actor::new(cwd, provider, events, stdout_tx, stderr_tx);
     let mut watchdog = tokio::time::interval(Duration::from_millis(250));
 
     loop {
@@ -923,32 +754,23 @@ pub async fn run_acp_actor(
             _ = watchdog.tick() => {
                 // Detect agent crash even if a grandchild process inherited and holds stdout open
                 if let Some(proc) = actor.process.as_mut()
-                    && let Ok(Some(exit_status)) = proc.child.try_wait()
+                    && let Ok(Some(exit_status)) = proc.group.child.try_wait()
                 {
-                    let detail = if actor.stderr_tail.is_empty() {
-                        format!("ACP process exited ({exit_status})")
-                    } else {
-                        format!(
-                            "ACP exited ({exit_status}): {}",
-                            actor.stderr_tail.last().cloned().unwrap_or_default()
-                        )
+                    let detail = match actor.stderr_tail.last() {
+                        Some(line) => format!("ACP exited ({exit_status}): {line}"),
+                        None => format!("ACP process exited ({exit_status})"),
                     };
                     actor.fail_and_cleanup(detail).await;
                 }
             }
 
-            Some(err_line) = stderr_rx.recv() => {
-                if actor.stderr_tail.len() >= 20 {
-                    actor.stderr_tail.remove(0);
-                }
-                actor.stderr_tail.push(err_line);
+            // Not filtered by connection: the tail is only cleared when a new connection starts.
+            Some((_, err_line)) = stderr_rx.recv() => {
+                push_stderr_line(&mut actor.stderr_tail, err_line);
             }
 
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
-                    if let Some(mut p) = actor.process.take() {
-                        p.shutdown_async().await;
-                    }
                     break;
                 };
                 if !actor.handle_command(cmd).await {
@@ -956,289 +778,132 @@ pub async fn run_acp_actor(
                 }
             }
 
-            Some(msg) = stdout_rx.recv() => {
+            Some((conn_gen, msg)) = stdout_rx.recv() => {
+                if conn_gen != actor.conn_gen {
+                    continue;
+                }
                 match msg {
-                    StdoutMsg::Line(conn_gen, line) => {
-                        if conn_gen == actor.conn_gen {
-                            actor.handle_incoming_line(&line).await;
-                        }
-                    }
-                    StdoutMsg::Eof(conn_gen) => {
-                        if conn_gen != actor.conn_gen {
-                            continue;
-                        }
-                        let detail = if actor.stderr_tail.is_empty() {
-                            "ACP process exited unexpectedly".to_string()
-                        } else {
-                            format!(
-                                "ACP exited: {}",
-                                actor.stderr_tail.last().cloned().unwrap_or_default()
-                            )
+                    StreamMsg::Event(msg) => actor.handle_message(&msg).await,
+                    StreamMsg::Eof => {
+                        let detail = match actor.stderr_tail.last() {
+                            Some(line) => format!("ACP exited: {line}"),
+                            None => "ACP process exited unexpectedly".to_string(),
                         };
                         actor.fail_and_cleanup(detail).await;
                     }
-                    StdoutMsg::Err(conn_gen, err) => {
-                        if conn_gen != actor.conn_gen {
-                            continue;
-                        }
+                    StreamMsg::Err(err) => {
                         actor.fail_and_cleanup(format!("ACP stdout read error: {err}")).await;
                     }
                 }
             }
         }
     }
+    actor.stop_process().await;
 }
 
 fn spawn_acp_process(
     cwd: &Path,
     provider: &ResolvedProvider,
     conn_gen: u64,
-    stdout_tx: mpsc::UnboundedSender<StdoutMsg>,
-    stderr_tx: mpsc::UnboundedSender<String>,
+    stdout_tx: UnboundedSender<(u64, StreamMsg)>,
+    stderr_tx: UnboundedSender<(u64, String)>,
 ) -> Result<AcpProcess> {
     let program = &provider.command;
-    let args = &provider.args;
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let mut child = cmd.spawn().with_context(|| {
+    cmd.args(&provider.args);
+    let mut group = ProcessGroup::spawn(&mut cmd, cwd).with_context(|| {
         format!(
-            "Failed to spawn ACP harness '{} {}' — is '{}' installed and on your PATH?",
-            program,
-            args.join(" "),
-            program
+            "Failed to spawn ACP harness '{program} {}' — is '{program}' installed and on your PATH?",
+            provider.args.join(" ")
         )
     })?;
 
-    let pgid = child.id();
+    let child = &mut group.child;
     let stdin = child.stdin.take().context("ACP child missing stdin")?;
     let stdout = child.stdout.take().context("ACP child missing stdout")?;
-
-    // Dedicated cancel-safe stdout line reader with safety cap
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::with_capacity(4096);
-        loop {
-            buf.clear();
-            match read_capped_line(&mut reader, &mut buf, MAX_HARNESS_STDOUT_LINE).await {
-                Ok(0) => {
-                    let _ = stdout_tx.send(StdoutMsg::Eof(conn_gen));
-                    break;
-                }
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf).into_owned();
-                    if stdout_tx.send(StdoutMsg::Line(conn_gen, line)).is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let _ = stdout_tx.send(StdoutMsg::Err(conn_gen, err.to_string()));
-                    break;
-                }
-            }
-        }
-    });
-
+    spawn_stdout_reader(stdout, conn_gen, stdout_tx);
     if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut buf = Vec::with_capacity(512);
-            loop {
-                buf.clear();
-                match read_capped_line(&mut reader, &mut buf, MAX_HARNESS_STDERR_LINE).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf)
-                            .trim_end_matches(['\r', '\n'])
-                            .to_string();
-                        let _ = stderr_tx.send(line);
-                    }
-                }
-            }
-        });
+        spawn_stderr_reader(stderr, conn_gen, stderr_tx);
     }
 
-    Ok(AcpProcess {
-        child,
-        pgid,
-        stdin: BufWriter::new(stdin),
-    })
+    Ok(AcpProcess { group, stdin })
 }
 
-fn build_initialize_request(id: u64) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {},
-            "clientInfo": {
-                "name": "galley",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }
-    })
+fn parse_permission_options(options: &Value) -> Vec<PermissionOption> {
+    array_items(options)
+        .filter_map(|opt| {
+            let option_id = opt["optionId"].as_str()?;
+            Some(PermissionOption {
+                option_id: option_id.to_string(),
+                name: opt["name"].as_str().unwrap_or(option_id).to_string(),
+                kind: opt["kind"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .collect()
 }
 
-fn build_session_new_request(id: u64, cwd: &Path) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "session/new",
-        "params": {
-            "cwd": cwd.to_string_lossy(),
-            "mcpServers": []
-        }
-    })
-}
-
-fn build_authenticate_request(id: u64, method_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "authenticate",
-        "params": {
-            "methodId": method_id
-        }
-    })
-}
-
-fn build_session_prompt_request(id: u64, session_id: &str, text: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "session/prompt",
-        "params": {
-            "sessionId": session_id,
-            "prompt": [
-                {
-                    "type": "text",
-                    "text": text
-                }
-            ]
-        }
-    })
-}
-
-fn find_model_config_id(session_new_result: &Value) -> String {
-    if let Some(opts) = session_new_result
-        .get("configOptions")
-        .and_then(|v| v.as_array())
-    {
-        for opt in opts {
-            let is_model_cat = opt
-                .get("category")
-                .and_then(|v| v.as_str())
-                .is_some_and(|c| c == "model");
-            let id = opt.get("id").and_then(|v| v.as_str());
-            if is_model_cat && let Some(id) = id {
-                return id.to_string();
-            }
-        }
-        for opt in opts {
-            if let Some(id) = opt.get("id").and_then(|v| v.as_str())
-                && id.eq_ignore_ascii_case("model")
-            {
-                return id.to_string();
-            }
-        }
-    }
-    "model".to_string()
-}
-
-fn build_session_set_config_option_request(
-    id: u64,
-    session_id: &str,
-    config_id: &str,
-    value: &str,
-) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "session/set_config_option",
-        "params": {
-            "sessionId": session_id,
-            "configId": config_id,
-            "value": value
-        }
-    })
-}
-
-fn build_session_set_model_request(id: u64, session_id: &str, model_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "session/set_model",
-        "params": {
-            "sessionId": session_id,
-            "modelId": model_id
-        }
-    })
-}
-
-pub fn build_permission_response(request_id: Value, option_id: Option<String>) -> Value {
-    let outcome = match option_id {
-        Some(opt) => json!({
-            "outcome": "selected",
-            "optionId": opt
-        }),
-        None => json!({
-            "outcome": "cancelled"
-        }),
+fn find_model_config_id(session_new_result: &Value) -> &str {
+    let options = || {
+        array_items(&session_new_result["configOptions"])
+            .filter_map(|opt| Some((opt["id"].as_str()?, opt)))
     };
+    options()
+        .find(|(_, opt)| opt["category"] == "model")
+        .or_else(|| options().find(|(id, _)| id.eq_ignore_ascii_case("model")))
+        .map_or("model", |(id, _)| id)
+}
 
+fn build_permission_response(request_id: Value, option_id: Option<String>) -> Value {
+    let outcome = match option_id {
+        Some(opt) => json!({ "outcome": "selected", "optionId": opt }),
+        None => json!({ "outcome": "cancelled" }),
+    };
     json!({
         "jsonrpc": "2.0",
         "id": request_id,
-        "result": {
-            "outcome": outcome
-        }
+        "result": { "outcome": outcome }
     })
 }
 
+/// Whether an option's ID reads as a refusal, for agents that leave `kind` empty or unknown.
+fn has_refusal_id(option: &PermissionOption) -> bool {
+    let lower = option.option_id.to_lowercase();
+    [
+        "disallow",
+        "disapprove",
+        "deny",
+        "reject",
+        "cancel",
+        "refuse",
+        "decline",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
+
 pub fn pick_allow_option(options: &[PermissionOption], always: bool) -> Option<String> {
-    let target_kind = if always { "allow_always" } else { "allow_once" };
-    if let Some(exact) = options.iter().find(|o| o.kind == target_kind) {
-        return Some(exact.option_id.clone());
-    }
-    // Never pick a reject option, and never downgrade `always` silently if not offered
-    if !always
-        && let Some(any_allow) = options.iter().find(|o| o.kind.starts_with("allow"))
-    {
-        return Some(any_allow.option_id.clone());
-    }
-    // Fallback by option_id only when `kind` is empty/unknown and explicitly not a disallow/reject/deny option
+    let (target_kind, id_words): (&str, &[&str]) = if always {
+        ("allow_always", &["always"])
+    } else {
+        ("allow_once", &["allow", "proceed", "approve"])
+    };
     options
         .iter()
-        .find(|o| {
-            if !o.kind.is_empty() && !o.kind.starts_with("allow") {
-                return false;
-            }
-            let lower = o.option_id.to_lowercase();
-            if lower.contains("disallow")
-                || lower.contains("disapprove")
-                || lower.contains("deny")
-                || lower.contains("reject")
-                || lower.contains("cancel")
-                || lower.contains("refuse")
-                || lower.contains("decline")
-            {
-                return false;
-            }
-            if always {
-                lower.contains("always")
-            } else {
-                lower.contains("allow") || lower.contains("proceed") || lower.contains("approve")
-            }
+        .find(|o| o.kind == target_kind)
+        // Never pick a reject option, and never downgrade `always` silently if not offered
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| !always && o.kind.starts_with("allow"))
+        })
+        // Fallback by option_id only when `kind` is empty/unknown and explicitly not a disallow/reject/deny option
+        .or_else(|| {
+            options.iter().find(|o| {
+                let lower = o.option_id.to_lowercase();
+                (o.kind.is_empty() || o.kind.starts_with("allow"))
+                    && !has_refusal_id(o)
+                    && id_words.iter().any(|word| lower.contains(word))
+            })
         })
         .map(|o| o.option_id.clone())
 }
@@ -1248,20 +913,11 @@ pub fn pick_reject_option(options: &[PermissionOption]) -> Option<String> {
         .iter()
         .find(|o| o.kind == "reject_once")
         .or_else(|| options.iter().find(|o| o.kind.starts_with("reject")))
+        // Fallback by option_id only when `kind` is empty, so an "allow" option is never picked
         .or_else(|| {
-            options.iter().find(|o| {
-                if !o.kind.is_empty() && !o.kind.starts_with("reject") {
-                    return false;
-                }
-                let lower = o.option_id.to_lowercase();
-                lower.contains("reject")
-                    || lower.contains("deny")
-                    || lower.contains("disallow")
-                    || lower.contains("disapprove")
-                    || lower.contains("cancel")
-                    || lower.contains("refuse")
-                    || lower.contains("decline")
-            })
+            options
+                .iter()
+                .find(|o| o.kind.is_empty() && has_refusal_id(o))
         })
         .map(|o| o.option_id.clone())
 }

@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::EventSender;
 use super::cli::CliTurn;
+use super::{EventSender, array_items};
 use crate::config::ResolvedProvider;
 
 /// Per-turn parser state for `codex exec --json`.
@@ -131,10 +131,7 @@ fn summarize_codex_item(item_type: &str, item: &Value) -> String {
             None => "command".to_string(),
         },
         "file_change" => {
-            let paths: Vec<&str> = item["changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let paths: Vec<&str> = array_items(&item["changes"])
                 .filter_map(|change| change["path"].as_str())
                 .take(2)
                 .collect();
