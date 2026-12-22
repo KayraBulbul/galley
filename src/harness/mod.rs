@@ -89,21 +89,15 @@ pub type TaggedHarnessEvent = (u64, HarnessEvent);
 /// A backend's outgoing event channel, with shorthands for the events all backends emit.
 /// Sends are best-effort: a closed channel just means the UI has moved on.
 struct EventSender {
-    tx: mpsc::UnboundedSender<HarnessEvent>,
+    tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
+    generation: u64,
     /// Shown while the backend is ready.
     agent_name: String,
 }
 
 impl EventSender {
-    fn new(tx: mpsc::UnboundedSender<HarnessEvent>, provider: &ResolvedProvider) -> Self {
-        Self {
-            tx,
-            agent_name: provider.display_name.clone(),
-        }
-    }
-
     fn send(&self, event: HarnessEvent) {
-        let _ = self.tx.send(event);
+        let _ = self.tx.send((self.generation, event));
     }
 
     fn status(&self, status: HarnessStatus) {
@@ -154,17 +148,12 @@ impl HarnessHandle {
         generation: u64,
         tagged_tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
     ) -> Self {
-        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<HarnessEvent>();
-        tokio::spawn(async move {
-            while let Some(ev) = raw_rx.recv().await {
-                if tagged_tx.send((generation, ev)).is_err() {
-                    break;
-                }
-            }
-        });
-
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let events = EventSender::new(raw_tx, &provider);
+        let events = EventSender {
+            tx: tagged_tx,
+            generation,
+            agent_name: provider.display_name.clone(),
+        };
         let config = provider.clone();
         match provider.protocol {
             ProviderProtocol::Acp => tokio::spawn(acp::run_acp_actor(cwd, config, cmd_rx, events)),
