@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -8,6 +9,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
+use serde_yaml_ng::Value as YamlValue;
 use similar::{ChangeTag, TextDiff};
 use toml_edit::{Array, DocumentMut, Item, Value as TomlValue};
 
@@ -24,10 +26,14 @@ pub enum FieldValue {
 
 impl FieldValue {
     pub fn as_display_string(&self) -> String {
+        self.display().into_owned()
+    }
+
+    fn display(&self) -> Cow<'_, str> {
         match self {
-            FieldValue::Text(s) => s.clone(),
-            FieldValue::List(items) => items.join(", "),
-            FieldValue::Bool(b) => b.to_string(),
+            FieldValue::Text(s) => s.into(),
+            FieldValue::List(items) => items.join(", ").into(),
+            FieldValue::Bool(b) => b.to_string().into(),
         }
     }
 
@@ -68,12 +74,12 @@ pub struct Post {
 }
 
 impl Post {
+    fn field(&self, name: &str) -> Option<&FieldValue> {
+        self.fields.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
     pub fn field_str(&self, name: &str) -> String {
-        self.fields
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_display_string())
-            .unwrap_or_default()
+        self.field(name).map(FieldValue::as_display_string).unwrap_or_default()
     }
 
     pub fn title(&self) -> String {
@@ -135,18 +141,16 @@ pub fn compute_diff_hunks(before: &str, after: &str) -> Vec<DiffLine> {
                 content: format!("@@ -{old_start},{old_len} +{new_start},{new_len} @@"),
             });
         }
-        for op in group {
-            for change in diff.iter_changes(&op) {
-                let tag = match change.tag() {
-                    ChangeTag::Delete => DiffTag::Delete,
-                    ChangeTag::Insert => DiffTag::Insert,
-                    ChangeTag::Equal => DiffTag::Equal,
-                };
-                out.push(DiffLine {
-                    tag,
-                    content: change.value().trim_end_matches(['\r', '\n']).to_string(),
-                });
-            }
+        for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            let tag = match change.tag() {
+                ChangeTag::Delete => DiffTag::Delete,
+                ChangeTag::Insert => DiffTag::Insert,
+                ChangeTag::Equal => DiffTag::Equal,
+            };
+            out.push(DiffLine {
+                tag,
+                content: change.value().trim_end_matches(['\r', '\n']).to_string(),
+            });
         }
     }
     out
@@ -217,18 +221,17 @@ fn collect_markdown_files(
         {
             continue;
         }
-        // Detect broken symlinks cleanly
-        if let Ok(sym_meta) = fs::symlink_metadata(&path)
-            && sym_meta.file_type().is_symlink()
-            && fs::metadata(&path).is_err()
-        {
-            warnings.push(format!("Broken symlink skipped: {}", path.display()));
+        // Follows symlinks, so a failure on an existing link means its target is missing
+        let Ok(meta) = fs::metadata(&path) else {
+            if path.is_symlink() {
+                warnings.push(format!("Broken symlink skipped: {}", path.display()));
+            }
             continue;
-        }
+        };
 
-        if path.is_dir() {
+        if meta.is_dir() {
             collect_markdown_files(root, &path, ext, visited_dirs, out, warnings);
-        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             // Skip Hugo/Zola section index files (`_index.md`) and root-level `index.md`
             if stem == "_index" || (stem == "index" && dir == root) {
@@ -246,19 +249,18 @@ fn derive_slug_from_path(content_dir: &Path, file_path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("untitled");
 
-    // Hugo/Astro page bundle: `my-post/index.md` -> `my-post`
-    if stem == "index"
-        && let Some(parent) = rel.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        return parent.to_string_lossy().replace('\\', "/");
-    }
+    let parent = rel
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
 
-    match rel.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            format!("{}/{}", parent.to_string_lossy().replace('\\', "/"), stem)
-        }
-        _ => stem.to_string(),
+    if parent.is_empty() {
+        stem.to_string()
+    } else if stem == "index" {
+        // Hugo/Astro page bundle: `my-post/index.md` -> `my-post`
+        parent
+    } else {
+        format!("{parent}/{stem}")
     }
 }
 
@@ -267,8 +269,10 @@ pub fn sort_posts(posts: &mut [Post], config: &GalleyConfig) {
     let desc = config.site.sort_desc;
     posts.sort_by(|a, b| {
         let ord = a
-            .field_str(key)
-            .cmp(&b.field_str(key))
+            .field(key)
+            .map(FieldValue::display)
+            .unwrap_or_default()
+            .cmp(&b.field(key).map(FieldValue::display).unwrap_or_default())
             .then_with(|| a.slug.cmp(&b.slug))
             .then_with(|| a.path.cmp(&b.path));
         if desc { ord.reverse() } else { ord }
@@ -279,60 +283,48 @@ pub fn load_post_with_slug(path: &Path, slug: String, config: &GalleyConfig) -> 
     let raw =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let modified = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-    Ok(parse_post_str(
-        slug,
-        path.to_path_buf(),
-        &raw,
-        modified,
-        config,
-    ))
+    Ok(parse_post_str(slug, path.to_path_buf(), raw, modified, config))
 }
 
 pub fn parse_post_str(
     slug: String,
     path: PathBuf,
-    raw: &str,
+    raw: impl Into<String>,
     modified: Option<SystemTime>,
     config: &GalleyConfig,
 ) -> Post {
+    let raw = raw.into();
     // Detect CRLF by the file's primary line ending (first newline) so one stray CRLF in a code sample doesn't convert an LF file.
     let use_crlf = raw
-        .find('\n')
-        .is_some_and(|i| i > 0 && raw.as_bytes()[i - 1] == b'\r');
-    let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let normalized = without_bom.replace("\r\n", "\n");
-    let (detected_format, raw_fm, body) = split_frontmatter(&normalized);
+        .split_once('\n')
+        .is_some_and(|(first_line, _)| first_line.ends_with('\r'));
+    let (detected_format, raw_frontmatter, body) =
+        split_frontmatter(&unix_newlines(raw.strip_prefix('\u{feff}').unwrap_or(&raw)));
 
-    let mut present_keys = HashSet::new();
-    let parsed_values: HashMap<String, FieldValue> = match (detected_format, raw_fm.as_deref()) {
-        (Some(FrontmatterFormat::Toml), Some(fm)) => {
-            parse_toml_fields(fm, &config.frontmatter.fields, &mut present_keys)
-        }
-        (Some(FrontmatterFormat::Yaml), Some(fm)) => {
-            parse_yaml_fields(fm, &config.frontmatter.fields, &mut present_keys)
-        }
+    let specs = &config.frontmatter.fields;
+    let parsed = match (detected_format, raw_frontmatter.as_deref()) {
+        (Some(FrontmatterFormat::Toml), Some(fm)) => parse_toml_fields(fm, specs),
+        (Some(FrontmatterFormat::Yaml), Some(fm)) => parse_yaml_fields(fm, specs),
         _ => HashMap::new(),
     };
-
-    let mut fields = Vec::with_capacity(config.frontmatter.fields.len());
-    for spec in &config.frontmatter.fields {
-        let val = parsed_values
-            .get(&spec.name)
-            .cloned()
-            .unwrap_or_else(|| empty_field_value(spec.kind));
-        fields.push((spec.name.clone(), val));
-    }
+    let fields = specs
+        .iter()
+        .map(|spec| {
+            let val = parsed.get(spec.name.as_str()).cloned();
+            (spec.name.clone(), val.unwrap_or_else(|| empty_field_value(spec.kind)))
+        })
+        .collect();
 
     Post {
         slug,
         path,
         fields,
-        present_keys,
-        raw_frontmatter: raw_fm,
+        present_keys: parsed.into_keys().map(String::from).collect(),
+        raw_frontmatter,
         detected_format,
         use_crlf,
         body,
-        raw: raw.to_string(),
+        raw,
         modified,
     }
 }
@@ -353,36 +345,24 @@ pub fn serialize_post_surgical(
         FrontmatterFormat::Toml => "+++",
     };
 
-    let mut changed_fields: Vec<(&FieldSpec, &FieldValue)> = Vec::new();
-    for spec in &config.frontmatter.fields {
-        let Some((_, new_val)) = updated.fields.iter().find(|(k, _)| k == &spec.name) else {
-            continue;
-        };
-        match original {
-            None => {
-                if spec.required || !new_val.is_effectively_empty() || spec.kind == FieldKind::Bool
-                {
-                    changed_fields.push((spec, new_val));
+    let changed_fields: Vec<(&FieldSpec, &FieldValue)> = config
+        .frontmatter
+        .fields
+        .iter()
+        .filter_map(|spec| {
+            let new_val = updated.field(&spec.name)?;
+            let has_value = !new_val.is_effectively_empty();
+            let changed = match original {
+                None => spec.required || has_value || spec.kind == FieldKind::Bool,
+                Some(orig) => {
+                    dirty_keys.is_none_or(|dirty| dirty.contains(&spec.name))
+                        && orig.field(&spec.name) != Some(new_val)
+                        && (has_value || orig.present_keys.contains(&spec.name))
                 }
-            }
-            Some(orig) => {
-                if let Some(dirty) = dirty_keys
-                    && !dirty.contains(&spec.name)
-                {
-                    continue;
-                }
-                let old_val = orig
-                    .fields
-                    .iter()
-                    .find(|(k, _)| k == &spec.name)
-                    .map(|(_, v)| v);
-                let was_present = orig.present_keys.contains(&spec.name);
-                if old_val != Some(new_val) && (was_present || !new_val.is_effectively_empty()) {
-                    changed_fields.push((spec, new_val));
-                }
-            }
-        }
-    }
+            };
+            changed.then_some((spec, new_val))
+        })
+        .collect();
 
     // No-op edit on an existing file: return original bytes verbatim!
     if let Some(orig) = original
@@ -391,40 +371,32 @@ pub fn serialize_post_surgical(
         return Ok(orig.raw.clone());
     }
 
-    let fm_body = match (format, original.and_then(|o| o.raw_frontmatter.as_deref())) {
-        (FrontmatterFormat::Toml, Some(existing_toml)) => {
-            patch_toml_frontmatter(existing_toml, &changed_fields)?
+    let existing = original.and_then(|o| o.raw_frontmatter.as_deref());
+    let fm_body = match format {
+        FrontmatterFormat::Toml => {
+            patch_toml_frontmatter(existing.unwrap_or_default(), &changed_fields)?
         }
-        (FrontmatterFormat::Toml, None) => patch_toml_frontmatter("", &changed_fields)?,
-        (FrontmatterFormat::Yaml, Some(existing_yaml)) => {
-            let patched = patch_yaml_frontmatter(
-                existing_yaml,
-                &changed_fields,
-                config.frontmatter.quote_strings,
-            );
-            if config.frontmatter.quote_strings == QuoteMode::Auto
-                && serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&patched).is_err()
-                && serde_yaml_ng::from_str::<serde_yaml_ng::Value>(existing_yaml).is_ok()
+        FrontmatterFormat::Yaml => {
+            let quote_mode = config.frontmatter.quote_strings;
+            let patched =
+                patch_yaml_frontmatter(existing.unwrap_or_default(), &changed_fields, quote_mode);
+            if let Some(existing) = existing
+                && quote_mode == QuoteMode::Auto
+                && serde_yaml_ng::from_str::<YamlValue>(&patched).is_err()
+                && serde_yaml_ng::from_str::<YamlValue>(existing).is_ok()
             {
                 bail!("Patched YAML frontmatter would be invalid; refusing to overwrite");
             }
             patched
         }
-        (FrontmatterFormat::Yaml, None) => {
-            patch_yaml_frontmatter("", &changed_fields, config.frontmatter.quote_strings)
-        }
     };
 
-    let mut out = String::new();
-    out.push_str(delim);
-    out.push('\n');
-    out.push_str(fm_body.trim_end_matches('\n'));
-    if !fm_body.is_empty() {
-        out.push('\n');
-    }
-    out.push_str(delim);
-    out.push_str("\n\n");
-    out.push_str(updated.body.trim_start_matches('\n'));
+    let mut out = format!(
+        "{delim}\n{}{}{delim}\n\n{}",
+        fm_body.trim_end_matches('\n'),
+        if fm_body.is_empty() { "" } else { "\n" },
+        updated.body.trim_start_matches('\n')
+    );
     if !out.ends_with('\n') {
         out.push('\n');
     }
@@ -445,33 +417,25 @@ fn patch_toml_frontmatter(
         .context("Existing TOML frontmatter has syntax errors; refusing to overwrite")?;
 
     for (spec, val) in changed_fields {
-        let existing_is_string = doc
-            .get(spec.name.as_str())
-            .and_then(|i| i.as_value())
-            .is_some_and(|v| v.is_str());
-
-        let item = match val {
+        let key = spec.name.as_str();
+        let value = match val {
             FieldValue::Text(s) => {
                 let trimmed = s.trim();
                 if spec.kind == FieldKind::Date
-                    && !existing_is_string
+                    && !doc.get(key).is_some_and(Item::is_str)
                     && let Ok(dt) = trimmed.parse::<toml_edit::Datetime>()
                 {
-                    Item::Value(TomlValue::from(dt))
+                    TomlValue::from(dt)
                 } else {
-                    Item::Value(TomlValue::from(trimmed))
+                    TomlValue::from(trimmed)
                 }
             }
-            FieldValue::Bool(b) => Item::Value(TomlValue::from(*b)),
+            FieldValue::Bool(b) => TomlValue::from(*b),
             FieldValue::List(items) => {
-                let mut arr = Array::new();
-                for it in items {
-                    arr.push(it.as_str());
-                }
-                Item::Value(TomlValue::Array(arr))
+                TomlValue::from(items.iter().map(String::as_str).collect::<Array>())
             }
         };
-        doc[spec.name.as_str()] = item;
+        doc[key] = Item::Value(value);
     }
 
     Ok(doc.to_string())
@@ -482,17 +446,12 @@ fn patch_yaml_frontmatter(
     changed_fields: &[(&FieldSpec, &FieldValue)],
     quote_mode: QuoteMode,
 ) -> String {
-    let mut lines: Vec<String> = if existing.is_empty() {
-        Vec::new()
-    } else {
-        existing.lines().map(|l| l.to_string()).collect()
-    };
+    let mut lines: Vec<Cow<str>> = existing.lines().map(Cow::from).collect();
 
     for (spec, val) in changed_fields {
-        let formatted = format_yaml_field_line(spec, val, quote_mode);
-
-        // Find ALL top-level occurrences (handles `key:`, `key :`, `"key":`, `'key':`, and duplicate keys)
-        let mut match_ranges: Vec<(usize, usize)> = Vec::new();
+        // Replaces the first top-level occurrence; any duplicate occurrences are dropped
+        let mut replacement = Some(Cow::from(format_yaml_field_line(spec, val, quote_mode)));
+        let mut patched = Vec::with_capacity(lines.len() + 1);
         let mut i = 0;
         while i < lines.len() {
             if let Some(after_colon) = match_yaml_top_level_key(&lines[i], &spec.name) {
@@ -501,123 +460,88 @@ fn patch_yaml_frontmatter(
                 let allow_flush_list = value_part.is_empty()
                     || value_part.starts_with("!!")
                     || value_part.starts_with('&');
-
-                let mut end = i + 1;
-                while end < lines.len() {
-                    let next = &lines[end];
-                    if is_yaml_continuation_line(next, allow_flush_list) {
-                        end += 1;
-                    } else if next.trim().is_empty() || next.trim_start().starts_with('#') {
-                        let mut probe = end + 1;
-                        while probe < lines.len()
-                            && (lines[probe].trim().is_empty()
-                                || lines[probe].trim_start().starts_with('#'))
-                        {
-                            probe += 1;
-                        }
-                        if probe < lines.len()
-                            && is_yaml_continuation_line(&lines[probe], allow_flush_list)
-                        {
-                            end = probe + 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                match_ranges.push((i, end));
-                i = end;
+                patched.extend(replacement.take());
+                i = yaml_entry_end(&lines, i, allow_flush_list);
             } else {
+                patched.push(std::mem::take(&mut lines[i]));
                 i += 1;
             }
         }
-
-        if match_ranges.is_empty() {
-            lines.push(formatted);
-        } else {
-            // Replace first occurrence and remove any duplicate occurrences in reverse order
-            for (idx, (start, end)) in match_ranges.into_iter().enumerate().rev() {
-                if idx == 0 {
-                    lines.splice(start..end, std::iter::once(formatted.clone()));
-                } else {
-                    lines.drain(start..end);
-                }
-            }
-        }
+        patched.extend(replacement);
+        lines = patched;
     }
 
     lines.join("\n")
 }
 
+/// Index just past the YAML entry starting at `start`. Blank and comment lines only belong to the
+/// entry when a continuation line follows them.
+fn yaml_entry_end(lines: &[Cow<str>], start: usize, allow_flush_list: bool) -> usize {
+    let continues =
+        |i: usize| lines.get(i).is_some_and(|l| is_yaml_continuation_line(l, allow_flush_list));
+    let is_filler = |line: &&Cow<str>| {
+        let trimmed = line.trim_start();
+        trimmed.is_empty() || trimmed.starts_with('#')
+    };
+
+    let mut end = start + 1;
+    loop {
+        let mut next = end;
+        if !continues(next) {
+            next += lines[end..].iter().take_while(is_filler).count();
+        }
+        if !continues(next) {
+            return end;
+        }
+        end = next + 1;
+    }
+}
+
 /// Match a top-level YAML key line (`key:`, `key :`, `"key":`, `'key':`), returning the slice after `:`.
 fn match_yaml_top_level_key<'a>(line: &'a str, target_key: &str) -> Option<&'a str> {
-    if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('#') {
+    if line.starts_with([' ', '\t', '#']) {
         return None;
     }
     let (raw_key, rest) = line.split_once(':')?;
     // In YAML mapping syntax, `:` must be followed by whitespace or EOL
-    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
-    let cleaned_key = raw_key.trim().trim_matches(['"', '\'']);
-    if cleaned_key == target_key {
-        Some(rest)
-    } else {
-        None
-    }
+    (clean_yaml_key(raw_key) == target_key).then_some(rest)
+}
+
+fn clean_yaml_key(raw_key: &str) -> &str {
+    raw_key.trim().trim_matches(['"', '\''])
 }
 
 fn strip_yaml_inline_comment(s: &str) -> &str {
-    let trimmed = s.trim_start();
-    if trimmed.starts_with('#') {
+    if s.trim_start().starts_with('#') {
         return "";
     }
-    if let Some(pos) = s.find(" #") {
-        &s[..pos]
-    } else {
-        s
-    }
+    s.split_once(" #").map_or(s, |(value, _)| value)
 }
 
 fn is_yaml_continuation_line(line: &str, allow_flush_list: bool) -> bool {
-    if line.starts_with(' ') || line.starts_with('\t') {
-        return true;
-    }
-    if allow_flush_list && (line == "-" || line.starts_with("- ")) {
-        return true;
-    }
-    false
+    line.starts_with([' ', '\t'])
+        || (allow_flush_list && (line == "-" || line.starts_with("- ")))
 }
 
 fn format_yaml_field_line(spec: &FieldSpec, val: &FieldValue, quote_mode: QuoteMode) -> String {
-    match val {
-        FieldValue::Text(s) => {
-            let trimmed = s.trim();
-            if spec.kind == FieldKind::Date {
-                let sanitized = trimmed.replace(['\r', '\n'], " ");
-                format!("{}: {}", spec.name, sanitized)
-            } else {
-                format!("{}: {}", spec.name, format_yaml_scalar(trimmed, quote_mode))
-            }
+    let value = match val {
+        FieldValue::Text(s) if spec.kind == FieldKind::Date => {
+            s.trim().replace(['\r', '\n'], " ")
         }
-        FieldValue::Bool(b) => format!("{}: {}", spec.name, b),
+        FieldValue::Text(s) => format_yaml_scalar(s.trim(), quote_mode),
+        FieldValue::Bool(b) => b.to_string(),
         FieldValue::List(items) => match spec.style {
-            ListStyle::Csv => {
-                let joined = items.join(", ");
-                format!(
-                    "{}: {}",
-                    spec.name,
-                    format_yaml_scalar(&joined, quote_mode)
-                )
-            }
+            ListStyle::Csv => format_yaml_scalar(&items.join(", "), quote_mode),
             ListStyle::YamlArray => {
-                let formatted_items: Vec<String> =
-                    items.iter().map(|item| format_yaml_flow_item(item)).collect();
-                format!("{}: [{}]", spec.name, formatted_items.join(", "))
+                let items: Vec<String> = items.iter().map(|i| format_yaml_flow_item(i)).collect();
+                format!("[{}]", items.join(", "))
             }
         },
-    }
+    };
+    format!("{}: {value}", spec.name)
 }
 
 fn format_yaml_scalar(s: &str, quote_mode: QuoteMode) -> String {
@@ -633,16 +557,14 @@ fn format_yaml_scalar(s: &str, quote_mode: QuoteMode) -> String {
 
     let lower = s.to_lowercase();
     let looks_radix_num = lower.starts_with("0x") || lower.starts_with("0o") || lower.starts_with("0b");
-    let has_control = s.chars().any(|c| c.is_control());
 
     let needs_quotes = s.is_empty()
-        || has_control
+        || s.contains(char::is_control)
         || s.contains(": ")
         || s.ends_with(':')
         || s.contains(" #")
         || s.contains("\t#")
-        || s.contains('"')
-        || s.contains('\'')
+        || s.contains(['"', '\''])
         || s.starts_with([
             '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '%', '@', '`',
             ' ',
@@ -655,13 +577,7 @@ fn format_yaml_scalar(s: &str, quote_mode: QuoteMode) -> String {
         || s.parse::<f64>().is_ok();
 
     if needs_quotes {
-        let escaped = s
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t");
-        format!("\"{escaped}\"")
+        quote_yaml(s).replace('\r', "\\r").replace('\t', "\\t")
     } else {
         s.to_string()
     }
@@ -670,32 +586,32 @@ fn format_yaml_scalar(s: &str, quote_mode: QuoteMode) -> String {
 fn format_yaml_flow_item(s: &str) -> String {
     let has_flow_chars = s.contains([',', '[', ']', '{', '}']) || s.trim() != s;
     if has_flow_chars {
-        let escaped = s
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n");
-        format!("\"{escaped}\"")
+        quote_yaml(s)
     } else {
         format_yaml_scalar(s, QuoteMode::Auto)
     }
 }
 
+fn quote_yaml(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    format!("\"{escaped}\"")
+}
+
 /// Atomically write `content` to `path` (following non-dangling symlinks, refusing read-only files,
 /// preserving permissions, fsyncing, and cleaning up temp files on failure).
 pub fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
-    let target = if fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
+    let target = if path.is_symlink() {
         fs::canonicalize(path)
             .with_context(|| format!("Cannot write through broken symlink {}", path.display()))?
     } else {
         path.to_path_buf()
     };
 
-    if let Ok(meta) = fs::metadata(&target)
-        && meta.permissions().readonly()
-    {
+    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+    if existing_perms.as_ref().is_some_and(|perms| perms.readonly()) {
         bail!("Refusing to overwrite read-only file {}", target.display());
     }
 
@@ -703,8 +619,6 @@ pub fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
-
-    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
 
     let file_name = target
         .file_name()
@@ -733,8 +647,7 @@ pub fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
                 tmp_path.display(),
                 target.display()
             )
-        })?;
-        Ok(())
+        })
     })();
 
     if write_res.is_err() {
@@ -791,43 +704,17 @@ fn validated_trash_dir(repo_root: &Path, create_if_missing: bool) -> Result<Opti
     let canon_root = fs::canonicalize(repo_root)
         .with_context(|| format!("Failed to resolve repository root {}", repo_root.display()))?;
 
-    let galley_dir = repo_root.join(".galley");
-    match fs::symlink_metadata(&galley_dir) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                bail!("Refusing to use non-directory or symlinked .galley path.");
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            if !create_if_missing {
-                return Ok(None);
-            }
-            fs::create_dir(&galley_dir)
-                .with_context(|| format!("Failed to create {}", galley_dir.display()))?;
-        }
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("Failed to inspect {}", galley_dir.display()));
-        }
-    }
-
-    let trash_dir = galley_dir.join("trash");
-    match fs::symlink_metadata(&trash_dir) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                bail!("Refusing to use non-directory or symlinked .galley/trash path.");
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            if !create_if_missing {
-                return Ok(None);
-            }
-            fs::create_dir(&trash_dir)
-                .with_context(|| format!("Failed to create {}", trash_dir.display()))?;
-        }
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("Failed to inspect {}", trash_dir.display()));
+    let trash_dir = repo_root.join(".galley/trash");
+    for (dir, label) in [
+        (&repo_root.join(".galley"), ".galley"),
+        (&trash_dir, ".galley/trash"),
+    ] {
+        match probe_dir(dir)? {
+            Some(true) => {}
+            Some(false) => bail!("Refusing to use non-directory or symlinked {label} path."),
+            None if !create_if_missing => return Ok(None),
+            None => fs::create_dir(dir)
+                .with_context(|| format!("Failed to create {}", dir.display()))?,
         }
     }
 
@@ -839,20 +726,59 @@ fn validated_trash_dir(repo_root: &Path, create_if_missing: bool) -> Result<Opti
     Ok(Some(canon_trash))
 }
 
-fn is_safe_rel_path(path: &Path) -> bool {
-    let raw = path.to_string_lossy();
-    if raw.is_empty() || raw.ends_with('/') || raw.ends_with('\\') {
-        return false;
-    }
-    let mut has_normal = false;
-    for comp in path.components() {
-        match comp {
-            Component::Normal(s) if !s.is_empty() => has_normal = true,
-            Component::CurDir => {}
-            _ => return false,
+/// Whether `path` is a real directory (`Some(false)` for symlinks and other files), or `None` if
+/// nothing exists there.
+fn probe_dir(path: &Path) -> Result<Option<bool>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.is_dir())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("Failed to inspect {}", path.display()))
         }
     }
-    has_normal
+}
+
+/// The regular files directly inside the trash (never follows symlinks or recurses).
+fn trash_files(trash_dir: &Path) -> Result<impl Iterator<Item = (PathBuf, fs::Metadata)>> {
+    let entries = fs::read_dir(trash_dir)
+        .with_context(|| format!("Failed to read {}", trash_dir.display()))?;
+    Ok(entries.flatten().filter_map(|entry| {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).ok()?;
+        meta.is_file().then_some((path, meta))
+    }))
+}
+
+/// False for sidecars and hidden (temp) files that live next to the trashed posts.
+fn is_post_filename(name: &str) -> bool {
+    !name.starts_with('.') && !name.ends_with(".meta.json")
+}
+
+fn is_safe_rel_path(path: &Path) -> bool {
+    let is_normal = |c| matches!(c, Component::Normal(_));
+    !path.to_string_lossy().ends_with(['/', '\\'])
+        && path.components().all(|c| is_normal(c) || c == Component::CurDir)
+        && path.components().any(is_normal)
+}
+
+/// The file's extension when it is safe to reuse in a generated filename, otherwise `md`.
+fn safe_extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("md")
+}
+
+pub(crate) fn canonicalize_or_keep(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Join path components with `/` on every platform.
+pub(crate) fn slash_path(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Sidecar path appended to the FULL filename (`foo.md` -> `foo.md.meta.json`) so files
@@ -861,10 +787,6 @@ fn sidecar_meta_path(trash_file: &Path) -> PathBuf {
     let mut name = trash_file.as_os_str().to_os_string();
     name.push(".meta.json");
     PathBuf::from(name)
-}
-
-fn legacy_sidecar_meta_path(trash_file: &Path) -> PathBuf {
-    trash_file.with_extension("meta.json")
 }
 
 /// Move a deleted post to `<repo_root>/.galley/trash/<timestamp>-<slug>-<seq>.<ext>`
@@ -898,49 +820,28 @@ pub fn trash_post(
             }
         })
         .collect();
-    let safe_slug = if safe_slug.is_empty() {
-        "post".to_string()
-    } else {
-        safe_slug
-    };
-    let ext = post_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or("md");
+    let safe_slug = if safe_slug.is_empty() { "post" } else { &safe_slug };
+    let ext = safe_extension(post_path);
 
-    let canon_content = fs::canonicalize(content_dir).unwrap_or_else(|_| content_dir.to_path_buf());
-    let canon_post = fs::canonicalize(post_path).unwrap_or_else(|_| post_path.to_path_buf());
+    let canon_post = canonicalize_or_keep(post_path);
     let original_rel_path = canon_post
-        .strip_prefix(&canon_content)
+        .strip_prefix(canonicalize_or_keep(content_dir))
         .ok()
         .or_else(|| post_path.strip_prefix(content_dir).ok())
         .filter(|p| is_safe_rel_path(p))
-        .map(|p| {
-            p.components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/")
-        });
+        .map(slash_path);
 
-    let mut dest = PathBuf::new();
-    let mut meta_dest = PathBuf::new();
-    for _ in 0..10_000 {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = trash_dir.join(format!("{stamp}-{safe_slug}-{seq}.{ext}"));
-        let candidate_meta = sidecar_meta_path(&candidate);
-        if !candidate.exists() && !candidate_meta.exists() {
-            dest = candidate;
-            meta_dest = candidate_meta;
-            break;
-        }
-    }
-    if dest.as_os_str().is_empty() {
-        bail!(
-            "Could not allocate a unique filename inside {}",
-            trash_dir.display()
-        );
-    }
+    let (dest, meta_dest) = (0..10_000)
+        .map(|_| {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = trash_dir.join(format!("{stamp}-{safe_slug}-{seq}.{ext}"));
+            let candidate_meta = sidecar_meta_path(&candidate);
+            (candidate, candidate_meta)
+        })
+        .find(|(candidate, candidate_meta)| !candidate.exists() && !candidate_meta.exists())
+        .with_context(|| {
+            format!("Could not allocate a unique filename inside {}", trash_dir.display())
+        })?;
 
     if fs::rename(post_path, &dest).is_err() {
         fs::copy(post_path, &dest)
@@ -952,11 +853,7 @@ pub fn trash_post(
     let meta = TrashMeta {
         original_rel_path,
         slug: slug.to_string(),
-        title: if title.trim().is_empty() {
-            slug.to_string()
-        } else {
-            title.to_string()
-        },
+        title: if title.trim().is_empty() { slug } else { title }.to_string(),
         trashed_at,
     };
     if let Ok(json) = serde_json::to_string_pretty(&meta) {
@@ -974,26 +871,16 @@ pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec
     };
 
     let mut items = Vec::new();
-    for entry in fs::read_dir(&trash_dir)
-        .with_context(|| format!("Failed to read {}", trash_dir.display()))?
-    {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !sym_meta.file_type().is_file() {
-            continue;
-        }
+    for (path, file_meta) in trash_files(&trash_dir)? {
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if fname.starts_with('.') || fname.ends_with(".meta.json") {
+        if !is_post_filename(fname) {
             continue;
         }
 
         let primary_meta = sidecar_meta_path(&path);
-        let legacy_meta = legacy_sidecar_meta_path(&path);
+        let legacy_meta = path.with_extension("meta.json");
         let (meta_path, sidecar) = if let Some(m) = read_trash_meta(&primary_meta) {
             (primary_meta, Some(m))
         } else if let Some(m) = read_trash_meta(&legacy_meta) {
@@ -1002,8 +889,7 @@ pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec
             (primary_meta, None)
         };
 
-        let size_bytes = sym_meta.len();
-        let mtime = sym_meta.modified().ok();
+        let mtime = file_meta.modified().ok();
         let (fallback_ts, fallback_slug, sort_ts_ms, sort_seq) =
             parse_trash_filename(fname, mtime);
 
@@ -1017,14 +903,9 @@ pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec
             }
             None => {
                 let probe = read_capped_preview(&path, LEGACY_TITLE_PROBE_BYTES);
-                let parsed = parse_post_str(
-                    fallback_slug.clone(),
-                    path.clone(),
-                    &probe,
-                    mtime,
-                    config,
-                );
-                let title = parsed.title();
+                let title =
+                    parse_post_str(fallback_slug.clone(), path.clone(), probe, mtime, config)
+                        .title();
                 (fallback_slug, title, fallback_ts, None)
             }
         };
@@ -1037,7 +918,7 @@ pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec
             title,
             trashed_at,
             original_rel_path,
-            size_bytes,
+            size_bytes: file_meta.len(),
             sort_ts_ms,
             sort_seq,
             sort_name,
@@ -1045,10 +926,7 @@ pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec
     }
 
     items.sort_by(|a, b| {
-        b.sort_ts_ms
-            .cmp(&a.sort_ts_ms)
-            .then_with(|| b.sort_seq.cmp(&a.sort_seq))
-            .then_with(|| b.sort_name.cmp(&a.sort_name))
+        (b.sort_ts_ms, b.sort_seq, &b.sort_name).cmp(&(a.sort_ts_ms, a.sort_seq, &a.sort_name))
     });
     Ok(items)
 }
@@ -1062,12 +940,10 @@ pub fn load_trashed_preview(repo_root: &Path, item: &TrashedPost) -> String {
 }
 
 fn read_trash_meta(meta_path: &Path) -> Option<TrashMeta> {
-    let sym = fs::symlink_metadata(meta_path).ok()?;
-    if !sym.file_type().is_file() {
+    if !fs::symlink_metadata(meta_path).ok()?.is_file() {
         return None;
     }
-    let raw = fs::read_to_string(meta_path).ok()?;
-    serde_json::from_str::<TrashMeta>(&raw).ok()
+    serde_json::from_str(&fs::read_to_string(meta_path).ok()?).ok()
 }
 
 /// Restore a trashed post back to `content_dir` without ever overwriting an existing file
@@ -1083,39 +959,25 @@ pub fn restore_trashed_post(
     let canon_content = fs::canonicalize(content_dir)
         .with_context(|| format!("Failed to resolve content dir {}", content_dir.display()))?;
 
-    let fallback_rel = {
-        let ext = trash_file
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-            .unwrap_or("md");
-        let safe = slugify(&item.slug);
-        let stem = if safe.is_empty() { "restored" } else { &safe };
-        PathBuf::from(format!("{stem}.{ext}"))
-    };
-
-    let primary_rel = match &item.original_rel_path {
-        Some(rel) if is_safe_rel_path(rel) => rel.clone(),
-        _ => fallback_rel.clone(),
+    let fallback_rel =
+        PathBuf::from(format!("{}.{}", slugify(&item.slug), safe_extension(&trash_file)));
+    let primary_rel = item
+        .original_rel_path
+        .as_ref()
+        .filter(|rel| is_safe_rel_path(rel))
+        .unwrap_or(&fallback_rel);
+    let restore_to = |rel: &Path| {
+        try_restore_into_rel(repo_root, content_dir, &canon_content, &trash_file, item, rel)
     };
 
     // Try the original relative path first; if a tampered/blocked directory structure prevents
     // restoring there, fall back cleanly to the content root using the slug filename.
-    match try_restore_into_rel(repo_root, content_dir, &canon_content, &trash_file, item, &primary_rel) {
-        Ok(path) => Ok(path),
-        Err(primary_err) if primary_rel != fallback_rel => {
-            try_restore_into_rel(
-                repo_root,
-                content_dir,
-                &canon_content,
-                &trash_file,
-                item,
-                &fallback_rel,
-            )
-            .map_err(|_| primary_err)
+    restore_to(primary_rel).or_else(|primary_err| {
+        if *primary_rel == fallback_rel {
+            return Err(primary_err);
         }
-        Err(err) => Err(err),
-    }
+        restore_to(&fallback_rel).map_err(|_| primary_err)
+    })
 }
 
 fn try_restore_into_rel(
@@ -1134,67 +996,51 @@ fn try_restore_into_rel(
         let candidate = content_dir.join(&rel_candidate);
 
         // Prefer atomic hard-link + unlink so we never overwrite an existing file.
-        match fs::hard_link(trash_file, &candidate) {
-            Ok(()) => {
-                if let Err(rm_err) = fs::remove_file(trash_file) {
-                    let _ = fs::remove_file(&candidate);
-                    return Err(rm_err).with_context(|| {
-                        format!(
-                            "Restore aborted because {} could not be removed from trash",
-                            trash_file.display()
-                        )
-                    });
-                }
-                remove_trash_sidecar_if_valid(repo_root, &item.meta_path);
-                return Ok(candidate);
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(_) => {
-                // Cross-device fallback: open source BEFORE creating destination so an unreadable
-                // source never leaves an empty 0-byte file in content_dir.
-                let mut src = File::open(trash_file).with_context(|| {
-                    format!("Failed to open trashed file {}", trash_file.display())
-                })?;
-                match OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate)
-                {
-                    Ok(mut dst) => {
-                        if let Err(copy_err) = std::io::copy(&mut src, &mut dst)
-                            .and_then(|_| dst.sync_all())
-                        {
-                            drop(dst);
-                            let _ = fs::remove_file(&candidate);
-                            return Err(copy_err).with_context(|| {
-                                format!("Failed to write restored file {}", candidate.display())
-                            });
-                        }
-                        drop(dst);
-                        if let Err(rm_err) = fs::remove_file(trash_file) {
-                            let _ = fs::remove_file(&candidate);
-                            return Err(rm_err).with_context(|| {
-                                format!(
-                                    "Restore aborted because {} could not be removed from trash",
-                                    trash_file.display()
-                                )
-                            });
-                        }
-                        remove_trash_sidecar_if_valid(repo_root, &item.meta_path);
-                        return Ok(candidate);
-                    }
-                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                    Err(err) => {
-                        return Err(err).with_context(|| {
-                            format!("Failed to restore post to {}", candidate.display())
-                        });
-                    }
-                }
-            }
+        let created = match fs::hard_link(trash_file, &candidate) {
+            Ok(()) => true,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => false,
+            Err(_) => copy_to_new_file(trash_file, &candidate)?,
+        };
+        if !created {
+            continue;
         }
+        if let Err(rm_err) = fs::remove_file(trash_file) {
+            let _ = fs::remove_file(&candidate);
+            return Err(rm_err).with_context(|| {
+                format!(
+                    "Restore aborted because {} could not be removed from trash",
+                    trash_file.display()
+                )
+            });
+        }
+        remove_trash_sidecar_if_valid(repo_root, &item.meta_path);
+        return Ok(candidate);
     }
 
     bail!("Could not find a free filename to restore '{}'.", item.slug)
+}
+
+/// Cross-device fallback for restoring. Returns `false` if `dest` already exists.
+fn copy_to_new_file(source: &Path, dest: &Path) -> Result<bool> {
+    // Open source BEFORE creating destination so an unreadable source never leaves an empty
+    // 0-byte file in content_dir.
+    let mut src = File::open(source)
+        .with_context(|| format!("Failed to open trashed file {}", source.display()))?;
+    let mut dst = match OpenOptions::new().write(true).create_new(true).open(dest) {
+        Ok(dst) => dst,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("Failed to restore post to {}", dest.display()));
+        }
+    };
+    if let Err(copy_err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+        drop(dst);
+        let _ = fs::remove_file(dest);
+        return Err(copy_err)
+            .with_context(|| format!("Failed to write restored file {}", dest.display()));
+    }
+    Ok(true)
 }
 
 /// Create nested parent directories one component at a time, refusing to traverse any symlink
@@ -1210,24 +1056,15 @@ fn ensure_safe_parent_dir(
             Component::CurDir => continue,
             Component::Normal(seg) => {
                 cur.push(seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if !meta.file_type().is_dir() {
-                            bail!(
-                                "Refusing to restore through symlink or non-directory '{}'.",
-                                cur.display()
-                            );
-                        }
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        fs::create_dir(&cur).with_context(|| {
-                            format!("Failed to create directory {}", cur.display())
-                        })?;
-                    }
-                    Err(err) => {
-                        return Err(err)
-                            .with_context(|| format!("Failed to inspect {}", cur.display()));
-                    }
+                match probe_dir(&cur)? {
+                    Some(true) => {}
+                    Some(false) => bail!(
+                        "Refusing to restore through symlink or non-directory '{}'.",
+                        cur.display()
+                    ),
+                    None => fs::create_dir(&cur).with_context(|| {
+                        format!("Failed to create directory {}", cur.display())
+                    })?,
                 }
             }
             _ => bail!("Refusing unsafe restore path '{}'.", rel_parent.display()),
@@ -1257,25 +1094,9 @@ pub fn empty_trash(repo_root: &Path) -> Result<usize> {
     };
 
     let mut deleted_posts = 0usize;
-    for entry in fs::read_dir(&trash_dir)
-        .with_context(|| format!("Failed to read {}", trash_dir.display()))?
-    {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        // Never follow symlinks or recurse into subdirectories.
-        if !sym_meta.file_type().is_file() {
-            continue;
-        }
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
+    for (path, _) in trash_files(&trash_dir)? {
         fs::remove_file(&path).with_context(|| format!("Failed to delete {}", path.display()))?;
-        if !fname.starts_with('.') && !fname.ends_with(".meta.json") {
+        if is_post_filename(path.file_name().and_then(|n| n.to_str()).unwrap_or_default()) {
             deleted_posts += 1;
         }
     }
@@ -1332,22 +1153,13 @@ fn candidate_restore_rel_path(desired_rel: &Path, attempt: usize) -> PathBuf {
     if stem.eq_ignore_ascii_case("index")
         && let Some(parent) = desired_rel.parent()
         && let Some(dir_name) = parent.file_name().and_then(|n| n.to_str())
-        && !dir_name.is_empty()
     {
-        let new_dir = match parent.parent() {
-            Some(grand) if !grand.as_os_str().is_empty() => {
-                grand.join(format!("{dir_name}{suffix}"))
-            }
-            _ => PathBuf::from(format!("{dir_name}{suffix}")),
-        };
-        return new_dir.join(format!("{stem}.{ext}"));
+        return parent
+            .with_file_name(format!("{dir_name}{suffix}"))
+            .join(format!("{stem}.{ext}"));
     }
 
-    let new_name = format!("{stem}{suffix}.{ext}");
-    match desired_rel.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(new_name),
-        _ => PathBuf::from(new_name),
-    }
+    desired_rel.with_file_name(format!("{stem}{suffix}.{ext}"))
 }
 
 fn read_capped_preview(path: &Path, max_bytes: u64) -> String {
@@ -1376,38 +1188,34 @@ fn parse_trash_filename(fname: &str, mtime: Option<SystemTime>) -> (String, Stri
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(fname);
+    let is_digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
     // Pattern: YYYYMMDD-HHMMSS-mmm-<slug>-<seq>
     let parts: Vec<&str> = stem.splitn(4, '-').collect();
-    if parts.len() == 4
-        && parts[0].len() == 8
-        && parts[0].chars().all(|c| c.is_ascii_digit())
-        && parts[1].len() == 6
-        && parts[1].chars().all(|c| c.is_ascii_digit())
-        && parts[2].len() == 3
-        && parts[2].chars().all(|c| c.is_ascii_digit())
+    if let [date, time, millis, rest] = parts[..]
+        && is_digits(date, 8)
+        && is_digits(time, 6)
+        && is_digits(millis, 3)
     {
         let ts = format!(
             "{}-{}-{} {}:{}",
-            &parts[0][0..4],
-            &parts[0][4..6],
-            &parts[0][6..8],
-            &parts[1][0..2],
-            &parts[1][2..4]
+            &date[..4],
+            &date[4..6],
+            &date[6..],
+            &time[..2],
+            &time[2..4]
         );
         let parsed_ts_ms = chrono::NaiveDateTime::parse_from_str(
-            &format!("{}-{}-{}", parts[0], parts[1], parts[2]),
+            &format!("{date}-{time}-{millis}"),
             "%Y%m%d-%H%M%S-%3f",
         )
         .map(|dt| dt.and_utc().timestamp_millis())
         .unwrap_or(mtime_ms);
-        let (slug_part, seq_num) = match parts[3].rsplit_once('-') {
-            Some((prefix, seq)) if !prefix.is_empty() => match seq.parse::<u64>() {
-                Ok(n) => (prefix, n),
-                Err(_) => (parts[3], 0),
-            },
-            _ => (parts[3], 0),
-        };
-        return (ts, slug_part.to_string(), parsed_ts_ms, seq_num);
+        let (slug, seq) = rest
+            .rsplit_once('-')
+            .filter(|(slug, _)| !slug.is_empty())
+            .and_then(|(slug, seq)| Some((slug, seq.parse().ok()?)))
+            .unwrap_or((rest, 0));
+        return (ts, slug.to_string(), parsed_ts_ms, seq);
     }
 
     let ts = mtime
@@ -1421,25 +1229,20 @@ fn parse_trash_filename(fname: &str, mtime: Option<SystemTime>) -> (String, Stri
 
 pub fn render_template(config: &GalleyConfig, title: &str, slug: &str, date: &str) -> String {
     // Replace single-pass so a title containing `{slug}` or `{date}` isn't re-expanded.
-    let template = &config.template.body;
-    let mut out = String::with_capacity(template.len() + title.len());
-    let mut rest = template.as_str();
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("{title}") {
-            out.push_str(title);
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("{slug}") {
-            out.push_str(slug);
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("{date}") {
-            out.push_str(date);
-            rest = after;
-        } else if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            rest = &rest[ch.len_utf8()..];
-        }
+    let placeholders = [("{title}", title), ("{slug}", slug), ("{date}", date)];
+    let mut rest = config.template.body.as_str();
+    let mut out = String::with_capacity(rest.len() + title.len());
+    while let Some(brace) = rest.find('{') {
+        out.push_str(&rest[..brace]);
+        rest = &rest[brace..];
+        let (token, value) = placeholders
+            .into_iter()
+            .find(|(token, _)| rest.starts_with(token))
+            .unwrap_or(("{", "{"));
+        out.push_str(value);
+        rest = &rest[token.len()..];
     }
-    out
+    out + rest
 }
 
 pub fn empty_field_value(kind: FieldKind) -> FieldValue {
@@ -1451,24 +1254,12 @@ pub fn empty_field_value(kind: FieldKind) -> FieldValue {
 }
 
 pub fn default_field_value(spec: &FieldSpec) -> FieldValue {
+    let default = spec.default.as_deref().unwrap_or_default();
     match spec.kind {
-        FieldKind::Date => {
-            if spec.default.as_deref() == Some("today") {
-                FieldValue::Text(today_iso())
-            } else {
-                FieldValue::Text(spec.default.clone().unwrap_or_default())
-            }
-        }
-        FieldKind::List => {
-            let items = spec
-                .default
-                .as_deref()
-                .map(parse_csv_list)
-                .unwrap_or_default();
-            FieldValue::List(items)
-        }
-        FieldKind::Bool => FieldValue::Bool(spec.default.as_deref() == Some("true")),
-        FieldKind::String => FieldValue::Text(spec.default.clone().unwrap_or_default()),
+        FieldKind::Date if default == "today" => FieldValue::Text(today_iso()),
+        FieldKind::Date | FieldKind::String => FieldValue::Text(default.to_string()),
+        FieldKind::List => FieldValue::List(parse_csv_list(default)),
+        FieldKind::Bool => FieldValue::Bool(default == "true"),
     }
 }
 
@@ -1477,33 +1268,21 @@ pub fn today_iso() -> String {
 }
 
 pub fn slugify(input: &str) -> String {
-    let mut slug = String::new();
-    let mut prev_hyphen = false;
-
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_hyphen = false;
-        } else if !prev_hyphen && !slug.is_empty() {
-            slug.push('-');
-            prev_hyphen = true;
-        }
-    }
-
-    let trimmed = slug.trim_end_matches('-').to_string();
-    if trimmed.is_empty() {
+    let lower = input.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.is_empty() {
         format!("post-{}", today_iso())
     } else {
-        trimmed
+        words.join("-")
     }
 }
 
 pub fn unique_slug(content_dir: &Path, desired: &str, extension: &str) -> Result<String> {
     let ext = extension.trim_start_matches('.');
     let base = slugify(desired);
-    if base.is_empty() {
-        bail!("Slug cannot be empty");
-    }
 
     let is_taken = |name: &str| {
         content_dir.join(format!("{name}.{ext}")).exists()
@@ -1511,34 +1290,32 @@ pub fn unique_slug(content_dir: &Path, desired: &str, extension: &str) -> Result
             || content_dir.join(name).join(format!("_index.{ext}")).exists()
     };
 
-    if !is_taken(&base) {
-        return Ok(base);
-    }
-
-    for n in 2..=999 {
-        let candidate = format!("{base}-{n}");
-        if !is_taken(&candidate) {
-            return Ok(candidate);
-        }
-    }
-
-    bail!("Could not find an unused slug for '{base}'")
+    std::iter::once(base.clone())
+        .chain((2..=999).map(|n| format!("{base}-{n}")))
+        .find(|candidate| !is_taken(candidate))
+        .with_context(|| format!("Could not find an unused slug for '{base}'"))
 }
 
 /// Collect tags across all posts, sorted by frequency descending then name ascending.
 pub fn collect_all_tags(posts: &[Post]) -> Vec<(String, usize)> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for post in posts {
-        for tag in post.tags() {
-            let normalized = tag.trim().to_string();
-            if !normalized.is_empty() {
-                *counts.entry(normalized).or_insert(0) += 1;
-            }
+    for tag in posts.iter().flat_map(Post::tags) {
+        let normalized = tag.trim();
+        if !normalized.is_empty() {
+            *counts.entry(normalized.to_string()).or_insert(0) += 1;
         }
     }
     let mut list: Vec<(String, usize)> = counts.into_iter().collect();
     list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     list
+}
+
+fn unix_newlines(s: &str) -> Cow<'_, str> {
+    if s.contains("\r\n") {
+        s.replace("\r\n", "\n").into()
+    } else {
+        s.into()
+    }
 }
 
 fn split_frontmatter(normalized: &str) -> (Option<FrontmatterFormat>, Option<String>, String) {
@@ -1550,169 +1327,143 @@ fn split_frontmatter(normalized: &str) -> (Option<FrontmatterFormat>, Option<Str
         return (None, None, normalized.to_string());
     };
 
-    let lines: Vec<&str> = normalized.lines().collect();
+    let after_open = &normalized[delim.len() + 1..];
+    let mut offset = 0;
     // Closing delimiter MUST start at column 0 (`trim_end()` only), never indented inside a block scalar!
-    let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim_end() == delim) else {
+    let closing = after_open.split_inclusive('\n').find_map(|line| {
+        let start = offset;
+        offset += line.len();
+        (line.trim_end() == delim).then_some((start, offset))
+    });
+    let Some((fm_end, body_start)) = closing else {
         return (None, None, normalized.to_string());
     };
-    let closing_line = end_idx + 1;
-    let fm = lines[1..closing_line].join("\n");
-    let body = lines[closing_line + 1..]
-        .join("\n")
-        .trim_start_matches('\n')
-        .to_string();
-    (Some(format), Some(fm), body)
+
+    // A `\r\r\n` in the file is still `\r\n` after the caller's pass, hence the second one here.
+    let fm = unix_newlines(&after_open[..fm_end]);
+    let body = unix_newlines(&after_open[body_start..]);
+    let without_final_newline = |s: &str| s.strip_suffix('\n').unwrap_or(s).to_string();
+    (
+        Some(format),
+        Some(without_final_newline(&fm)),
+        without_final_newline(&body).trim_start_matches('\n').to_string(),
+    )
 }
 
-fn parse_toml_fields(
-    fm: &str,
-    specs: &[FieldSpec],
-    present_keys: &mut HashSet<String>,
-) -> HashMap<String, FieldValue> {
-    let mut out = HashMap::new();
+/// Values of the schema fields that are present in the frontmatter, keyed by field name.
+type ParsedFields<'a> = HashMap<&'a str, FieldValue>;
+
+fn parse_toml_fields<'a>(fm: &str, specs: &'a [FieldSpec]) -> ParsedFields<'a> {
     let Ok(doc) = fm.parse::<DocumentMut>() else {
-        return out;
+        return HashMap::new();
     };
 
-    for spec in specs {
-        let Some(item) = doc.get(spec.name.as_str()) else {
-            continue;
-        };
-        present_keys.insert(spec.name.clone());
-        let val = match (spec.kind, item.as_value()) {
-            (FieldKind::Bool, Some(TomlValue::Boolean(b))) => FieldValue::Bool(*b.value()),
-            (FieldKind::List, Some(TomlValue::Array(arr))) => {
-                let items = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-                FieldValue::List(items)
-            }
-            (FieldKind::List, Some(TomlValue::String(s))) => {
-                FieldValue::List(parse_csv_list(s.value()))
-            }
-            (FieldKind::Date, Some(TomlValue::Datetime(dt))) => {
-                FieldValue::Text(dt.value().to_string())
-            }
-            (_, Some(TomlValue::String(s))) => FieldValue::Text(s.value().to_string()),
-            (_, Some(other)) => FieldValue::Text(other.to_string().trim().to_string()),
-            _ => empty_field_value(spec.kind),
-        };
-        out.insert(spec.name.clone(), val);
-    }
-
-    out
+    specs
+        .iter()
+        .filter_map(|spec| {
+            let item = doc.get(&spec.name)?;
+            let val = match (spec.kind, item.as_value()) {
+                (FieldKind::Bool, Some(TomlValue::Boolean(b))) => FieldValue::Bool(*b.value()),
+                (FieldKind::List, Some(TomlValue::Array(arr))) => FieldValue::List(
+                    arr.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+                ),
+                (FieldKind::List, Some(TomlValue::String(s))) => {
+                    FieldValue::List(parse_csv_list(s.value()))
+                }
+                (FieldKind::Date, Some(TomlValue::Datetime(dt))) => {
+                    FieldValue::Text(dt.value().to_string())
+                }
+                (_, Some(TomlValue::String(s))) => FieldValue::Text(s.value().to_string()),
+                (_, Some(other)) => FieldValue::Text(other.to_string().trim().to_string()),
+                _ => empty_field_value(spec.kind),
+            };
+            Some((spec.name.as_str(), val))
+        })
+        .collect()
 }
 
-fn parse_yaml_fields(
-    fm: &str,
-    specs: &[FieldSpec],
-    present_keys: &mut HashSet<String>,
-) -> HashMap<String, FieldValue> {
-    let mut out = HashMap::new();
-
-    if let Ok(serde_yaml_ng::Value::Mapping(map)) =
-        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(fm)
-    {
-        for spec in specs {
-            let key = serde_yaml_ng::Value::String(spec.name.clone());
-            let Some(raw_val) = map.get(&key) else {
-                continue;
-            };
-            present_keys.insert(spec.name.clone());
-            let val = yaml_value_to_field(raw_val, spec.kind);
-            out.insert(spec.name.clone(), val);
-        }
-        return out;
+fn parse_yaml_fields<'a>(fm: &str, specs: &'a [FieldSpec]) -> ParsedFields<'a> {
+    if let Ok(YamlValue::Mapping(map)) = serde_yaml_ng::from_str(fm) {
+        return specs
+            .iter()
+            .filter_map(|spec| {
+                let raw_val = map.get(spec.name.as_str())?;
+                Some((spec.name.as_str(), yaml_value_to_field(raw_val, spec.kind)))
+            })
+            .collect();
     }
 
     // Fallback path for non-strict hand-rolled YAML (e.g., unquoted colons like `title: Foo: Bar`)
-    let mut fallback_map: HashMap<String, String> = HashMap::new();
-    let mut current_list_key: Option<String> = None;
+    let mut raw_values: HashMap<&str, String> = HashMap::new();
+    let mut current_list_key = None;
     for raw_line in fm.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if trimmed.starts_with("- ")
-            && let Some(key) = &current_list_key
+        if let Some(item) = trimmed.strip_prefix("- ")
+            && let Some(key) = current_list_key
         {
-            let item = unquote(strip_yaml_inline_comment(trimmed[2..].trim()).trim());
-            fallback_map
-                .entry(key.clone())
-                .and_modify(|e| {
-                    if !e.is_empty() {
-                        e.push_str(", ");
-                    }
-                    e.push_str(&item);
-                })
-                .or_insert(item);
+            let items = raw_values.entry(key).or_default();
+            if !items.is_empty() {
+                items.push_str(", ");
+            }
+            items.push_str(&unquote(strip_yaml_inline_comment(item.trim()).trim()));
             continue;
         }
-        if !raw_line.starts_with(' ')
-            && !raw_line.starts_with('\t')
+        if !raw_line.starts_with([' ', '\t'])
             && let Some((k, v)) = raw_line.split_once(':')
         {
-            let key = k.trim().trim_matches(['"', '\'']).to_string();
+            let key = clean_yaml_key(k);
             let val = strip_yaml_inline_comment(v).trim();
             if val.is_empty() {
-                current_list_key = Some(key.clone());
-                fallback_map.entry(key).or_default();
+                current_list_key = Some(key);
+                raw_values.entry(key).or_default();
             } else {
                 current_list_key = None;
-                fallback_map.insert(key, val.to_string());
+                raw_values.insert(key, val.to_string());
             }
         }
     }
 
-    for spec in specs {
-        if let Some(raw_val) = fallback_map.get(&spec.name) {
-            present_keys.insert(spec.name.clone());
+    specs
+        .iter()
+        .filter_map(|spec| {
+            let raw_val = raw_values.get(spec.name.as_str())?;
             let val = match spec.kind {
                 FieldKind::String | FieldKind::Date => FieldValue::Text(unquote(raw_val)),
                 FieldKind::Bool => FieldValue::Bool(raw_val.eq_ignore_ascii_case("true")),
                 FieldKind::List => FieldValue::List(parse_list_value(raw_val)),
             };
-            out.insert(spec.name.clone(), val);
-        }
-    }
-
-    out
+            Some((spec.name.as_str(), val))
+        })
+        .collect()
 }
 
-fn yaml_value_to_field(val: &serde_yaml_ng::Value, kind: FieldKind) -> FieldValue {
-    match kind {
-        FieldKind::Bool => match val {
-            serde_yaml_ng::Value::Bool(b) => FieldValue::Bool(*b),
-            serde_yaml_ng::Value::String(s) => FieldValue::Bool(s.eq_ignore_ascii_case("true")),
-            _ => FieldValue::Bool(false),
-        },
-        FieldKind::List => match val {
-            serde_yaml_ng::Value::Sequence(seq) => FieldValue::List(
-                seq.iter()
-                    .filter_map(|v| match v {
-                        serde_yaml_ng::Value::String(s) => Some(s.clone()),
-                        serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
-                        serde_yaml_ng::Value::Bool(b) => Some(b.to_string()),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            serde_yaml_ng::Value::String(s) => FieldValue::List(parse_csv_list(s)),
-            _ => FieldValue::List(Vec::new()),
-        },
-        FieldKind::String | FieldKind::Date => match val {
-            serde_yaml_ng::Value::String(s) => FieldValue::Text(s.trim().to_string()),
-            serde_yaml_ng::Value::Number(n) => FieldValue::Text(n.to_string()),
-            serde_yaml_ng::Value::Bool(b) => FieldValue::Text(b.to_string()),
-            serde_yaml_ng::Value::Null => FieldValue::Text(String::new()),
-            other => FieldValue::Text(
-                serde_yaml_ng::to_string(other)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string(),
-            ),
-        },
+fn yaml_value_to_field(val: &YamlValue, kind: FieldKind) -> FieldValue {
+    match (kind, val) {
+        (FieldKind::Bool, YamlValue::Bool(b)) => FieldValue::Bool(*b),
+        (FieldKind::Bool, YamlValue::String(s)) => FieldValue::Bool(s.eq_ignore_ascii_case("true")),
+        (FieldKind::List, YamlValue::Sequence(seq)) => {
+            FieldValue::List(seq.iter().filter_map(yaml_scalar_to_string).collect())
+        }
+        (FieldKind::List, YamlValue::String(s)) => FieldValue::List(parse_csv_list(s)),
+        (FieldKind::Bool | FieldKind::List, _) | (_, YamlValue::Null) => empty_field_value(kind),
+        (FieldKind::String | FieldKind::Date, _) => {
+            let text = yaml_scalar_to_string(val)
+                .or_else(|| serde_yaml_ng::to_string(val).ok())
+                .unwrap_or_default();
+            FieldValue::Text(text.trim().to_string())
+        }
+    }
+}
+
+fn yaml_scalar_to_string(val: &YamlValue) -> Option<String> {
+    match val {
+        YamlValue::String(s) => Some(s.clone()),
+        YamlValue::Number(n) => Some(n.to_string()),
+        YamlValue::Bool(b) => Some(b.to_string()),
+        _ => None,
     }
 }
 
@@ -1733,13 +1484,11 @@ fn parse_list_value(raw: &str) -> Vec<String> {
 }
 
 fn unquote(s: &str) -> String {
-    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| s.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(s)
+        .to_string()
 }
 
 #[cfg(test)]
