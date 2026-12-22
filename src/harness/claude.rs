@@ -1,707 +1,183 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
-
-use anyhow::{Context, Result};
 use serde_json::Value;
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::process::Command;
 
-use crate::config::{ResolvedProvider, is_command_on_path};
-use crate::harness::{
-    HarnessCommand, HarnessEvent, HarnessStatus, MAX_HARNESS_STDERR_LINE, MAX_HARNESS_STDOUT_LINE,
-    build_contextual_prompt, read_capped_line,
-};
-use crate::preview::{process_group_alive, signal_process_group};
+use super::EventSender;
+use super::cli::CliTurn;
+use crate::config::ResolvedProvider;
 
-enum TurnMsg {
-    Line(u64, String),
-    Eof(u64),
-    Err(u64, String),
-}
-
-struct RunningTurn {
-    turn_id: u64,
-    child: Child,
-    pgid: Option<u32>,
+/// Per-turn parser state for `claude -p --output-format stream-json`.
+#[derive(Default)]
+pub struct ClaudeTurn {
     streamed_text: bool,
-    seen_tools: HashSet<String>,
-    saw_result: bool,
-    /// Set once the leader process has exited; lets buffered stdout drain until EOF before timing out.
-    exited_at: Option<(Instant, Option<i32>)>,
 }
 
-impl RunningTurn {
-    async fn kill_async(&mut self) {
-        let _ = self.child.try_wait();
-        if let Some(pgid) = self.pgid.take() {
-            signal_process_group(pgid, false);
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            if process_group_alive(pgid) {
-                signal_process_group(pgid, true);
-            }
-        }
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
-    }
+impl CliTurn for ClaudeTurn {
+    const LABEL: &str = "Claude";
+    const PRODUCT: &str = "Claude Code";
+    const SPAWN_ERROR_DASH: char = '—';
+    const SIGN_IN_STEP: &str = "Run `claude` in your terminal to sign in";
+    const AUTH_ERROR_MARKERS: &[&str] = &[
+        "not logged in",
+        "authentication",
+        "unauthorized",
+        "invalid api key",
+        "please run /login",
+        "oauth",
+    ];
 
-    fn kill_sync(&mut self) {
-        let _ = self.child.try_wait();
-        if let Some(pgid) = self.pgid.take() {
-            signal_process_group(pgid, false);
-            std::thread::sleep(Duration::from_millis(80));
-            if process_group_alive(pgid) {
-                signal_process_group(pgid, true);
-            }
-        }
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
-    }
-}
-
-impl Drop for RunningTurn {
-    fn drop(&mut self) {
-        self.kill_sync();
-    }
-}
-
-pub async fn run_claude_actor(
-    cwd: PathBuf,
-    mut provider: ResolvedProvider,
-    mut cmd_rx: mpsc::UnboundedReceiver<HarnessCommand>,
-    event_tx: mpsc::UnboundedSender<HarnessEvent>,
-) {
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<TurnMsg>();
-    let (err_tx, mut err_rx) = mpsc::unbounded_channel::<(u64, String)>();
-
-    let mut session_id: Option<String> = None;
-    let mut active_slug: Option<String> = None;
-    let mut running: Option<RunningTurn> = None;
-    let mut next_turn_id: u64 = 1;
-    let mut stderr_tail: Vec<String> = Vec::new();
-    let mut watchdog = tokio::time::interval(Duration::from_millis(250));
-
-    loop {
-        tokio::select! {
-            _ = watchdog.tick() => {
-                let mut timed_out_code: Option<Option<i32>> = None;
-                if let Some(turn) = running.as_mut() {
-                    if turn.exited_at.is_none()
-                        && let Ok(Some(status)) = turn.child.try_wait()
-                    {
-                        turn.exited_at = Some((Instant::now(), status.code()));
-                    }
-                    if let Some((at, code)) = turn.exited_at
-                        && at.elapsed() >= Duration::from_millis(1500)
-                    {
-                        timed_out_code = Some(code);
-                    }
-                }
-                if let Some(code) = timed_out_code {
-                    // Drain any buffered stdout/stderr lines before tearing down a stuck grandchild.
-                    let active_tid = running.as_ref().map(|t| t.turn_id);
-                    if let Some(tid) = active_tid {
-                        drain_stderr_for_turn(&mut err_rx, tid, &mut stderr_tail);
-                    }
-                    while let Ok(msg) = out_rx.try_recv() {
-                        match msg {
-                            TurnMsg::Line(tid, line) => {
-                                let Some(turn) = running.as_mut() else {
-                                    break;
-                                };
-                                if turn.turn_id != tid {
-                                    continue;
-                                }
-                                if handle_claude_line(
-                                    &line,
-                                    turn,
-                                    &mut session_id,
-                                    &provider,
-                                    &event_tx,
-                                ) {
-                                    let mut done = running.take().expect("turn present");
-                                    done.kill_async().await;
-                                    break;
-                                }
-                            }
-                            TurnMsg::Eof(tid) if running.as_ref().is_some_and(|t| t.turn_id == tid) => {
-                                let mut done = running.take().expect("turn present");
-                                let saw_result = done.saw_result;
-                                done.kill_async().await;
-                                if !saw_result {
-                                    finish_turn_from_exit(code, &stderr_tail, &provider, &event_tx);
-                                }
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(mut finished) = running.take() {
-                        let saw_result = finished.saw_result;
-                        finished.kill_async().await;
-                        if !saw_result {
-                            finish_turn_from_exit(code, &stderr_tail, &provider, &event_tx);
-                        }
-                    }
-                }
-            }
-
-            Some((tid, err_line)) = err_rx.recv() => {
-                if running.as_ref().is_some_and(|t| t.turn_id == tid) {
-                    push_stderr_line(&mut stderr_tail, err_line);
-                }
-            }
-
-            maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else {
-                    if let Some(mut turn) = running.take() {
-                        turn.kill_async().await;
-                    }
-                    break;
-                };
-
-                match cmd {
-                    HarnessCommand::Shutdown => {
-                        if let Some(mut turn) = running.take() {
-                            turn.kill_async().await;
-                        }
-                        break;
-                    }
-                    HarnessCommand::Connect => {
-                        if let Some(mut turn) = running.take() {
-                            turn.kill_async().await;
-                        }
-                        if is_command_on_path(&provider.command) {
-                            let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                                agent_name: provider.display_name.clone(),
-                            }));
-                        } else {
-                            let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Error(
-                                format!(
-                                    "Claude CLI '{}' not found on PATH. Install Claude Code or switch providers with Ctrl+P.",
-                                    provider.command
-                                ),
-                            )));
-                        }
-                    }
-                    HarnessCommand::ResetSession => {
-                        if let Some(mut turn) = running.take() {
-                            turn.kill_async().await;
-                            let _ = event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
-                        }
-                        session_id = None;
-                        active_slug = None;
-                        let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                            agent_name: provider.display_name.clone(),
-                        }));
-                    }
-                    HarnessCommand::Cancel => {
-                        if let Some(mut turn) = running.take() {
-                            turn.kill_async().await;
-                            let _ = event_tx.send(HarnessEvent::TurnComplete {
-                                stop_reason: Some("cancelled".to_string()),
-                            });
-                            let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                                agent_name: provider.display_name.clone(),
-                            }));
-                        }
-                    }
-                    HarnessCommand::RespondPermission { .. } => {}
-                    HarnessCommand::SetAutoApprove(enabled) => {
-                        provider.auto_approve = enabled;
-                    }
-                    HarnessCommand::SendPrompt { text, context } => {
-                        if running.is_some() {
-                            let _ = event_tx.send(HarnessEvent::Error(
-                                "A Claude turn is already running. Wait for completion or press Ctrl+X to stop."
-                                    .to_string(),
-                            ));
-                            continue;
-                        }
-
-                        if active_slug.as_deref() != Some(context.slug.as_str()) {
-                            session_id = None;
-                            active_slug = Some(context.slug.clone());
-                        }
-
-                        let prompt_body = if session_id.is_none() {
-                            build_contextual_prompt(&text, &context)
-                        } else {
-                            text
-                        };
-
-                        stderr_tail.clear();
-                        let turn_id = next_turn_id;
-                        next_turn_id += 1;
-
-                        let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Thinking));
-                        match spawn_claude_turn(
-                            &cwd,
-                            &provider,
-                            session_id.as_deref(),
-                            &prompt_body,
-                            turn_id,
-                            out_tx.clone(),
-                            err_tx.clone(),
-                        )
-                        .await
-                        {
-                            Ok(turn) => {
-                                running = Some(turn);
-                            }
-                            Err(err) => {
-                                let _ = event_tx.send(HarnessEvent::Error(err.to_string()));
-                                let _ = event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
-                                let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Error(
-                                    err.to_string(),
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-
-            Some(msg) = out_rx.recv() => {
-                match msg {
-                    TurnMsg::Line(tid, line) => {
-                        let Some(turn) = running.as_mut() else {
-                            continue;
-                        };
-                        if turn.turn_id != tid {
-                            continue;
-                        }
-                        if handle_claude_line(
-                            &line,
-                            turn,
-                            &mut session_id,
-                            &provider,
-                            &event_tx,
-                        ) {
-                            let mut done = running.take().expect("turn present");
-                            // Wait briefly for graceful exit, then clean up process group
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(300),
-                                done.child.wait(),
-                            )
-                            .await;
-                            done.kill_async().await;
-                        }
-                    }
-                    TurnMsg::Eof(tid) => {
-                        if running.as_ref().is_some_and(|t| t.turn_id == tid) {
-                            let mut turn = running.take().expect("turn present");
-                            let code = match turn.exited_at {
-                                Some((_, c)) => c,
-                                None => tokio::time::timeout(
-                                    Duration::from_millis(300),
-                                    turn.child.wait(),
-                                )
-                                .await
-                                .ok()
-                                .and_then(|r| r.ok())
-                                .and_then(|s| s.code()),
-                            };
-                            drain_stderr_for_turn(&mut err_rx, tid, &mut stderr_tail);
-                            let saw_result = turn.saw_result;
-                            turn.kill_async().await;
-                            if !saw_result {
-                                finish_turn_from_exit(code, &stderr_tail, &provider, &event_tx);
-                            }
-                        }
-                    }
-                    TurnMsg::Err(tid, err) => {
-                        if running.as_ref().is_some_and(|t| t.turn_id == tid) {
-                            let mut turn = running.take().expect("turn present");
-                            turn.kill_async().await;
-                            let _ = event_tx.send(HarnessEvent::Error(format!(
-                                "Claude stdout read error: {err}"
-                            )));
-                            let _ = event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
-                            let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                                agent_name: provider.display_name.clone(),
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn spawn_claude_turn(
-    cwd: &Path,
-    provider: &ResolvedProvider,
-    resume_session_id: Option<&str>,
-    prompt: &str,
-    turn_id: u64,
-    out_tx: mpsc::UnboundedSender<TurnMsg>,
-    err_tx: mpsc::UnboundedSender<(u64, String)>,
-) -> Result<RunningTurn> {
-    let mut cmd = Command::new(&provider.command);
-    cmd.args(&provider.args)
-        .arg("-p")
-        .args(["--output-format", "stream-json"])
-        .arg("--verbose")
-        .arg("--include-partial-messages")
-        .args([
-            "--permission-mode",
-            if provider.auto_approve {
+    fn add_args(cmd: &mut Command, provider: &ResolvedProvider, session_id: Option<&str>) {
+        cmd.args(["-p", "--output-format", "stream-json", "--verbose"])
+            .args(["--include-partial-messages", "--permission-mode"])
+            .arg(if provider.auto_approve {
                 "bypassPermissions"
             } else {
                 "acceptEdits"
-            },
-        ]);
-
-    if let Some(model) = &provider.model {
-        cmd.args(["--model", model]);
-    }
-    if let Some(sid) = resume_session_id {
-        cmd.args(["--resume", sid]);
-    }
-
-    cmd.current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let mut child = cmd.spawn().with_context(|| {
-        format!(
-            "Failed to spawn Claude CLI '{}' — is Claude Code installed and on PATH?",
-            provider.command
-        )
-    })?;
-
-    let pgid = child.id();
-    let mut stdin_opt = child.stdin.take();
-    let stdout_opt = child.stdout.take();
-    let stderr_opt = child.stderr.take();
-
-    // Wrap the child before writing stdin so any early failure kills the full process group.
-    let mut turn = RunningTurn {
-        turn_id,
-        child,
-        pgid,
-        streamed_text: false,
-        seen_tools: HashSet::new(),
-        saw_result: false,
-        exited_at: None,
-    };
-
-    if let Some(mut stdin) = stdin_opt.take() {
-        if let Err(err) = stdin.write_all(prompt.as_bytes()).await {
-            turn.kill_async().await;
-            return Err(err).context("Failed to write prompt to Claude stdin");
+            });
+        if let Some(model) = &provider.model {
+            cmd.args(["--model", model]);
         }
-        stdin.shutdown().await.ok();
+        if let Some(session_id) = session_id {
+            cmd.args(["--resume", session_id]);
+        }
     }
 
-    let Some(stdout) = stdout_opt else {
-        turn.kill_async().await;
-        anyhow::bail!("Claude child missing stdout");
-    };
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::with_capacity(4096);
-        loop {
-            buf.clear();
-            match read_capped_line(&mut reader, &mut buf, MAX_HARNESS_STDOUT_LINE).await {
-                Ok(0) => {
-                    let _ = out_tx.send(TurnMsg::Eof(turn_id));
-                    break;
-                }
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf).into_owned();
-                    if out_tx.send(TurnMsg::Line(turn_id, line)).is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let _ = out_tx.send(TurnMsg::Err(turn_id, err.to_string()));
-                    break;
-                }
-            }
+    fn handle_event(
+        &mut self,
+        msg: &Value,
+        session_id: &mut Option<String>,
+        events: &EventSender,
+    ) -> bool {
+        // Every event repeats the session ID, so only store it when it changes.
+        if let Some(id) = msg["session_id"].as_str()
+            && !id.is_empty()
+            && session_id.as_deref() != Some(id)
+        {
+            *session_id = Some(id.to_string());
         }
-    });
 
-    if let Some(stderr) = stderr_opt {
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut buf = Vec::with_capacity(512);
-            loop {
-                buf.clear();
-                match read_capped_line(&mut reader, &mut buf, MAX_HARNESS_STDERR_LINE).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf)
-                            .trim_end_matches(['\r', '\n'])
-                            .to_string();
-                        let _ = err_tx.send((turn_id, line));
+        match msg["type"].as_str() {
+            Some("stream_event") => self.handle_stream_event(&msg["event"], events),
+            Some("assistant") => {
+                for block in content_blocks(msg) {
+                    match block["type"].as_str() {
+                        Some("text") if !self.streamed_text => {
+                            if let Some(text) = block["text"].as_str() {
+                                self.streamed_text = true;
+                                events.assistant_chunk(text);
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = block["name"].as_str().unwrap_or("tool");
+                            let title = summarize_claude_tool(name, &block["input"]);
+                            let id = block["id"].as_str().unwrap_or("tool");
+                            events.tool_call(id, Some(title), "running");
+                        }
+                        _ => {}
                     }
                 }
             }
-        });
+            Some("user") => {
+                for block in content_blocks(msg) {
+                    if block["type"] == "tool_result"
+                        && let Some(id) = block["tool_use_id"].as_str()
+                    {
+                        let failed = block["is_error"].as_bool().unwrap_or(false);
+                        events.tool_call(id, None, if failed { "failed" } else { "completed" });
+                    }
+                }
+            }
+            Some("result") => {
+                self.handle_result(msg, events);
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
-
-    Ok(turn)
 }
 
-/// Parse one NDJSON event line from `claude -p --output-format stream-json`.
-/// Returns `true` when the terminal `result` event has been handled.
-fn handle_claude_line(
-    line: &str,
-    turn: &mut RunningTurn,
-    session_id: &mut Option<String>,
-    provider: &ResolvedProvider,
-    event_tx: &mpsc::UnboundedSender<HarnessEvent>,
-) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
+impl ClaudeTurn {
+    fn handle_stream_event(&mut self, event: &Value, events: &EventSender) {
+        match event["type"].as_str() {
+            Some("content_block_delta") => {
+                let delta = &event["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        if let Some(text) = delta["text"].as_str() {
+                            self.streamed_text = true;
+                            events.assistant_chunk(text);
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(thinking) = delta["thinking"].as_str() {
+                            events.thought_chunk(thinking);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_start") if event["content_block"]["type"] == "tool_use" => {
+                let block = &event["content_block"];
+                let name = block["name"].as_str().unwrap_or("tool").to_string();
+                events.tool_call(
+                    block["id"].as_str().unwrap_or("tool"),
+                    Some(name),
+                    "running",
+                );
+            }
+            _ => {}
+        }
     }
-    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-        return false;
-    };
 
-    if let Some(sid) = msg
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        *session_id = Some(sid.to_string());
-    }
+    fn handle_result(&self, msg: &Value, events: &EventSender) {
+        let result_text = msg["result"].as_str().unwrap_or("");
+        let stop_reason = msg["stop_reason"].as_str().map(String::from);
 
-    let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match kind {
-        "stream_event" => {
-            let Some(ev) = msg.get("event") else {
-                return false;
+        if msg["is_error"].as_bool().unwrap_or(false) {
+            let err_msg = if result_text.is_empty() {
+                "Claude returned an error"
+            } else {
+                result_text
             };
-            let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match ev_type {
-                "content_block_delta" => {
-                    let delta_type = ev
-                        .pointer("/delta/type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if delta_type == "text_delta"
-                        && let Some(text) = ev.pointer("/delta/text").and_then(|v| v.as_str())
-                    {
-                        turn.streamed_text = true;
-                        let _ = event_tx.send(HarnessEvent::AssistantChunk(text.to_string()));
-                    } else if delta_type == "thinking_delta"
-                        && let Some(thinking) =
-                            ev.pointer("/delta/thinking").and_then(|v| v.as_str())
-                    {
-                        let _ = event_tx.send(HarnessEvent::ThoughtChunk(thinking.to_string()));
-                    }
-                }
-                "content_block_start"
-                    if ev.pointer("/content_block/type").and_then(|v| v.as_str())
-                        == Some("tool_use") =>
-                {
-                    let id = ev
-                        .pointer("/content_block/id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool")
-                        .to_string();
-                    let name = ev
-                        .pointer("/content_block/name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool")
-                        .to_string();
-                    turn.seen_tools.insert(id.clone());
-                    let _ = event_tx.send(HarnessEvent::ToolCall {
-                        id,
-                        title: Some(name),
-                        status: "running".to_string(),
-                    });
-                }
-                _ => {}
+            if let Some(status) = Self::auth_required(err_msg) {
+                events.turn_complete(stop_reason);
+                events.status(status);
+                return;
             }
-            false
+            events.error(err_msg);
+        } else if !self.streamed_text && !result_text.is_empty() {
+            events.assistant_chunk(result_text);
         }
-        "assistant" => {
-            if let Some(blocks) = msg.pointer("/message/content").and_then(|v| v.as_array()) {
-                for block in blocks {
-                    let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if btype == "text"
-                        && !turn.streamed_text
-                        && let Some(text) = block.get("text").and_then(|v| v.as_str())
-                    {
-                        turn.streamed_text = true;
-                        let _ = event_tx.send(HarnessEvent::AssistantChunk(text.to_string()));
-                    } else if btype == "tool_use" {
-                        let id = block
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_string();
-                        let name = block
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_string();
-                        let detail = summarize_claude_tool(&name, block.get("input"));
-                        turn.seen_tools.insert(id.clone());
-                        let _ = event_tx.send(HarnessEvent::ToolCall {
-                            id,
-                            title: Some(detail),
-                            status: "running".to_string(),
-                        });
-                    }
-                }
-            }
-            false
-        }
-        "user" => {
-            if let Some(blocks) = msg.pointer("/message/content").and_then(|v| v.as_array()) {
-                for block in blocks {
-                    if block.get("type").and_then(|v| v.as_str()) == Some("tool_result")
-                        && let Some(id) = block.get("tool_use_id").and_then(|v| v.as_str())
-                    {
-                        let is_err = block
-                            .get("is_error")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let _ = event_tx.send(HarnessEvent::ToolCall {
-                            id: id.to_string(),
-                            title: None,
-                            status: if is_err {
-                                "failed".to_string()
-                            } else {
-                                "completed".to_string()
-                            },
-                        });
-                    }
-                }
-            }
-            false
-        }
-        "result" => {
-            turn.saw_result = true;
-            let is_error = msg
-                .get("is_error")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let result_text = msg.get("result").and_then(|v| v.as_str()).unwrap_or("");
-            let stop_reason = msg
-                .get("stop_reason")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-
-            if is_error {
-                let err_msg = if result_text.is_empty() {
-                    "Claude returned an error".to_string()
-                } else {
-                    result_text.to_string()
-                };
-                if looks_like_auth_error(&err_msg) {
-                    let _ = event_tx.send(HarnessEvent::TurnComplete { stop_reason });
-                    let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::AuthRequired(
-                        format!(
-                            "{err_msg}\nRun `claude` in your terminal to sign in, then press F5 to reconnect."
-                        ),
-                    )));
-                    return true;
-                }
-                let _ = event_tx.send(HarnessEvent::Error(err_msg));
-            } else if !turn.streamed_text && !result_text.is_empty() {
-                let _ = event_tx.send(HarnessEvent::AssistantChunk(result_text.to_string()));
-            }
-
-            let _ = event_tx.send(HarnessEvent::TurnComplete { stop_reason });
-            let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-                agent_name: provider.display_name.clone(),
-            }));
-            true
-        }
-        _ => false,
+        events.turn_complete(stop_reason);
+        events.ready();
     }
 }
 
-fn summarize_claude_tool(name: &str, input: Option<&Value>) -> String {
-    let target = input.and_then(|v| {
-        v.get("file_path")
-            .or_else(|| v.get("path"))
-            .or_else(|| v.get("command"))
-            .and_then(|s| s.as_str())
-    });
+fn content_blocks(msg: &Value) -> impl Iterator<Item = &Value> {
+    msg["message"]["content"].as_array().into_iter().flatten()
+}
+
+fn summarize_claude_tool(name: &str, input: &Value) -> String {
+    let target = ["file_path", "path", "command"]
+        .iter()
+        .find_map(|key| input.get(key))
+        .and_then(Value::as_str);
     match target {
-        Some(t) if !t.is_empty() => format!("{name} {t}"),
+        Some(target) if !target.is_empty() => format!("{name} {target}"),
         _ => name.to_string(),
     }
 }
 
-fn push_stderr_line(stderr_tail: &mut Vec<String>, line: String) {
-    if stderr_tail.len() >= 20 {
-        stderr_tail.remove(0);
-    }
-    stderr_tail.push(line);
-}
-
-fn drain_stderr_for_turn(
-    err_rx: &mut mpsc::UnboundedReceiver<(u64, String)>,
-    turn_id: u64,
-    stderr_tail: &mut Vec<String>,
-) {
-    while let Ok((tid, line)) = err_rx.try_recv() {
-        if tid == turn_id {
-            push_stderr_line(stderr_tail, line);
-        }
-    }
-}
-
-fn finish_turn_from_exit(
-    code: Option<i32>,
-    stderr_tail: &[String],
-    provider: &ResolvedProvider,
-    event_tx: &mpsc::UnboundedSender<HarnessEvent>,
-) {
-    let detail = stderr_tail
-        .iter()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .cloned()
-        .unwrap_or_else(|| format!("Claude exited unexpectedly (code: {code:?})"));
-
-    let _ = event_tx.send(HarnessEvent::TurnComplete { stop_reason: None });
-    if code != Some(0) && looks_like_auth_error(&detail) {
-        let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::AuthRequired(format!(
-            "{detail}\nRun `claude` in your terminal to sign in, then press F5 to reconnect."
-        ))));
-    } else if code != Some(0) {
-        let _ = event_tx.send(HarnessEvent::Error(detail));
-        let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-            agent_name: provider.display_name.clone(),
-        }));
-    } else {
-        let _ = event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
-            agent_name: provider.display_name.clone(),
-        }));
-    }
-}
-
-fn looks_like_auth_error(msg: &str) -> bool {
-    let lower = msg.to_lowercase();
-    lower.contains("not logged in")
-        || lower.contains("authentication")
-        || lower.contains("unauthorized")
-        || lower.contains("invalid api key")
-        || lower.contains("please run /login")
-        || lower.contains("oauth")
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use tokio::sync::mpsc;
+
     use super::*;
     use crate::config::ProviderProtocol;
-    use crate::harness::{HarnessHandle, PostContext};
+    use crate::harness::{HarnessCommand, HarnessEvent, HarnessHandle, HarnessStatus, PostContext};
 
     #[tokio::test]
     async fn streams_chunks_tool_calls_and_resumes_session_on_second_turn() {

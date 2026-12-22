@@ -1,6 +1,8 @@
 pub mod acp;
-pub mod claude;
-pub mod codex;
+mod claude;
+mod cli;
+mod codex;
+mod process;
 
 use std::path::PathBuf;
 
@@ -81,6 +83,61 @@ pub enum HarnessEvent {
 /// Event tagged with the provider instance generation so stale events from a replaced provider are dropped.
 pub type TaggedHarnessEvent = (u64, HarnessEvent);
 
+/// A backend's outgoing event channel, with shorthands for the events all backends emit.
+/// Sends are best-effort: a closed channel just means the UI has moved on.
+struct EventSender {
+    tx: mpsc::UnboundedSender<HarnessEvent>,
+    /// Shown while the backend is ready.
+    agent_name: String,
+}
+
+impl EventSender {
+    fn new(tx: mpsc::UnboundedSender<HarnessEvent>, provider: &ResolvedProvider) -> Self {
+        Self {
+            tx,
+            agent_name: provider.display_name.clone(),
+        }
+    }
+
+    fn send(&self, event: HarnessEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    fn status(&self, status: HarnessStatus) {
+        self.send(HarnessEvent::Status(status));
+    }
+
+    fn ready(&self) {
+        self.status(HarnessStatus::Ready {
+            agent_name: self.agent_name.clone(),
+        });
+    }
+
+    fn error(&self, message: impl Into<String>) {
+        self.send(HarnessEvent::Error(message.into()));
+    }
+
+    fn turn_complete(&self, stop_reason: Option<String>) {
+        self.send(HarnessEvent::TurnComplete { stop_reason });
+    }
+
+    fn assistant_chunk(&self, text: &str) {
+        self.send(HarnessEvent::AssistantChunk(text.to_string()));
+    }
+
+    fn thought_chunk(&self, text: &str) {
+        self.send(HarnessEvent::ThoughtChunk(text.to_string()));
+    }
+
+    fn tool_call(&self, id: &str, title: Option<String>, status: &str) {
+        self.send(HarnessEvent::ToolCall {
+            id: id.to_string(),
+            title,
+            status: status.to_string(),
+        });
+    }
+}
+
 pub struct HarnessHandle {
     tx: mpsc::UnboundedSender<HarnessCommand>,
     pub generation: u64,
@@ -109,19 +166,21 @@ impl HarnessHandle {
                 tokio::spawn(acp::run_acp_actor(cwd, provider.clone(), cmd_rx, raw_tx));
             }
             ProviderProtocol::ClaudeStreamJson => {
-                tokio::spawn(claude::run_claude_actor(
+                let events = EventSender::new(raw_tx, &provider);
+                tokio::spawn(cli::run_cli_actor::<claude::ClaudeTurn>(
                     cwd,
                     provider.clone(),
                     cmd_rx,
-                    raw_tx,
+                    events,
                 ));
             }
             ProviderProtocol::CodexJsonl => {
-                tokio::spawn(codex::run_codex_actor(
+                let events = EventSender::new(raw_tx, &provider);
+                tokio::spawn(cli::run_cli_actor::<codex::CodexTurn>(
                     cwd,
                     provider.clone(),
                     cmd_rx,
-                    raw_tx,
+                    events,
                 ));
             }
         }
