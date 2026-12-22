@@ -68,6 +68,18 @@ impl GitRepoStatus {
             && !self.is_unborn
             && (self.ahead > 0 || (self.upstream.is_none() && self.default_remote.is_some()))
     }
+
+    /// Where a push would go: the upstream, else `<default remote>/<branch>`.
+    pub fn push_target(&self) -> String {
+        self.upstream
+            .clone()
+            .or_else(|| {
+                self.default_remote
+                    .as_ref()
+                    .map(|remote| format!("{remote}/{}", self.branch))
+            })
+            .unwrap_or_else(|| "remote".to_string())
+    }
 }
 
 #[derive(Debug, Clone)]

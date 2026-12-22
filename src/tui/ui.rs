@@ -1718,7 +1718,7 @@ fn draw_git_publish_modal(
     if let Some(status) = &state.status {
         if status.files.is_empty() {
             let detail = if status.can_push_existing_commits() {
-                let target = push_target(status);
+                let target = status.push_target();
                 let detail = if status.ahead > 0 {
                     let plural = if status.ahead == 1 { "" } else { "s" };
                     format!(
@@ -1956,20 +1956,6 @@ fn draw_git_publish_modal(
         hints(&[(" Esc ", " Close")])
     };
     frame.render_widget(Paragraph::new(footer), footer_area);
-}
-
-/// Where a push would go: the upstream, else `<default remote>/<branch>`.
-fn push_target(status: &crate::git::GitRepoStatus) -> String {
-    status
-        .upstream
-        .clone()
-        .or_else(|| {
-            status
-                .default_remote
-                .as_ref()
-                .map(|r| format!("{r}/{}", status.branch))
-        })
-        .unwrap_or_else(|| "remote".to_string())
 }
 
 fn draw_trash_modal(
