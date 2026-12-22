@@ -371,6 +371,24 @@ impl AiConfig {
             .cloned()
     }
 
+    fn preferred_provider_key(&self, raw_id: &str, canonical_id: &str) -> String {
+        if let Some(existing) = self.existing_provider_key(canonical_id) {
+            return existing;
+        }
+        if BUILTIN_PROVIDERS.contains(&canonical_id) {
+            return canonical_id.to_string();
+        }
+        if canonical_provider_id(&self.harness) == canonical_id && !self.harness.trim().is_empty() {
+            return self.harness.trim().to_string();
+        }
+        let trimmed = raw_id.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            canonical_id.to_string()
+        }
+    }
+
     /// List all selectable providers (built-ins in order, plus any custom configured providers).
     pub fn list_providers(&self) -> Vec<ResolvedProvider> {
         let mut entries: Vec<(String, String)> = BUILTIN_PROVIDERS
@@ -403,9 +421,7 @@ impl AiConfig {
             // Migrate any top-level command/args/model onto the previous provider so switching away
             // neither loses the old provider's settings nor leaks them to the new provider.
             if self.command.is_some() || self.args.is_some() || self.model.is_some() {
-                let old_key = self
-                    .existing_provider_key(&old_canon)
-                    .unwrap_or_else(|| old_canon.clone());
+                let old_key = self.preferred_provider_key(&self.harness, &old_canon);
                 let entry = self.providers.entry(old_key).or_default();
                 if entry.command.is_none() {
                     entry.command = self.command.take();
@@ -423,7 +439,7 @@ impl AiConfig {
                     self.model = None;
                 }
             }
-            self.harness = new_canon.clone();
+            self.harness = self.preferred_provider_key(id, &new_canon);
         }
 
         match model_update {
@@ -434,16 +450,42 @@ impl AiConfig {
                     .filter(|m| !m.is_empty());
                 self.model = None;
                 if let Some(m) = normalized {
-                    let target_key = self
-                        .existing_provider_key(&new_canon)
-                        .unwrap_or_else(|| new_canon.clone());
+                    let target_key = self.preferred_provider_key(id, &new_canon);
                     self.providers.entry(target_key).or_default().model = Some(m);
-                } else if let Some(target_key) = self.existing_provider_key(&new_canon)
-                    && let Some(ov) = self.providers.get_mut(&target_key)
-                {
-                    ov.model = None;
+                } else if let Some(target_key) = self.existing_provider_key(&new_canon) {
+                    let remove_empty = if let Some(ov) = self.providers.get_mut(&target_key) {
+                        ov.model = None;
+                        is_override_empty(ov)
+                    } else {
+                        false
+                    };
+                    if remove_empty {
+                        self.providers.remove(&target_key);
+                    }
                 }
             }
+        }
+    }
+
+    /// Set the effective `auto_approve` mode for a specific provider.
+    /// Does nothing when the effective value is already `enabled` (preserving explicit
+    /// `auto_approve = false` overrides), and preserves original provider key casing.
+    pub fn set_provider_auto_approve(&mut self, id: &str, enabled: bool) {
+        let canon = canonical_provider_id(id);
+        if self.resolve_provider(&canon).auto_approve == enabled {
+            return;
+        }
+        let key = self.preferred_provider_key(id, &canon);
+        self.providers.entry(key).or_default().auto_approve = Some(enabled);
+    }
+
+    /// Set `auto_approve` for all providers (used for session-only CLI `--auto`), clearing
+    /// per-provider overrides in memory so every provider inherits the new setting while
+    /// preserving custom provider keys in the picker list.
+    pub fn set_all_auto_approve(&mut self, enabled: bool) {
+        self.auto_approve = enabled;
+        for ov in self.providers.values_mut() {
+            ov.auto_approve = None;
         }
     }
 }
@@ -740,6 +782,7 @@ pub fn patch_ai_config_in_toml(path: &Path, ai: &AiConfig) -> Result<()> {
     set_or_remove_str(ai_table, "model", ai.model.as_deref());
     set_or_remove_str(ai_table, "command", ai.command.as_deref());
     set_or_remove_str_array(ai_table, "args", ai.args.as_deref());
+    set_bool_preserving_decor(ai_table, "auto_approve", ai.auto_approve, false);
 
     let has_any_override = ai.providers.values().any(|ov| !is_override_empty(ov));
     if has_any_override || ai_table.contains_key("providers") {
@@ -762,6 +805,15 @@ pub fn patch_ai_config_in_toml(path: &Path, ai: &AiConfig) -> Result<()> {
         let providers_tbl = providers_item
             .as_table_like_mut()
             .context("[ai.providers] in galley.toml must be a table")?;
+
+        let stale_keys: Vec<String> = providers_tbl
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .filter(|k| !ai.providers.contains_key(k))
+            .collect();
+        for k in stale_keys {
+            providers_tbl.remove(&k);
+        }
 
         for (key, ov) in &ai.providers {
             if is_override_empty(ov) {
@@ -794,9 +846,7 @@ pub fn patch_ai_config_in_toml(path: &Path, ai: &AiConfig) -> Result<()> {
             set_or_remove_str(entry_tbl, "model", ov.model.as_deref());
             set_or_remove_str(entry_tbl, "auth_method", ov.auth_method.as_deref());
             match ov.auto_approve {
-                Some(v) => {
-                    entry_tbl.insert("auto_approve", toml_edit::value(v));
-                }
+                Some(v) => set_bool_preserving_decor(entry_tbl, "auto_approve", v, true),
                 None => {
                     entry_tbl.remove("auto_approve");
                 }
@@ -849,6 +899,22 @@ fn set_or_remove_str(table: &mut dyn toml_edit::TableLike, key: &str, value: Opt
         None => {
             table.remove(key);
         }
+    }
+}
+
+fn set_bool_preserving_decor(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    value: bool,
+    insert_if_false: bool,
+) {
+    if let Some(existing) = table.get_mut(key).and_then(|i| i.as_value_mut()) {
+        let decor = existing.decor().clone();
+        let mut next = toml_edit::Value::from(value);
+        *next.decor_mut() = decor;
+        *existing = next;
+    } else if value || insert_if_false {
+        table.insert(key, toml_edit::value(value));
     }
 }
 
@@ -1399,6 +1465,144 @@ system_prompt = "Keep it crisp."
         let reloaded: GalleyConfig = toml::from_str(&updated).unwrap();
         assert_eq!(reloaded.ai.active_provider().id, "claude");
         assert_eq!(reloaded.ai.active_provider().model.as_deref(), Some("sonnet"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_approve_helpers_and_toml_patching_preserve_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "galley-auto-approve-patch-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("galley.toml");
+        let original = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "agy"
+# Keep this warning comment!
+auto_approve = false
+
+[ai.providers.codex]
+# Keep codex sandboxed!
+auto_approve = false
+"#;
+        fs::write(&path, original).unwrap();
+        let mut cfg: GalleyConfig = toml::from_str(original).unwrap();
+
+        // M3: saving codex with unchanged auto_approve = false preserves explicit override & comment
+        cfg.ai.set_provider_auto_approve("codex", false);
+        patch_ai_config_in_toml(&path, &cfg.ai).unwrap();
+        let after_codex = fs::read_to_string(&path).unwrap();
+        assert!(after_codex.contains("# Keep codex sandboxed!"));
+        assert!(after_codex.contains("[ai.providers.codex]"));
+        let reloaded_codex: GalleyConfig = toml::from_str(&after_codex).unwrap();
+        assert_eq!(
+            reloaded_codex.ai.providers.get("codex").and_then(|o| o.auto_approve),
+            Some(false)
+        );
+
+        // Enable per-provider auto_approve for agy without disturbing codex
+        cfg.ai.set_provider_auto_approve("agy", true);
+        assert!(cfg.ai.active_provider().auto_approve);
+        assert!(!cfg.ai.resolve_provider("codex").auto_approve);
+        patch_ai_config_in_toml(&path, &cfg.ai).unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# Keep this warning comment!"));
+        assert!(updated.contains("# Keep codex sandboxed!"));
+        let reloaded: GalleyConfig = toml::from_str(&updated).unwrap();
+        assert!(reloaded.ai.active_provider().auto_approve);
+        assert_eq!(
+            reloaded.ai.providers.get("codex").and_then(|o| o.auto_approve),
+            Some(false)
+        );
+
+        // Global set_all_auto_approve(true) enables all providers in memory
+        let mut session_ai = reloaded.ai.clone();
+        session_ai.set_all_auto_approve(true);
+        assert!(session_ai.resolve_provider("agy").auto_approve);
+        assert!(session_ai.resolve_provider("claude").auto_approve);
+        assert!(session_ai.resolve_provider("codex").auto_approve);
+
+        // M5: custom uppercase provider preserves original binary casing across toggles & save
+        let path_upper = dir.join("upper.toml");
+        let upper_toml = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "My-Agent"
+"#;
+        fs::write(&path_upper, upper_toml).unwrap();
+        let mut upper_cfg: GalleyConfig = toml::from_str(upper_toml).unwrap();
+        upper_cfg.ai.set_provider_auto_approve("My-Agent", true);
+        assert_eq!(upper_cfg.ai.active_provider().command, "My-Agent");
+        assert!(upper_cfg.ai.active_provider().auto_approve);
+        upper_cfg.ai.set_provider_auto_approve("My-Agent", false);
+        assert_eq!(upper_cfg.ai.active_provider().command, "My-Agent");
+        assert!(!upper_cfg.ai.active_provider().auto_approve);
+        patch_ai_config_in_toml(&path_upper, &upper_cfg.ai).unwrap();
+        let upper_reloaded: GalleyConfig =
+            toml::from_str(&fs::read_to_string(&path_upper).unwrap()).unwrap();
+        assert_eq!(upper_reloaded.ai.active_provider().command, "My-Agent");
+
+        // Inline table + alias (`claude-code`) updates cleanly in place
+        let path_alias = dir.join("alias.toml");
+        let alias_toml = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "claude"
+providers = { claude-code = { model = "opus" } }
+"#;
+        fs::write(&path_alias, alias_toml).unwrap();
+        let mut alias_cfg: GalleyConfig = toml::from_str(alias_toml).unwrap();
+        alias_cfg.ai.set_provider_auto_approve("claude", true);
+        patch_ai_config_in_toml(&path_alias, &alias_cfg.ai).unwrap();
+        let alias_reloaded: GalleyConfig =
+            toml::from_str(&fs::read_to_string(&path_alias).unwrap()).unwrap();
+        assert!(alias_reloaded.ai.active_provider().auto_approve);
+        assert_eq!(alias_reloaded.ai.active_provider().model.as_deref(), Some("opus"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 

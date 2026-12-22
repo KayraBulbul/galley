@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -14,8 +14,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::config::{
-    FrontmatterFormat, LoadedProject, ModelUpdate, ResolvedProvider, canonical_provider_id,
-    patch_ai_config_in_toml,
+    BUILTIN_PROVIDERS, FrontmatterFormat, GalleyConfig, LoadedProject, ModelUpdate,
+    ProviderProtocol, ResolvedProvider, canonical_provider_id, patch_ai_config_in_toml,
 };
 use crate::content::{
     Post, TrashedPost, collect_all_tags, empty_trash, list_trashed_posts, load_all_posts,
@@ -168,10 +168,63 @@ pub struct ProviderPickerState {
     pub editing_model: bool,
     pub model_input: String,
     pub model_cursor: usize,
+    /// Tracks which provider rows had their `auto_approve` toggled during this picker session.
+    pub auto_approve_touched: Vec<bool>,
     pub error: Option<String>,
 }
 
 impl ProviderPickerState {
+    pub fn selected_auto_approve(&self) -> bool {
+        self.providers
+            .get(self.selected)
+            .is_some_and(|p| p.auto_approve)
+    }
+
+    pub fn enabled_auto_count(&self) -> usize {
+        self.providers.iter().filter(|p| p.auto_approve).count()
+    }
+
+    fn toggle_selected_auto(&mut self) {
+        if let Some(p) = self.providers.get_mut(self.selected) {
+            p.auto_approve = !p.auto_approve;
+            if let Some(touched) = self.auto_approve_touched.get_mut(self.selected) {
+                *touched = true;
+            }
+        }
+    }
+
+    fn toggle_all_auto(&mut self) {
+        if self.providers.is_empty() {
+            return;
+        }
+        let target = !self.providers.iter().all(|p| p.auto_approve);
+        for (i, p) in self.providers.iter_mut().enumerate() {
+            p.auto_approve = target;
+            if let Some(touched) = self.auto_approve_touched.get_mut(i) {
+                *touched = true;
+            }
+        }
+    }
+
+    fn touched_auto_updates(&self) -> Vec<(String, bool)> {
+        self.providers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                if self.auto_approve_touched.get(i).copied().unwrap_or(false) {
+                    let key = if BUILTIN_PROVIDERS.contains(&p.id.as_str()) {
+                        p.id.clone()
+                    } else {
+                        p.display_name.clone()
+                    };
+                    Some((key, p.auto_approve))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     fn set_model_input(&mut self, value: String) {
         self.model_cursor = value.chars().count();
         self.model_input = value;
@@ -280,6 +333,10 @@ pub struct Toast {
 
 pub struct App {
     pub project: LoadedProject,
+    /// True when launched with CLI `--auto` (session-only unless explicitly toggled by the user).
+    pub session_auto_from_cli: bool,
+    /// Canonical provider IDs whose Auto mode the user explicitly toggled in this session.
+    pub session_auto_explicit: HashSet<String>,
     pub posts: Vec<Post>,
     pub filtered_indices: Vec<usize>,
     pub selected_idx: usize,
@@ -330,6 +387,7 @@ pub struct App {
     pub thought_preview: Option<String>,
     pub pending_permissions: VecDeque<PendingPermission>,
     pub active_turn_path: Option<PathBuf>,
+    pub active_turn_auto_approve: Option<bool>,
     pub cancel_requested_at: Option<Instant>,
 
     // Git publish async channel, generation & write lock
@@ -350,12 +408,26 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(
         project: LoadedProject,
         preview_tx: mpsc::UnboundedSender<PreviewEvent>,
         harness_tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
         git_tx: mpsc::UnboundedSender<(u64, GitEvent)>,
     ) -> Result<Self> {
+        Self::new_with_session_auto(project, false, preview_tx, harness_tx, git_tx)
+    }
+
+    pub fn new_with_session_auto(
+        mut project: LoadedProject,
+        session_auto_approve: bool,
+        preview_tx: mpsc::UnboundedSender<PreviewEvent>,
+        harness_tx: mpsc::UnboundedSender<TaggedHarnessEvent>,
+        git_tx: mpsc::UnboundedSender<(u64, GitEvent)>,
+    ) -> Result<Self> {
+        if session_auto_approve {
+            project.config.ai.set_all_auto_approve(true);
+        }
         let (posts, warnings) = load_all_posts(&project.content_path(), &project.config)?;
         let all_tags = collect_all_tags(&posts);
         let filtered_indices: Vec<usize> = (0..posts.len()).collect();
@@ -375,6 +447,8 @@ impl App {
 
         let mut app = Self {
             project,
+            session_auto_from_cli: session_auto_approve,
+            session_auto_explicit: HashSet::new(),
             posts,
             filtered_indices,
             selected_idx: 0,
@@ -412,6 +486,7 @@ impl App {
             thought_preview: None,
             pending_permissions: VecDeque::new(),
             active_turn_path: None,
+            active_turn_auto_approve: None,
             cancel_requested_at: None,
             git_tx,
             git_generation: 0,
@@ -428,6 +503,15 @@ impl App {
         }
 
         Ok(app)
+    }
+
+    /// Whether a running non-ACP turn (Claude/Codex) still has bypass active even after the user
+    /// toggled Auto off mid-turn.
+    pub fn auto_off_pending_next_turn(&self) -> bool {
+        !self.harness.provider.auto_approve
+            && self.harness.provider.protocol != ProviderProtocol::Acp
+            && self.harness_status == HarnessStatus::Thinking
+            && self.active_turn_auto_approve == Some(true)
     }
 
     pub fn selected_post(&self) -> Option<&Post> {
@@ -568,6 +652,7 @@ impl App {
             && cancelled_at.elapsed() >= Duration::from_secs(5)
         {
             self.cancel_requested_at = None;
+            self.active_turn_auto_approve = None;
             self.thought_preview = None;
             self.cancel_pending_permissions();
             self.finalize_active_snapshot(false);
@@ -649,6 +734,7 @@ impl App {
                         self.pending_permissions.clear();
                         self.thought_preview = None;
                         self.finalize_active_snapshot(false);
+                        self.active_turn_auto_approve = None;
                         self.cancel_requested_at = None;
                         self.chat_messages.push(ChatMessage {
                             role: ChatRole::System,
@@ -660,6 +746,7 @@ impl App {
                         self.pending_permissions.clear();
                         self.thought_preview = None;
                         self.finalize_active_snapshot(false);
+                        self.active_turn_auto_approve = None;
                         self.cancel_requested_at = None;
                         self.chat_messages.push(ChatMessage {
                             role: ChatRole::System,
@@ -736,6 +823,24 @@ impl App {
                 kind,
                 options,
             } => {
+                // Cancel late permission requests arriving after the user pressed Stop.
+                if self.cancel_requested_at.is_some() {
+                    self.harness.send(HarnessCommand::RespondPermission {
+                        request_id,
+                        option_id: None,
+                    });
+                    return;
+                }
+                // Auto-approve in-flight requests emitted before the actor processed SetAutoApprove(true).
+                if self.harness.provider.auto_approve
+                    && let Some(chosen) = pick_allow_option(&options, false)
+                {
+                    self.harness.send(HarnessCommand::RespondPermission {
+                        request_id,
+                        option_id: Some(chosen),
+                    });
+                    return;
+                }
                 self.pending_permissions.push_back(PendingPermission {
                     request_id,
                     title,
@@ -752,6 +857,7 @@ impl App {
             }
             HarnessEvent::TurnComplete { .. } => {
                 self.thought_preview = None;
+                self.active_turn_auto_approve = None;
                 self.cancel_requested_at = None;
                 self.pending_permissions.clear();
                 self.finalize_active_snapshot(true);
@@ -851,64 +957,72 @@ impl App {
                 return;
             }
             Modal::ConfirmDelete { path, slug, .. } => {
-                match key.code {
-                    KeyCode::Char('y') => {
-                        self.confirm_delete_post(&path, &slug);
-                        self.modal = Modal::None;
+                if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('y') => {
+                            self.confirm_delete_post(&path, &slug);
+                            self.modal = Modal::None;
+                        }
+                        KeyCode::Char('n') | KeyCode::Esc => {
+                            self.modal = Modal::None;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('n') | KeyCode::Esc => {
-                        self.modal = Modal::None;
-                    }
-                    _ => {}
                 }
                 return;
             }
             Modal::ConfirmRevert { path, slug, .. } => {
-                match key.code {
-                    KeyCode::Char('y') => {
-                        self.execute_revert_snapshot(&path, &slug);
-                        self.modal = Modal::None;
+                if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('y') => {
+                            self.execute_revert_snapshot(&path, &slug);
+                            self.modal = Modal::None;
+                        }
+                        KeyCode::Char('n') | KeyCode::Esc => {
+                            self.modal = Modal::None;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('n') | KeyCode::Esc => {
-                        self.modal = Modal::None;
-                    }
-                    _ => {}
                 }
                 return;
             }
             Modal::ConfirmDiscardInlineEdit { quit_after } => {
-                match key.code {
-                    KeyCode::Char('y') => {
-                        self.inline_editor = None;
-                        self.modal = Modal::None;
-                        if quit_after {
-                            self.quit();
-                        } else {
-                            self.set_toast("Discarded inline edits", ToastKind::Info);
+                if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('y') => {
+                            self.inline_editor = None;
+                            self.modal = Modal::None;
+                            if quit_after {
+                                self.quit();
+                            } else {
+                                self.set_toast("Discarded inline edits", ToastKind::Info);
+                            }
                         }
+                        KeyCode::Char('n') | KeyCode::Esc => {
+                            self.modal = Modal::None;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('n') | KeyCode::Esc => {
-                        self.modal = Modal::None;
-                    }
-                    _ => {}
                 }
                 return;
             }
             Modal::ConfirmDiscardForm { quit_after } => {
-                match key.code {
-                    KeyCode::Char('y') => {
-                        self.form = None;
-                        self.modal = Modal::None;
-                        if quit_after {
-                            self.quit();
+                if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('y') => {
+                            self.form = None;
+                            self.modal = Modal::None;
+                            if quit_after {
+                                self.quit();
+                            }
                         }
+                        KeyCode::Char('n') | KeyCode::Esc => {
+                            self.modal = Modal::Form(FormModalState {
+                                open_editor_after: false,
+                            });
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('n') | KeyCode::Esc => {
-                        self.modal = Modal::Form(FormModalState {
-                            open_editor_after: false,
-                        });
-                    }
-                    _ => {}
                 }
                 return;
             }
@@ -1168,7 +1282,12 @@ impl App {
             }
 
             // AI drawer, provider picker, git publish, trash & diff/revert
-            KeyCode::Char('a') => self.toggle_or_focus_chat_drawer(),
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_auto_approve();
+            }
+            KeyCode::Char('a') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_or_focus_chat_drawer();
+            }
             KeyCode::Char('c') => self.open_git_publish(),
             KeyCode::Char('T') => self.open_trash_modal(),
             KeyCode::Char('P') => self.open_provider_picker(),
@@ -1644,6 +1763,10 @@ impl App {
 
         if let Some(perm) = self.pending_permissions.front().cloned() {
             match key.code {
+                KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.toggle_auto_approve();
+                    return;
+                }
                 KeyCode::Char('y') => {
                     if let Some(chosen) = pick_allow_option(&perm.options, false) {
                         self.pending_permissions.pop_front();
@@ -1656,7 +1779,11 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Char('a') => {
+                KeyCode::Char('A') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.enable_auto_from_permission_prompt();
+                    return;
+                }
+                KeyCode::Char('a') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     if let Some(chosen) = pick_allow_option(&perm.options, true) {
                         self.pending_permissions.pop_front();
                         self.harness.send(HarnessCommand::RespondPermission {
@@ -1668,13 +1795,27 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Char('n') => {
+                KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.pending_permissions.pop_front();
                     let reject = pick_reject_option(&perm.options);
                     self.harness.send(HarnessCommand::RespondPermission {
                         request_id: perm.request_id,
                         option_id: reject,
                     });
+                    return;
+                }
+                KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if matches!(
+                        self.harness_status,
+                        HarnessStatus::Thinking | HarnessStatus::Connecting
+                    ) {
+                        if self.harness_status == HarnessStatus::Thinking {
+                            self.cancel_requested_at = Some(Instant::now());
+                        }
+                        self.cancel_pending_permissions();
+                        self.harness.send(HarnessCommand::Cancel);
+                        self.set_toast("Stopping AI request...", ToastKind::Info);
+                    }
                     return;
                 }
                 KeyCode::Esc => {
@@ -1691,6 +1832,9 @@ impl App {
                 self.chat_open = false;
                 self.focus = FocusPane::Preview;
             }
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_auto_approve();
+            }
             KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if matches!(
                     self.harness_status,
@@ -1699,6 +1843,7 @@ impl App {
                     if self.harness_status == HarnessStatus::Thinking {
                         self.cancel_requested_at = Some(Instant::now());
                     }
+                    self.cancel_pending_permissions();
                     self.harness.send(HarnessCommand::Cancel);
                     self.set_toast("Stopping AI request...", ToastKind::Info);
                 } else {
@@ -1713,6 +1858,7 @@ impl App {
                 self.thought_preview = None;
                 self.cancel_pending_permissions();
                 self.finalize_active_snapshot(false);
+                self.active_turn_auto_approve = None;
                 self.cancel_requested_at = None;
                 self.harness.send(HarnessCommand::ResetSession);
                 self.set_toast("Started a fresh AI session", ToastKind::Info);
@@ -1720,6 +1866,7 @@ impl App {
             KeyCode::F(5) => {
                 self.cancel_pending_permissions();
                 self.finalize_active_snapshot(false);
+                self.active_turn_auto_approve = None;
                 self.cancel_requested_at = None;
                 self.harness.send(HarnessCommand::Connect);
                 self.set_toast(
@@ -1767,6 +1914,90 @@ impl App {
         }
     }
 
+    fn approve_pending_permissions(&mut self) -> usize {
+        let mut remaining = VecDeque::new();
+        while let Some(perm) = self.pending_permissions.pop_front() {
+            if let Some(chosen) = pick_allow_option(&perm.options, false) {
+                self.harness.send(HarnessCommand::RespondPermission {
+                    request_id: perm.request_id,
+                    option_id: Some(chosen),
+                });
+            } else {
+                remaining.push_back(perm);
+            }
+        }
+        let left = remaining.len();
+        self.pending_permissions = remaining;
+        left
+    }
+
+    fn active_provider_key(&self) -> String {
+        if BUILTIN_PROVIDERS.contains(&self.harness.provider.id.as_str()) {
+            self.harness.provider.id.clone()
+        } else {
+            self.harness.provider.display_name.clone()
+        }
+    }
+
+    pub fn toggle_auto_approve(&mut self) {
+        let next = !self.harness.provider.auto_approve;
+        self.set_active_auto_approve(next);
+    }
+
+    fn enable_auto_from_permission_prompt(&mut self) {
+        self.set_active_auto_approve(true);
+        if !self.pending_permissions.is_empty() {
+            self.set_toast("Auto ON · prompt needs [n]", ToastKind::Warning);
+        }
+    }
+
+    pub fn set_active_auto_approve(&mut self, enabled: bool) {
+        let active_key = self.active_provider_key();
+        self.session_auto_explicit
+            .insert(canonical_provider_id(&active_key));
+        self.project
+            .config
+            .ai
+            .set_provider_auto_approve(&active_key, enabled);
+        self.harness.provider.auto_approve = enabled;
+        self.harness.send(HarnessCommand::SetAutoApprove(enabled));
+        let unapprovable_left = if enabled {
+            self.approve_pending_permissions()
+        } else {
+            0
+        };
+        let next_turn = self.harness.provider.protocol != ProviderProtocol::Acp
+            && self.harness_status == HarnessStatus::Thinking;
+        let is_codex = self.harness.provider.protocol == ProviderProtocol::CodexJsonl;
+
+        if enabled {
+            if unapprovable_left > 0 {
+                self.set_toast("Auto ON · prompt needs [n]", ToastKind::Warning);
+            } else if is_codex {
+                let msg = if next_turn {
+                    "Auto ON next turn (no sandbox)"
+                } else {
+                    "Auto ON (no sandbox) · ^P ^S saves"
+                };
+                self.set_toast(msg, ToastKind::Warning);
+            } else {
+                let msg = if next_turn {
+                    "Auto ON (next turn) · ^P ^S saves"
+                } else {
+                    "Auto ON · ^P ^S saves"
+                };
+                self.set_toast(msg, ToastKind::Success);
+            }
+        } else {
+            let msg = if next_turn {
+                "Auto OFF (next turn)"
+            } else {
+                "Auto OFF"
+            };
+            self.set_toast(msg, ToastKind::Info);
+        }
+    }
+
     fn send_chat_prompt(&mut self) {
         let prompt = self.chat_input.trim().to_string();
         if prompt.is_empty() {
@@ -1811,6 +2042,7 @@ impl App {
                 after_raw: None,
             });
         self.active_turn_path = Some(post.path.clone());
+        self.active_turn_auto_approve = Some(self.harness.provider.auto_approve);
 
         self.chat_input.clear();
         self.chat_messages.push(ChatMessage {
@@ -2420,6 +2652,9 @@ impl App {
         };
 
         if state.confirm != TrashConfirm::None {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                return;
+            }
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     match state.confirm {
@@ -2607,12 +2842,14 @@ impl App {
             .and_then(|p| p.model.clone())
             .unwrap_or_default();
         let model_cursor = model_input.chars().count();
+        let auto_approve_touched = vec![false; providers.len()];
         self.modal = Modal::ProviderPicker(ProviderPickerState {
             providers,
             selected,
             editing_model: false,
             model_input,
             model_cursor,
+            auto_approve_touched,
             error: None,
         });
     }
@@ -2629,6 +2866,20 @@ impl App {
             }
             KeyCode::Tab | KeyCode::BackTab => {
                 picker.editing_model = !picker.editing_model;
+                picker.error = None;
+            }
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                picker.toggle_selected_auto();
+                picker.error = None;
+            }
+            KeyCode::Char(' ') if !picker.editing_model => {
+                picker.toggle_selected_auto();
+                picker.error = None;
+            }
+            KeyCode::Char('a')
+                if !picker.editing_model && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                picker.toggle_all_auto();
                 picker.error = None;
             }
             KeyCode::Down if !picker.editing_model => {
@@ -2716,7 +2967,19 @@ impl App {
                     }
                     let model = Some(picker.model_input.trim().to_string())
                         .filter(|m| !m.is_empty());
-                    if let Err(err) = self.switch_provider(&chosen.id, model, true) {
+                    let target_key = if BUILTIN_PROVIDERS.contains(&chosen.id.as_str()) {
+                        chosen.id.as_str()
+                    } else {
+                        chosen.display_name.as_str()
+                    };
+                    let auto_updates = picker.touched_auto_updates();
+                    if let Err(err) = self.switch_provider_inner(
+                        target_key,
+                        model,
+                        chosen.auto_approve,
+                        &auto_updates,
+                        true,
+                    ) {
                         picker.error = Some(err.to_string());
                         self.modal = Modal::ProviderPicker(picker);
                         return;
@@ -2737,7 +3000,19 @@ impl App {
                     }
                     let model = Some(picker.model_input.trim().to_string())
                         .filter(|m| !m.is_empty());
-                    let _ = self.switch_provider(&chosen.id, model, false);
+                    let target_key = if BUILTIN_PROVIDERS.contains(&chosen.id.as_str()) {
+                        chosen.id.as_str()
+                    } else {
+                        chosen.display_name.as_str()
+                    };
+                    let auto_updates = picker.touched_auto_updates();
+                    let _ = self.switch_provider_inner(
+                        target_key,
+                        model,
+                        chosen.auto_approve,
+                        &auto_updates,
+                        false,
+                    );
                     self.modal = Modal::None;
                     return;
                 }
@@ -2756,25 +3031,75 @@ impl App {
         self.modal = Modal::ProviderPicker(picker);
     }
 
+    #[cfg(test)]
     pub fn switch_provider(
         &mut self,
         provider_id: &str,
         model: Option<String>,
+        auto_approve: bool,
+        persist_to_config: bool,
+    ) -> Result<()> {
+        let updates = [(provider_id.to_string(), auto_approve)];
+        self.switch_provider_inner(provider_id, model, auto_approve, &updates, persist_to_config)
+    }
+
+    fn switch_provider_inner(
+        &mut self,
+        provider_id: &str,
+        model: Option<String>,
+        chosen_auto_approve: bool,
+        auto_updates: &[(String, bool)],
         persist_to_config: bool,
     ) -> Result<()> {
         let target_canon = canonical_provider_id(provider_id);
+        let target_key = if BUILTIN_PROVIDERS.contains(&target_canon.as_str()) {
+            target_canon.as_str()
+        } else {
+            provider_id.trim()
+        };
         let normalized_model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
 
-        // Prepare candidate config and persist BEFORE shutting down the active harness so a failed
-        // disk write never kills the running backend or mutates in-memory state.
-        let mut next_ai = self.project.config.ai.clone();
-        next_ai.set_active_provider(&target_canon, ModelUpdate::Set(normalized_model));
-        let next_resolved = next_ai.active_provider();
+        // Prepare candidate session config and persist BEFORE shutting down the active
+        // harness so a failed disk write never kills the running backend or mutates in-memory state.
+        let mut next_session_ai = self.project.config.ai.clone();
+        for (key, enabled) in auto_updates {
+            next_session_ai.set_provider_auto_approve(key, *enabled);
+        }
+        next_session_ai.set_active_provider(target_key, ModelUpdate::Set(normalized_model.clone()));
+        let next_resolved = next_session_ai.active_provider();
+
+        let target_in_updates = auto_updates
+            .iter()
+            .any(|(k, _)| canonical_provider_id(k) == target_canon);
 
         if persist_to_config {
-            patch_ai_config_in_toml(&self.project.config_path, &next_ai)?;
+            // Re-read on-disk `[ai]` so external edits, CLI overrides, and session-only `--auto`
+            // are never clobbered or leaked onto disk.
+            let disk_raw = fs::read_to_string(&self.project.config_path)
+                .with_context(|| format!("Failed to read {}", self.project.config_path.display()))?;
+            let disk_cfg: GalleyConfig = toml::from_str(&disk_raw)
+                .with_context(|| format!("Failed to parse {}", self.project.config_path.display()))?;
+            let mut next_persisted_ai = disk_cfg.ai;
+            next_persisted_ai.set_active_provider(target_key, ModelUpdate::Set(normalized_model));
+            for (key, enabled) in auto_updates {
+                next_persisted_ai.set_provider_auto_approve(key, *enabled);
+            }
+            // If the user previously toggled the active provider via Ctrl+Y (without `--auto`) and
+            // opened Ctrl+P -> Ctrl+S without re-toggling it, persist that explicit toggle too.
+            if !target_in_updates
+                && (!self.session_auto_from_cli
+                    || self.session_auto_explicit.contains(&target_canon))
+            {
+                next_persisted_ai.set_provider_auto_approve(target_key, chosen_auto_approve);
+            }
+            patch_ai_config_in_toml(&self.project.config_path, &next_persisted_ai)?;
+        }
+
+        for (key, _) in auto_updates {
+            self.session_auto_explicit
+                .insert(canonical_provider_id(key));
         }
 
         let model_label = next_resolved
@@ -2782,37 +3107,120 @@ impl App {
             .as_deref()
             .map(|m| format!(" ({m})"))
             .unwrap_or_default();
+        let auto_label = if next_resolved.auto_approve {
+            " · auto"
+        } else {
+            ""
+        };
+        let is_codex = next_resolved.protocol == ProviderProtocol::CodexJsonl;
+        let codex_enabled_in_batch = auto_updates
+            .iter()
+            .any(|(k, enabled)| *enabled && canonical_provider_id(k) == "codex");
 
-        // If the active provider and effective model are unchanged, keep the live session and chat intact.
-        let unchanged = self.harness.provider.id == next_resolved.id
+        // If the active provider and effective model are unchanged, keep the live session and chat intact
+        // and apply any auto_approve change live without restarting the harness.
+        let same_backend = self.harness.provider.id == next_resolved.id
             && self.harness.provider.model == next_resolved.model
             && self.harness.provider.command == next_resolved.command
             && self.harness.provider.args == next_resolved.args;
-        if unchanged {
-            self.project.config.ai = next_ai;
-            let msg = if persist_to_config {
-                format!(
-                    "Saved default AI provider: {}{model_label}",
-                    next_resolved.display_name
+        if same_backend {
+            let auto_changed = self.harness.provider.auto_approve != next_resolved.auto_approve;
+            self.project.config.ai = next_session_ai;
+            if auto_changed {
+                self.harness.provider.auto_approve = next_resolved.auto_approve;
+                self.harness
+                    .send(HarnessCommand::SetAutoApprove(next_resolved.auto_approve));
+                if next_resolved.auto_approve {
+                    self.approve_pending_permissions();
+                }
+            }
+            let next_turn = self.harness.provider.protocol != ProviderProtocol::Acp
+                && self.harness_status == HarnessStatus::Thinking;
+            let batch_count = auto_updates.len();
+            let (msg, kind) = if batch_count > 1 {
+                if codex_enabled_in_batch {
+                    let m = if persist_to_config {
+                        format!("Saved {batch_count} auto (Codex no sandbox)")
+                    } else {
+                        format!("Updated {batch_count} auto (Codex no sandbox)")
+                    };
+                    (m, ToastKind::Warning)
+                } else {
+                    let m = if persist_to_config {
+                        format!("Saved auto for {batch_count} providers")
+                    } else {
+                        format!("Updated auto for {batch_count} providers")
+                    };
+                    (m, ToastKind::Success)
+                }
+            } else if auto_changed {
+                if next_resolved.auto_approve {
+                    if is_codex {
+                        let m = match (next_turn, persist_to_config) {
+                            (true, true) => "Auto ON next turn (no sandbox, saved)".to_string(),
+                            (true, false) => "Auto ON next turn (no sandbox)".to_string(),
+                            (false, true) => "Auto ON (no sandbox, saved)".to_string(),
+                            (false, false) => "Auto ON (no sandbox)".to_string(),
+                        };
+                        (m, ToastKind::Warning)
+                    } else {
+                        let m = match (next_turn, persist_to_config) {
+                            (true, true) => "Auto ON next turn (saved)".to_string(),
+                            (true, false) => "Auto ON (next turn)".to_string(),
+                            (false, true) => "Auto ON (saved)".to_string(),
+                            (false, false) => "Auto ON".to_string(),
+                        };
+                        (m, ToastKind::Success)
+                    }
+                } else {
+                    let m = match (next_turn, persist_to_config) {
+                        (true, true) => "Auto OFF next turn (saved)".to_string(),
+                        (true, false) => "Auto OFF (next turn)".to_string(),
+                        (false, true) => "Auto OFF (saved)".to_string(),
+                        (false, false) => "Auto OFF".to_string(),
+                    };
+                    (m, ToastKind::Info)
+                }
+            } else if batch_count == 1 && !target_in_updates {
+                if codex_enabled_in_batch {
+                    let m = if persist_to_config {
+                        "Saved Codex auto (no sandbox)".to_string()
+                    } else {
+                        "Codex auto ON (no sandbox)".to_string()
+                    };
+                    (m, ToastKind::Warning)
+                } else {
+                    let m = if persist_to_config {
+                        "Saved provider auto setting".to_string()
+                    } else {
+                        "Updated provider auto setting".to_string()
+                    };
+                    (m, ToastKind::Success)
+                }
+            } else if persist_to_config {
+                (
+                    format!("Saved {}{model_label}{auto_label}", next_resolved.id),
+                    ToastKind::Info,
                 )
             } else {
-                format!(
-                    "Already using {}{model_label}",
-                    next_resolved.display_name
+                (
+                    format!("Using {}{model_label}{auto_label}", next_resolved.id),
+                    ToastKind::Info,
                 )
             };
-            self.set_toast(msg, ToastKind::Info);
+            self.set_toast(msg, kind);
             return Ok(());
         }
 
         // Shut down previous harness cleanly and finalize any in-flight snapshot
         self.cancel_pending_permissions();
         self.finalize_active_snapshot(false);
+        self.active_turn_auto_approve = None;
         self.cancel_requested_at = None;
         self.thought_preview = None;
         self.harness.send(HarnessCommand::Shutdown);
 
-        self.project.config.ai = next_ai;
+        self.project.config.ai = next_session_ai;
 
         let next_gen = self.harness.generation.wrapping_add(1);
         self.last_agent_name = next_resolved.display_name.clone();
@@ -2829,18 +3237,25 @@ impl App {
             self.harness.send(HarnessCommand::Connect);
         }
 
-        let saved_note = if persist_to_config {
-            " and saved to galley.toml"
+        let saved_note = if persist_to_config { " (saved)" } else { "" };
+        let (msg, kind) = if (is_codex && next_resolved.auto_approve) || codex_enabled_in_batch {
+            (
+                format!(
+                    "Switched to {}{model_label} · auto (no sandbox){saved_note}",
+                    next_resolved.id
+                ),
+                ToastKind::Warning,
+            )
         } else {
-            ""
+            (
+                format!(
+                    "Switched to {}{model_label}{auto_label}{saved_note}",
+                    next_resolved.display_name
+                ),
+                ToastKind::Success,
+            )
         };
-        self.set_toast(
-            format!(
-                "Switched AI provider to {}{model_label}{saved_note}",
-                next_resolved.display_name
-            ),
-            ToastKind::Success,
-        );
+        self.set_toast(msg, kind);
         Ok(())
     }
 
@@ -3119,15 +3534,16 @@ mod tests {
         let initial_gen = app.harness.generation;
 
         // M3: failed Ctrl+S persist must leave active provider, generation, and chat untouched
-        let err = app.switch_provider("claude", Some("sonnet".into()), true);
+        let err = app.switch_provider("claude", Some("sonnet".into()), true, true);
         assert!(err.is_err());
         assert_eq!(app.harness.provider.id, "agy");
         assert_eq!(app.project.config.ai.harness, "agy");
+        assert!(!app.harness.provider.auto_approve);
         assert_eq!(app.harness.generation, initial_gen);
         assert_eq!(app.chat_messages.len(), 1);
 
         // L8: selecting the already-active provider & model must not reset chat or bump generation
-        app.switch_provider("agy", None, false).unwrap();
+        app.switch_provider("agy", None, false, false).unwrap();
         assert_eq!(app.harness.generation, initial_gen);
         assert_eq!(app.chat_messages.len(), 1);
 
@@ -3338,6 +3754,362 @@ mod tests {
         );
 
         app.quit();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_toggles_live_approves_pending_permissions_and_persists_via_picker() {
+        let base = std::env::temp_dir().join(format!(
+            "galley-app-auto-mode-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let posts_dir = base.join("posts");
+        fs::create_dir_all(&posts_dir).unwrap();
+        let config_path = base.join("galley.toml");
+        let initial_toml = r#"[site]
+name = "Demo"
+content_dir = "posts"
+
+[frontmatter]
+format = "yaml"
+
+[[frontmatter.fields]]
+name = "title"
+kind = "string"
+
+[preview]
+command = "npm run dev"
+url = "http://localhost:{port}/{slug}"
+default_port = 5173
+
+[ai]
+harness = "My-Mock"
+auto_approve = false
+
+[ai.providers.My-Mock]
+protocol = "acp"
+command = "python3"
+args = ["-u", "-c", "import sys; sys.stdin.read()"]
+
+[ai.providers.codex]
+# Keep codex sandboxed
+auto_approve = false
+"#;
+        fs::write(&config_path, initial_toml).unwrap();
+        let cfg: crate::config::GalleyConfig = toml::from_str(initial_toml).unwrap();
+
+        // H1: Launch with session `--auto` ON, untick Auto for My-Mock, and save with real Ctrl+S.
+        // Disk must keep global auto_approve = false and codex auto_approve = false!
+        let project_h1 = LoadedProject {
+            root: base.clone(),
+            config_path: config_path.clone(),
+            config: cfg.clone(),
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (htx, _hrx) = mpsc::unbounded_channel();
+        let (gtx, _grx) = mpsc::unbounded_channel();
+        let mut app = App::new_with_session_auto(project_h1, true, ptx, htx, gtx).unwrap();
+        assert!(app.harness.provider.auto_approve);
+        assert!(app.project.config.ai.resolve_provider("codex").auto_approve);
+
+        app.chat_messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: "Keep me".into(),
+        });
+
+        // M-B: Under `--auto`, editing ONLY a model and pressing Ctrl+S (without touching Auto)
+        // must NOT leak `auto_approve = true` onto disk for that provider!
+        app.open_provider_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for ch in "fast-model".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        let disk_after_mb = fs::read_to_string(&config_path).unwrap();
+        let parsed_mb: crate::config::GalleyConfig = toml::from_str(&disk_after_mb).unwrap();
+        assert!(!parsed_mb.ai.auto_approve, "--auto leaked to top-level");
+        assert!(
+            !parsed_mb.ai.resolve_provider("My-Mock").auto_approve,
+            "--auto leaked to chosen provider when user only changed model"
+        );
+        assert_eq!(
+            parsed_mb.ai.resolve_provider("My-Mock").model.as_deref(),
+            Some("fast-model")
+        );
+        assert_eq!(
+            parsed_mb.ai.providers.get("codex").and_then(|o| o.auto_approve),
+            Some(false)
+        );
+        // Session itself still keeps Auto ON under `--auto`!
+        assert!(app.harness.provider.auto_approve);
+        let gen_after_model = app.harness.generation;
+
+        // M-A: External edit to galley.toml (adding a custom provider table) must survive Ctrl+S!
+        let externally_edited = format!(
+            "{disk_after_mb}\n[ai.providers.hand-added]\ncommand = \"hand-cli\"\nauto_approve = false\n"
+        );
+        fs::write(&config_path, externally_edited).unwrap();
+
+        // Open picker, untick Auto via Space, save via real Ctrl+S -> preserves hand-added table & codex opt-out
+        app.open_provider_picker();
+        if let Modal::ProviderPicker(ref picker) = app.modal {
+            assert!(picker.selected_auto_approve());
+        } else {
+            panic!("Expected ProviderPicker");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        assert!(!app.harness.provider.auto_approve);
+        // Same backend -> did not restart harness
+        assert_eq!(app.harness.generation, gen_after_model);
+
+        let disk_after_h1 = fs::read_to_string(&config_path).unwrap();
+        let parsed_h1: crate::config::GalleyConfig = toml::from_str(&disk_after_h1).unwrap();
+        assert!(!parsed_h1.ai.auto_approve, "--auto leaked to top-level config");
+        assert_eq!(
+            parsed_h1.ai.providers.get("codex").and_then(|o| o.auto_approve),
+            Some(false),
+            "codex explicit opt-out was deleted"
+        );
+        assert!(
+            parsed_h1.ai.providers.contains_key("hand-added"),
+            "Ctrl+S deleted an externally hand-added provider table!"
+        );
+        assert!(disk_after_h1.contains("# Keep codex sandboxed"));
+
+        // Low #2: A custom provider whose only setting is `auto_approve = false` stays listed under `--auto`
+        let mut custom_only_cfg = parsed_h1.clone();
+        custom_only_cfg.ai.providers.insert(
+            "OnlyAuto".into(),
+            crate::config::ProviderOverride {
+                auto_approve: Some(false),
+                ..Default::default()
+            },
+        );
+        custom_only_cfg.ai.set_all_auto_approve(true);
+        assert!(
+            custom_only_cfg
+                .ai
+                .list_providers()
+                .iter()
+                .any(|p| p.display_name == "OnlyAuto"),
+            "Custom provider with only auto_approve disappeared under --auto"
+        );
+
+        // M-D: Ctrl+Y must NEVER confirm a destructive dialog (ConfirmDelete)
+        fs::write(posts_dir.join("keep.md"), "---\ntitle: Keep\n---\n\nBody\n").unwrap();
+        app.reload_posts(None);
+        assert_eq!(app.posts.len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::ConfirmDelete { .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(app.modal, Modal::ConfirmDelete { .. }),
+            "Ctrl+Y must not confirm delete modal!"
+        );
+        assert_eq!(app.posts.len(), 1, "Ctrl+Y deleted the post!");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.modal, Modal::None);
+
+        // Ctrl+Y toggles Auto ON in normal mode without opening chat; Ctrl+A does not toggle Auto
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(!app.harness.provider.auto_approve);
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(!app.chat_open);
+        assert!(app.harness.provider.auto_approve);
+        assert_eq!(app.harness.generation, gen_after_model);
+
+        // M1: Late PermissionRequest arriving while auto_approve is ON must NOT queue
+        app.on_harness_event((
+            app.harness.generation,
+            HarnessEvent::PermissionRequest {
+                request_id: serde_json::json!(42),
+                title: "Late edit".into(),
+                kind: "edit".into(),
+                options: vec![PermissionOption {
+                    option_id: "allow_late".into(),
+                    name: "Allow".into(),
+                    kind: "allow_once".into(),
+                }],
+            },
+        ));
+        assert!(
+            app.pending_permissions.is_empty(),
+            "Late permission request should auto-approve instead of queueing"
+        );
+
+        // Toggle Auto OFF with Ctrl+Y, then test Enter in Provider Picker (real key)
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(!app.harness.provider.auto_approve);
+        app.open_provider_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, Modal::None);
+        assert!(app.harness.provider.auto_approve);
+        assert_eq!(app.harness.generation, gen_after_model);
+
+        // Multi-provider batch toggle in Provider Picker: mark multiple rows with Space and save once,
+        // then toggle all with `a` and save once!
+        app.open_provider_picker();
+        // Currently on My-Mock (index 4, auto=true); toggle My-Mock OFF, move to agy (0) and toggle ON,
+        // move to claude (1) and toggle ON, move back to My-Mock (4) and press Ctrl+S once.
+        let (len, mock_idx, agy_idx, claude_idx) = if let Modal::ProviderPicker(ref picker) = app.modal {
+            let m = picker.providers.iter().position(|p| p.id == "my-mock").unwrap();
+            let a = picker.providers.iter().position(|p| p.id == "agy").unwrap();
+            let c = picker.providers.iter().position(|p| p.id == "claude").unwrap();
+            assert_eq!(picker.selected, m);
+            (picker.providers.len(), m, a, c)
+        } else {
+            panic!("Expected ProviderPicker");
+        };
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // My-Mock -> OFF
+        // Step to agy
+        let steps_to_agy = (agy_idx + len - mock_idx) % len;
+        for _ in 0..steps_to_agy {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // agy -> OFF (was ON from --auto)
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // agy -> ON (touched!)
+        // Step to claude
+        let steps_to_claude = (claude_idx + len - agy_idx) % len;
+        for _ in 0..steps_to_claude {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // claude -> OFF
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // claude -> ON (touched!)
+        // Return to My-Mock so we stay on the installed mock provider and save all 3 in one Ctrl+S
+        let steps_back = (mock_idx + len - claude_idx) % len;
+        for _ in 0..steps_back {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        let batch_disk: crate::config::GalleyConfig =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(!batch_disk.ai.resolve_provider("My-Mock").auto_approve);
+        assert!(batch_disk.ai.resolve_provider("agy").auto_approve);
+        assert!(batch_disk.ai.resolve_provider("claude").auto_approve);
+        assert!(!batch_disk.ai.resolve_provider("codex").auto_approve);
+
+        // Toggle all with `a` -> enables every provider (including My-Mock and codex), then Ctrl+S saves all at once
+        app.open_provider_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        if let Modal::ProviderPicker(ref picker) = app.modal {
+            assert_eq!(picker.enabled_auto_count(), picker.providers.len());
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        let all_on_disk: crate::config::GalleyConfig =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(all_on_disk.ai.resolve_provider("My-Mock").auto_approve);
+        assert!(all_on_disk.ai.resolve_provider("agy").auto_approve);
+        assert!(all_on_disk.ai.resolve_provider("claude").auto_approve);
+        assert!(all_on_disk.ai.resolve_provider("codex").auto_approve);
+        assert!(all_on_disk.ai.resolve_provider("opencode").auto_approve);
+
+        // Toggle all again with `a` -> disables every provider in one shot
+        app.open_provider_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        if let Modal::ProviderPicker(ref picker) = app.modal {
+            assert_eq!(picker.enabled_auto_count(), 0);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, Modal::None);
+        let all_off_disk: crate::config::GalleyConfig =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(!all_off_disk.ai.resolve_provider("My-Mock").auto_approve);
+        assert!(!all_off_disk.ai.resolve_provider("agy").auto_approve);
+        assert!(!all_off_disk.ai.resolve_provider("claude").auto_approve);
+        assert!(!all_off_disk.ai.resolve_provider("codex").auto_approve);
+        assert!(!all_off_disk.ai.resolve_provider("opencode").auto_approve);
+
+        app.quit();
+
+        // End-to-end test: pressing `[A]` on a real mock ACP permission prompt actually sends
+        // RespondPermission so the agent finishes the turn!
+        let mock_script = r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgy"}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s1"}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":9,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"s1",
+                "toolCall":{"title":"Edit post.md","kind":"edit"},
+                "options":[
+                    {"optionId":"allow_real","name":"Allow","kind":"allow_once"},
+                    {"optionId":"reject_real","name":"Reject","kind":"reject_once"}
+                ]
+            }
+        }), flush=True)
+        resp = json.loads(sys.stdin.readline())
+        assert resp["id"] == 9
+        assert resp["result"]["outcome"]["optionId"] == "allow_real"
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"approved-ok"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        let mut cfg2 = detect_config(&base);
+        cfg2.site.content_dir = "posts".into();
+        cfg2.ai.harness = "mock-acp".into();
+        cfg2.ai.command = Some("python3".into());
+        cfg2.ai.args = Some(vec!["-u".into(), "-c".into(), mock_script.into()]);
+        fs::write(posts_dir.join("demo.md"), "---\ntitle: Demo\n---\n\nHi\n").unwrap();
+        let project2 = LoadedProject {
+            root: base.clone(),
+            config_path: config_path.clone(),
+            config: cfg2,
+        };
+        let (ptx2, _prx2) = mpsc::unbounded_channel();
+        let (htx2, mut hrx2) = mpsc::unbounded_channel();
+        let (gtx2, _grx2) = mpsc::unbounded_channel();
+        let mut app2 = App::new(project2, ptx2, htx2, gtx2).unwrap();
+
+        // Open chat & send prompt
+        app2.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(4), hrx2.recv()).await {
+            app2.on_harness_event(ev);
+            if matches!(app2.harness_status, HarnessStatus::Ready { .. }) {
+                break;
+            }
+        }
+        app2.chat_input = "Polish".into();
+        app2.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        // Wait for PermissionRequest, then press `A` to auto-approve & turn Auto ON
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(4), hrx2.recv()).await {
+            app2.on_harness_event(ev);
+            if !app2.pending_permissions.is_empty() {
+                app2.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+                assert!(app2.harness.provider.auto_approve);
+                assert!(app2.pending_permissions.is_empty());
+            }
+            if app2.chat_messages.iter().any(|m| m.content.contains("approved-ok")) {
+                break;
+            }
+        }
+        assert!(
+            app2.chat_messages
+                .iter()
+                .any(|m| m.content.contains("approved-ok")),
+            "[A] must send RespondPermission so the agent completes the turn"
+        );
+
+        app2.quit();
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -49,6 +49,7 @@ pub enum HarnessCommand {
         request_id: Value,
         option_id: Option<String>,
     },
+    SetAutoApprove(bool),
     Cancel,
     ResetSession,
     Shutdown,

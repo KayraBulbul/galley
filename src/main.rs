@@ -38,6 +38,10 @@ struct Cli {
     #[arg(long)]
     model: Option<String>,
 
+    /// Auto-approve AI tool and edit permission requests for this session
+    #[arg(long, visible_alias = "auto-approve")]
+    auto: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -106,7 +110,7 @@ async fn main() -> Result<()> {
                     .ai
                     .set_active_provider(&current, ModelUpdate::Set(Some(model)));
             }
-            tui::run(project).await
+            tui::run(project, cli.auto).await
         }
     }
 }

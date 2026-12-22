@@ -131,33 +131,53 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         ),
     };
 
-    // Prioritize AI pill + status pills over preview pill on narrow terminals
+    // Build prioritized right pills: (display_order, keep_priority, span)
+    // Display left-to-right: [status] [preview] [auto] [ai]
+    // Drop lowest priority first when width is tight: preview (0) -> status (1) -> auto (2) -> ai (3)
+    let mut entries: Vec<(usize, u8, Span<'static>)> = Vec::new();
+    let mut order = 0usize;
+    for p in pills {
+        entries.push((order, 1, p));
+        order += 1;
+    }
+    entries.push((order, 0, preview_pill));
+    order += 1;
+    if app.harness.provider.auto_approve {
+        entries.push((order, 2, Span::styled(" AUTO ", theme::pill(Mocha::PEACH))));
+        order += 1;
+    } else if app.auto_off_pending_next_turn() {
+        entries.push((order, 2, Span::styled(" AUTO… ", theme::pill(Mocha::YELLOW))));
+        order += 1;
+    }
+    entries.push((order, 3, ai_pill));
+
     let max_right = (area.width as usize) / 2;
+    let total_width = |items: &[(usize, u8, Span<'static>)]| -> usize {
+        items.iter().map(|(_, _, s)| s.width()).sum::<usize>() + items.len().saturating_sub(1)
+    };
+    while entries.len() > 1 && total_width(&entries) > max_right {
+        if let Some((drop_idx, _)) = entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (ord, prio, _))| (*prio, *ord))
+        {
+            entries.remove(drop_idx);
+        } else {
+            break;
+        }
+    }
+
     let mut right_spans: Vec<Span<'static>> = Vec::new();
     let mut right_w = 0usize;
-
-    // Candidate order: special status pills, preview pill, AI pill — keep AI always if possible
-    let mut candidates = Vec::new();
-    candidates.extend(pills);
-    candidates.push(preview_pill);
-    candidates.push(ai_pill);
-
-    // Try adding all; if over budget, drop preview pill first, then older status pills
-    let total_w: usize = candidates.iter().map(|s| s.width()).sum::<usize>()
-        + candidates.len().saturating_sub(1);
-    if total_w <= max_right {
-        for (i, p) in candidates.into_iter().enumerate() {
-            if i > 0 {
-                right_spans.push(Span::raw(" "));
-                right_w += 1;
-            }
-            right_w += p.width();
-            right_spans.push(p);
+    for (i, (_, _, p)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            right_spans.push(Span::raw(" "));
+            right_w += 1;
         }
-    } else if let Some(last) = candidates.pop() {
-        right_w = last.width().min(max_right);
-        right_spans.push(last);
+        right_w += p.width();
+        right_spans.push(p);
     }
+    right_w = right_w.min(max_right);
 
     let left_budget = (area.width as usize).saturating_sub(right_w + 1);
     let mut left_spans = vec![Span::styled(" galley ", theme::pill(Mocha::MAUVE))];
@@ -708,15 +728,37 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
         Some(model) => format!(" AI ({} · {}) ", app.harness.provider.id, model),
         None => format!(" AI ({}) ", app.harness.provider.id),
     };
+    let auto_badge: Option<(&'static str, ratatui::style::Color)> =
+        if app.harness.provider.auto_approve {
+            Some((" AUTO ", Mocha::PEACH))
+        } else if app.auto_off_pending_next_turn() {
+            Some((" AUTO… ", Mocha::YELLOW))
+        } else {
+            None
+        };
+    let show_auto_badge = auto_badge.is_some() && area.width >= 14;
+    let badge_reserve = if show_auto_badge {
+        auto_badge.map(|(t, _)| t.width() + 3).unwrap_or(2)
+    } else {
+        2
+    };
+    let title_budget = area.width.saturating_sub(badge_reserve as u16) as usize;
+    let mut title_spans = vec![Span::styled(
+        truncate_ellipsis(&drawer_title, title_budget),
+        if focused {
+            theme::title_focused()
+        } else {
+            theme::title_unfocused()
+        },
+    )];
+    if show_auto_badge
+        && let Some((badge_text, badge_color)) = auto_badge
+    {
+        title_spans.push(Span::styled(badge_text, theme::pill(badge_color)));
+        title_spans.push(Span::raw(" "));
+    }
     let block = Block::default()
-        .title(Span::styled(
-            truncate_ellipsis(&drawer_title, area.width.saturating_sub(2) as usize),
-            if focused {
-                theme::title_focused()
-            } else {
-                theme::title_unfocused()
-            },
-        ))
+        .title(Line::from(title_spans))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(if focused {
@@ -733,7 +775,7 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    // Build permission bar first so we know its exact wrapped height and prioritize it over transcript
+    // Build permission bar first so we know its exact wrapped height and always reserve space for options
     let perm_widget_and_h = app.pending_permissions.front().map(|perm| {
         let queue_suffix = if app.pending_permissions.len() > 1 {
             format!(" (+{})", app.pending_permissions.len() - 1)
@@ -742,25 +784,47 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
         };
         let has_allow_once = pick_allow_option(&perm.options, false).is_some();
         let has_allow_always = pick_allow_option(&perm.options, true).is_some();
-        let compact = inner.width < 34;
-        let opts_line = if compact {
+        let perm_inner_w = inner.width.saturating_sub(2).max(1);
+
+        // Compact self-explanatory single-token labels (no internal spaces so tokens never split).
+        let compact_opts_line = {
             let mut spans = Vec::new();
+            let push_sep = |s: &mut Vec<Span<'static>>| {
+                if !s.is_empty() {
+                    s.push(Span::raw(" "));
+                }
+            };
             if has_allow_once {
                 spans.push(Span::styled("[y]", theme::success_style()));
-                spans.push(Span::raw("/"));
+                spans.push(Span::styled("es", Style::default().fg(Mocha::SUBTEXT1)));
             }
             if has_allow_always {
+                push_sep(&mut spans);
                 spans.push(Span::styled(
                     "[a]",
                     Style::default()
                         .fg(Mocha::BLUE)
                         .add_modifier(Modifier::BOLD),
                 ));
-                spans.push(Span::raw("/"));
+                spans.push(Span::styled("lways", Style::default().fg(Mocha::SUBTEXT1)));
             }
+            if has_allow_once {
+                push_sep(&mut spans);
+                spans.push(Span::styled(
+                    "[A]",
+                    Style::default()
+                        .fg(Mocha::PEACH)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled("uto", Style::default().fg(Mocha::SUBTEXT1)));
+            }
+            push_sep(&mut spans);
             spans.push(Span::styled("[n]", theme::error_style()));
+            spans.push(Span::styled("o", Style::default().fg(Mocha::SUBTEXT1)));
             Line::from(spans)
-        } else {
+        };
+
+        let wide_opts_line = {
             let allow_once_label = perm
                 .options
                 .iter()
@@ -779,52 +843,120 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
                 .find(|o| o.kind.starts_with("reject"))
                 .map(|o| o.name.as_str())
                 .unwrap_or("Reject");
+            // Cap each label and join badge+label with NBSP so pairs never split or hide `[A]`/`[n]`.
+            let cap = |s: &str| truncate_ellipsis(&sanitize_single_line(s), 16).replace(' ', "\u{00a0}");
             let mut spans = Vec::new();
+            let push_sep = |s: &mut Vec<Span<'static>>| {
+                if !s.is_empty() {
+                    s.push(Span::raw("  "));
+                }
+            };
             if has_allow_once {
-                spans.push(Span::styled("[y] ", theme::success_style()));
+                spans.push(Span::styled("[y]\u{00a0}", theme::success_style()));
                 spans.push(Span::styled(
-                    format!("{allow_once_label}  "),
+                    cap(allow_once_label),
                     Style::default().fg(Mocha::SUBTEXT1),
                 ));
             }
             if has_allow_always {
+                push_sep(&mut spans);
                 spans.push(Span::styled(
-                    "[a] ",
+                    "[a]\u{00a0}",
                     Style::default()
                         .fg(Mocha::BLUE)
                         .add_modifier(Modifier::BOLD),
                 ));
                 spans.push(Span::styled(
-                    format!("{allow_always_label}  "),
+                    cap(allow_always_label),
                     Style::default().fg(Mocha::SUBTEXT1),
                 ));
             }
-            spans.push(Span::styled("[n] ", theme::error_style()));
+            if has_allow_once {
+                push_sep(&mut spans);
+                spans.push(Span::styled(
+                    "[A]\u{00a0}",
+                    Style::default()
+                        .fg(Mocha::PEACH)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled("Auto", Style::default().fg(Mocha::SUBTEXT1)));
+            }
+            push_sep(&mut spans);
+            spans.push(Span::styled("[n]\u{00a0}", theme::error_style()));
             spans.push(Span::styled(
-                reject_label.to_string(),
+                cap(reject_label),
                 Style::default().fg(Mocha::SUBTEXT1),
             ));
             Line::from(spans)
         };
 
-        let perm_lines = vec![
-            Line::from(Span::styled(
-                format!("{} ({})", perm.title, perm.kind),
-                Style::default().fg(Mocha::TEXT),
-            )),
-            opts_line,
-        ];
-        let perm_para = Paragraph::new(perm_lines).wrap(Wrap { trim: true });
-        let content_h = perm_para
-            .line_count(inner.width.saturating_sub(2).max(1))
-            .min(6) as u16;
-        let total_h = (content_h + 2).min(inner.height.saturating_sub(3).max(3));
-        (perm_para, queue_suffix, total_h)
+        let title_para = Paragraph::new(Line::from(Span::styled(
+            format!("{} ({})", sanitize_single_line(&perm.title), perm.kind),
+            Style::default().fg(Mocha::TEXT),
+        )))
+        .wrap(Wrap { trim: true });
+
+        let max_perm_total = inner.height.saturating_sub(3).max(3);
+        let max_inner_h = max_perm_total.saturating_sub(2).max(1);
+
+        // Ultra-compact fallback for tiny drawers (e.g. 40x12) so every key stays visible.
+        let tiny_opts_line = {
+            let mut spans = Vec::new();
+            let push_sep = |s: &mut Vec<Span<'static>>| {
+                if !s.is_empty() {
+                    s.push(Span::raw(" "));
+                }
+            };
+            if has_allow_once {
+                spans.push(Span::styled("[y]", theme::success_style()));
+            }
+            if has_allow_always {
+                push_sep(&mut spans);
+                spans.push(Span::styled(
+                    "[a]",
+                    Style::default()
+                        .fg(Mocha::BLUE)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            if has_allow_once {
+                push_sep(&mut spans);
+                spans.push(Span::styled(
+                    "[A]",
+                    Style::default()
+                        .fg(Mocha::PEACH)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            push_sep(&mut spans);
+            spans.push(Span::styled("[n]", theme::error_style()));
+            Line::from(spans)
+        };
+
+        let wide_para = Paragraph::new(wide_opts_line).wrap(Wrap { trim: true });
+        let compact_para = Paragraph::new(compact_opts_line).wrap(Wrap { trim: true });
+        let tiny_para = Paragraph::new(tiny_opts_line).wrap(Wrap { trim: true });
+        let wide_lines = wide_para.line_count(perm_inner_w);
+        let compact_lines = compact_para.line_count(perm_inner_w);
+        let opts_para = if perm_inner_w >= 34 && wide_lines <= 2 && wide_lines <= max_inner_h as usize
+        {
+            wide_para
+        } else if compact_lines <= max_inner_h as usize {
+            compact_para
+        } else {
+            tiny_para
+        };
+
+        let opts_h = (opts_para.line_count(perm_inner_w).max(1) as u16).min(max_inner_h);
+        let title_budget_h = max_inner_h.saturating_sub(opts_h);
+        let title_h = (title_para.line_count(perm_inner_w).clamp(1, 3) as u16).min(title_budget_h);
+        let total_h = (title_h + opts_h + 2).min(max_perm_total);
+        (title_para, opts_para, title_h, opts_h, queue_suffix, total_h)
     });
 
     let perm_height = perm_widget_and_h
         .as_ref()
-        .map(|(_, _, h)| *h)
+        .map(|(_, _, _, _, _, h)| *h)
         .unwrap_or(0);
 
     // Give permission bar and prompt box priority over transcript (`Min(0)`) on short terminals
@@ -957,7 +1089,7 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(transcript.scroll((scroll, 0)), layout[0]);
     }
 
-    if let Some((perm_para, queue_suffix, _)) = perm_widget_and_h {
+    if let Some((title_para, opts_para, title_h, opts_h, queue_suffix, _)) = perm_widget_and_h {
         let perm_block = Block::default()
             .title(Span::styled(
                 format!(" Permission{queue_suffix} "),
@@ -967,7 +1099,16 @@ fn draw_chat_drawer(frame: &mut Frame, app: &App, area: Rect) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Mocha::PEACH))
             .style(Style::default().bg(Mocha::MANTLE));
-        frame.render_widget(perm_para.block(perm_block), layout[1]);
+        let perm_inner = perm_block.inner(layout[1]);
+        frame.render_widget(perm_block, layout[1]);
+        let perm_split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(title_h), Constraint::Length(opts_h)])
+            .split(perm_inner);
+        if title_h > 0 {
+            frame.render_widget(title_para, perm_split[0]);
+        }
+        frame.render_widget(opts_para, perm_split[1]);
     }
 
     // Horizontally scrolling prompt input so the end of what you're typing and the `▌` cursor are ALWAYS visible!
@@ -1481,7 +1622,7 @@ fn draw_provider_picker_modal(
         .min(area.width.saturating_sub(2) as u32) as u16;
     let list_rows = picker.providers.len().clamp(3, 8) as u16;
     let err_h = if picker.error.is_some() { 1 } else { 0 };
-    // Borders (2) + list + spacer (1) + model label (1) + model input (1) + spacer (1) + err + footer (1)
+    // Borders (2) + list + breathing row (1) + model (2) + auto row (1) + err + footer (1)
     let popup_h = (list_rows + 7 + err_h)
         .min(area.height.saturating_sub(2))
         .max(9);
@@ -1503,7 +1644,8 @@ fn draw_provider_picker_modal(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(3),        // Provider list
-            Constraint::Length(3),     // Model override input
+            Constraint::Length(2),     // Model override label + input
+            Constraint::Length(1),     // Auto-approve toggle row
             Constraint::Length(err_h), // Pinned error row
             Constraint::Length(1),     // Footer
         ])
@@ -1597,6 +1739,17 @@ fn draw_provider_picker_modal(
             Style::default().fg(status_fg).bg(row_bg),
         ));
 
+        if p.auto_approve && used_w + 7 <= inner_w {
+            used_w += 7;
+            spans.push(Span::styled(
+                " [auto]",
+                Style::default()
+                    .fg(Mocha::PEACH)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
         if let Some(m) = &p.model {
             let avail = inner_w.saturating_sub(used_w + 4);
             if avail >= 3 {
@@ -1659,31 +1812,98 @@ fn draw_provider_picker_modal(
     ];
     frame.render_widget(Paragraph::new(Text::from(model_lines)), chunks[1]);
 
+    // Auto-approve toggle row (shows count across all providers + selected provider state)
+    let selected_auto = picker.selected_auto_approve();
+    let enabled_auto = picker.enabled_auto_count();
+    let total_providers = picker.providers.len();
+    let auto_check = if selected_auto { "[x]" } else { "[ ]" };
+    let auto_state_style = if selected_auto {
+        Style::default()
+            .fg(Mocha::PEACH)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Mocha::OVERLAY1)
+    };
+    let toggle_hint = if picker.editing_model {
+        "Ctrl+Y toggle"
+    } else {
+        "Space toggle · a all"
+    };
+    let auto_w = chunks[2].width;
+    let auto_line = if auto_w >= 54 {
+        let state = if selected_auto { " On " } else { " Off" };
+        Line::from(vec![
+            Span::styled(
+                format!("Auto ({enabled_auto}/{total_providers}): "),
+                Style::default().fg(Mocha::SUBTEXT0),
+            ),
+            Span::styled(auto_check, auto_state_style),
+            Span::styled(format!("{state} · {toggle_hint}"), auto_state_style),
+        ])
+    } else if auto_w >= 38 {
+        let state = if selected_auto { " On" } else { " Off" };
+        let short_hint = if picker.editing_model { "^Y" } else { "Spc/a" };
+        Line::from(vec![
+            Span::styled(
+                format!("Auto ({enabled_auto}/{total_providers}): "),
+                Style::default().fg(Mocha::SUBTEXT0),
+            ),
+            Span::styled(auto_check, auto_state_style),
+            Span::styled(format!("{state} ({short_hint})"), auto_state_style),
+        ])
+    } else {
+        let short_hint = if picker.editing_model { "^Y" } else { "Spc/a" };
+        Line::from(vec![
+            Span::styled(
+                format!("Auto {enabled_auto}/{total_providers}: "),
+                Style::default().fg(Mocha::SUBTEXT0),
+            ),
+            Span::styled(auto_check, auto_state_style),
+            Span::styled(format!(" ({short_hint})"), auto_state_style),
+        ])
+    };
+    frame.render_widget(Paragraph::new(auto_line), chunks[2]);
+
     if let Some(err) = &picker.error {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_ellipsis(&format!(" {err}"), chunks[2].width as usize),
+                truncate_ellipsis(&format!(" {err}"), chunks[3].width as usize),
                 theme::error_style(),
             ))),
-            chunks[2],
+            chunks[3],
         );
     }
 
-    let footer = if chunks[3].width >= 58 {
+    let auto_key_wide = if picker.editing_model { " Ctrl+Y " } else { " Space " };
+    let auto_key_mid = if picker.editing_model { "^Y" } else { "Space" };
+    let auto_key_narrow = if picker.editing_model { "^Y" } else { "Spc/a" };
+    let tab_label_wide = if picker.editing_model { " List  " } else { " Model  " };
+    let tab_label_mid = if picker.editing_model { " List " } else { " Model " };
+    let tab_label_narrow = if picker.editing_model { " Lst " } else { " Mdl " };
+
+    let footer = if !picker.editing_model && chunks[4].width >= 72 {
         Line::from(vec![
             Span::styled(" Enter ", theme::key_hint()),
             Span::styled(" Switch  ", theme::subtext()),
+            Span::styled(" Space ", theme::key_hint()),
+            Span::styled(" Auto  ", theme::subtext()),
+            Span::styled(" a ", theme::key_hint()),
+            Span::styled(" All  ", theme::subtext()),
             Span::styled(" Tab ", theme::key_hint()),
             Span::styled(" Model  ", theme::subtext()),
             Span::styled(" Ctrl+S ", theme::key_hint()),
-            Span::styled(" Save default  ", theme::subtext()),
+            Span::styled(" Save  ", theme::subtext()),
             Span::styled(" Esc ", theme::key_hint()),
             Span::styled(" Cancel", theme::subtext()),
         ])
-    } else {
+    } else if !picker.editing_model && chunks[4].width >= 60 {
         Line::from(vec![
             Span::styled("Enter", theme::key_hint()),
             Span::styled(" Use ", theme::subtext()),
+            Span::styled("Space", theme::key_hint()),
+            Span::styled(" Auto ", theme::subtext()),
+            Span::styled("a", theme::key_hint()),
+            Span::styled(" All ", theme::subtext()),
             Span::styled("Tab", theme::key_hint()),
             Span::styled(" Model ", theme::subtext()),
             Span::styled("^S", theme::key_hint()),
@@ -1691,8 +1911,56 @@ fn draw_provider_picker_modal(
             Span::styled("Esc", theme::key_hint()),
             Span::styled(" Close", theme::subtext()),
         ])
+    } else if picker.editing_model && chunks[4].width >= 68 {
+        Line::from(vec![
+            Span::styled(" Enter ", theme::key_hint()),
+            Span::styled(" Switch  ", theme::subtext()),
+            Span::styled(auto_key_wide, theme::key_hint()),
+            Span::styled(" Auto  ", theme::subtext()),
+            Span::styled(" Tab ", theme::key_hint()),
+            Span::styled(tab_label_wide, theme::subtext()),
+            Span::styled(" Ctrl+S ", theme::key_hint()),
+            Span::styled(" Save  ", theme::subtext()),
+            Span::styled(" Esc ", theme::key_hint()),
+            Span::styled(" Cancel", theme::subtext()),
+        ])
+    } else if chunks[4].width >= 52 {
+        Line::from(vec![
+            Span::styled("Enter", theme::key_hint()),
+            Span::styled(" Use ", theme::subtext()),
+            Span::styled(auto_key_mid, theme::key_hint()),
+            Span::styled(" Auto ", theme::subtext()),
+            Span::styled("Tab", theme::key_hint()),
+            Span::styled(tab_label_mid, theme::subtext()),
+            Span::styled("^S", theme::key_hint()),
+            Span::styled(" Save ", theme::subtext()),
+            Span::styled("Esc", theme::key_hint()),
+            Span::styled(" Close", theme::subtext()),
+        ])
+    } else if chunks[4].width >= 40 {
+        Line::from(vec![
+            Span::styled("Enter", theme::key_hint()),
+            Span::styled(" Use ", theme::subtext()),
+            Span::styled(auto_key_narrow, theme::key_hint()),
+            Span::styled(" Auto ", theme::subtext()),
+            Span::styled("Tab", theme::key_hint()),
+            Span::styled(tab_label_narrow, theme::subtext()),
+            Span::styled("^S", theme::key_hint()),
+            Span::styled(" Save ", theme::subtext()),
+            Span::styled("Esc", theme::key_hint()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("Enter", theme::key_hint()),
+            Span::styled(" Use ", theme::subtext()),
+            Span::styled(auto_key_narrow, theme::key_hint()),
+            Span::styled(" Auto ", theme::subtext()),
+            Span::styled("^S", theme::key_hint()),
+            Span::styled(" Save ", theme::subtext()),
+            Span::styled("Esc", theme::key_hint()),
+        ])
     };
-    frame.render_widget(Paragraph::new(footer), chunks[3]);
+    frame.render_widget(Paragraph::new(footer), chunks[4]);
 }
 
 fn draw_git_publish_modal(
@@ -2496,7 +2764,9 @@ fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         ("", ""),
         ("AI Assistant", ""),
         ("a", "Open/focus AI chat drawer (or close when focused)"),
-        ("P / Ctrl+p", "Switch AI provider (agy, claude, codex, opencode) & model"),
+        ("Ctrl+y", "Toggle Auto mode for active AI provider"),
+        ("A (on prompt)", "Enable Auto mode & approve pending prompts"),
+        ("P / Ctrl+p", "Switch AI provider, model, and auto-approve mode"),
         ("v", "Inspect unified diff hunks of AI edits"),
         ("u", "Revert last AI turn (with confirmation)"),
         ("Ctrl+r (in chat)", "Start a fresh AI session"),
@@ -2614,19 +2884,28 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("PgUp/Dn", "scroll"),
         ]
     } else if app.focus == FocusPane::Chat && app.chat_open {
-        let mut chat_hints = vec![("Enter", "send")];
-        if matches!(
+        let mut chat_hints = if matches!(
             app.harness_status,
             HarnessStatus::Thinking | HarnessStatus::Connecting
         ) {
-            chat_hints.push(("^X", "stop"));
-        }
+            vec![("^X", "stop")]
+        } else {
+            vec![("Enter", "send")]
+        };
+        chat_hints.push(("Esc", "close"));
+        chat_hints.push((
+            "^Y",
+            if app.harness.provider.auto_approve {
+                "auto*"
+            } else {
+                "auto"
+            },
+        ));
         chat_hints.extend([
-            ("Esc", "close"),
             ("^P", "provider"),
             ("^R", "reset"),
-            ("F5", "reconnect"),
             ("Tab", "pane"),
+            ("F5", "reconnect"),
         ]);
         chat_hints
     } else {
@@ -2918,6 +3197,7 @@ mod tests {
             (82, 24),
             (105, 30),
             (120, 36),
+            (160, 45),
         ] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
@@ -2940,7 +3220,98 @@ mod tests {
             app.filter_active = false;
 
             app.chat_open = true;
+            app.focus = FocusPane::Chat;
+            app.harness_status = HarnessStatus::Thinking;
             terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 40 && h >= 12 {
+                let buf = terminal.backend().buffer();
+                let footer_row: String = (0..w).map(|x| buf[(x, h - 1)].symbol()).collect();
+                assert!(
+                    footer_row.contains("Esc") && footer_row.contains("close"),
+                    "Chat footer missing Esc close while thinking at {w}x{h}: {footer_row}"
+                );
+            }
+            if w >= 80 && h >= 24 {
+                let buf = terminal.backend().buffer();
+                let footer_row: String = (0..w).map(|x| buf[(x, h - 1)].symbol()).collect();
+                assert!(
+                    footer_row.contains("Tab") && footer_row.contains("pane"),
+                    "Chat footer missing Tab pane at {w}x{h}: {footer_row}"
+                );
+            }
+            app.harness_status = HarnessStatus::Ready {
+                agent_name: "Claude Code".into(),
+            };
+
+            // Render chat drawer with Auto mode ON + long pending permission labels + toast
+            app.harness.provider.auto_approve = true;
+            app.preview.status = PreviewStatus::Running { port: 5173 };
+            app.set_toast("Auto ON · ^P ^S saves", ToastKind::Success);
+            app.pending_permissions.push_back(crate::tui::app::PendingPermission {
+                request_id: serde_json::json!(1),
+                title: "Edit a very long blog post filename in src/content/posts/release-notes.md"
+                    .into(),
+                kind: "edit".into(),
+                options: vec![
+                    crate::harness::PermissionOption {
+                        option_id: "allow_1".into(),
+                        name: "Yes, proceed".into(),
+                        kind: "allow_once".into(),
+                    },
+                    crate::harness::PermissionOption {
+                        option_id: "always_1".into(),
+                        name: "Yes, and don't ask again this session".into(),
+                        kind: "allow_always".into(),
+                    },
+                    crate::harness::PermissionOption {
+                        option_id: "reject_1".into(),
+                        name: "No, and tell Codex what to do differently".into(),
+                        kind: "reject_once".into(),
+                    },
+                ],
+            });
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 40 && h >= 12 {
+                let buf = terminal.backend().buffer();
+                let header_row: String = (0..w).map(|x| buf[(x, 0)].symbol()).collect();
+                let chat_r = app.chat_area.get();
+                let drawer_rendered: String = (chat_r.y..chat_r.y + chat_r.height)
+                    .map(|y| {
+                        (chat_r.x..chat_r.x + chat_r.width)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    header_row.contains("AUTO"),
+                    "Header missing AUTO pill at {w}x{h}: {header_row}"
+                );
+                assert!(
+                    drawer_rendered.contains("[y]")
+                        && drawer_rendered.contains("[a]")
+                        && drawer_rendered.contains("[A]")
+                        && drawer_rendered.contains("[n]"),
+                    "Permission options ([y]/[a]/[A]/[n]) clipped in drawer at {w}x{h}:\n{drawer_rendered}"
+                );
+                if w >= 80 && h >= 24 {
+                    let footer_row: String = (0..w).map(|x| buf[(x, h - 1)].symbol()).collect();
+                    assert!(
+                        footer_row.contains("Auto ON · ^P ^S saves"),
+                        "Auto toast truncated at {w}x{h}: {footer_row}"
+                    );
+                    assert!(
+                        drawer_rendered.contains("[A]uto")
+                            || drawer_rendered.contains("[A]\u{00a0}Auto"),
+                        "Permission [A] Auto label broken/split at {w}x{h}:\n{drawer_rendered}"
+                    );
+                }
+            }
+            app.pending_permissions.clear();
+            app.toast = None;
+            app.preview.status = PreviewStatus::Stopped;
+            app.harness.provider.auto_approve = false;
+            app.focus = FocusPane::Posts;
 
             app.modal = Modal::Help { scroll: 0 };
             terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -2967,6 +3338,21 @@ mod tests {
 
             app.open_provider_picker();
             terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if w >= 40 && h >= 12 {
+                let buf = terminal.backend().buffer();
+                let rendered: String = (0..h)
+                    .map(|y| {
+                        (0..w)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    rendered.contains("Auto (") || rendered.contains("Auto "),
+                    "Provider picker missing Auto row at {w}x{h}:\n{rendered}"
+                );
+            }
             if w >= 60 && h >= 16 {
                 let buf = terminal.backend().buffer();
                 let rendered: String = (0..h)
@@ -2980,6 +3366,10 @@ mod tests {
                 assert!(
                     rendered.contains("Claude Code"),
                     "Provider picker missing Claude Code at {w}x{h}"
+                );
+                assert!(
+                    rendered.contains("Tab"),
+                    "Provider picker missing Tab hint at {w}x{h}:\n{rendered}"
                 );
                 assert!(
                     rendered.contains("installed")

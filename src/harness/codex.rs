@@ -70,7 +70,7 @@ impl Drop for RunningTurn {
 
 pub async fn run_codex_actor(
     cwd: PathBuf,
-    provider: ResolvedProvider,
+    mut provider: ResolvedProvider,
     mut cmd_rx: mpsc::UnboundedReceiver<HarnessCommand>,
     event_tx: mpsc::UnboundedSender<HarnessEvent>,
 ) {
@@ -223,6 +223,9 @@ pub async fn run_codex_actor(
                         }
                     }
                     HarnessCommand::RespondPermission { .. } => {}
+                    HarnessCommand::SetAutoApprove(enabled) => {
+                        provider.auto_approve = enabled;
+                    }
                     HarnessCommand::SendPrompt { text, context } => {
                         if running.is_some() {
                             let _ = event_tx.send(HarnessEvent::Error(
@@ -857,5 +860,70 @@ print(json.dumps({"type":"turn.failed","error":{"message":"Your access token cou
         }
         handle.send(HarnessCommand::Shutdown);
         assert!(saw_auth);
+    }
+
+    #[tokio::test]
+    async fn set_auto_approve_switches_codex_bypass_flag_on_next_resumed_turn() {
+        let script = r#"
+import json, sys
+
+args = sys.argv[1:]
+_ = sys.stdin.read()
+bypass = "--dangerously-bypass-approvals-and-sandbox" in args
+resumed = len(args) > 1 and args[1] == "resume"
+reply = f"bypass={bypass};resumed={resumed}"
+print(json.dumps({"type":"thread.started","thread_id":"codex-live-1"}), flush=True)
+print(json.dumps({"type":"item.completed","item":{"id":"m1","type":"agent_message","text":reply}}), flush=True)
+print(json.dumps({"type":"turn.completed"}), flush=True)
+"#;
+        let provider = ResolvedProvider {
+            id: "codex".into(),
+            display_name: "Codex".into(),
+            protocol: ProviderProtocol::CodexJsonl,
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            model: None,
+            auth_method: None,
+            auto_approve: false,
+            installed: true,
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = HarnessHandle::spawn(PathBuf::from("/tmp"), provider, 1, tx);
+        let ctx = PostContext {
+            slug: "demo".into(),
+            path: PathBuf::from("/tmp/demo.md"),
+            frontmatter_schema: "title: string".into(),
+            custom_instructions: None,
+        };
+
+        handle.send(HarnessCommand::SendPrompt {
+            text: "t1".into(),
+            context: ctx.clone(),
+        });
+        let mut t1 = String::new();
+        while let Ok(Some((_, ev))) = tokio::time::timeout(Duration::from_secs(4), rx.recv()).await {
+            match ev {
+                HarnessEvent::AssistantChunk(c) => t1.push_str(&c),
+                HarnessEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(t1, "bypass=False;resumed=False");
+
+        handle.send(HarnessCommand::SetAutoApprove(true));
+        handle.send(HarnessCommand::SendPrompt {
+            text: "t2".into(),
+            context: ctx,
+        });
+        let mut t2 = String::new();
+        while let Ok(Some((_, ev))) = tokio::time::timeout(Duration::from_secs(4), rx.recv()).await {
+            match ev {
+                HarnessEvent::AssistantChunk(c) => t2.push_str(&c),
+                HarnessEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        handle.send(HarnessCommand::Shutdown);
+        assert_eq!(t2, "bypass=True;resumed=True");
     }
 }

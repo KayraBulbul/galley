@@ -124,6 +124,7 @@ struct Actor {
     active_slug: Option<String>,
     session_primed: bool,
     tried_auth: bool,
+    cancelling: bool,
     queued_prompt: Option<(String, PostContext)>,
     stderr_tail: Vec<String>,
 }
@@ -154,6 +155,7 @@ impl Actor {
             active_slug: None,
             session_primed: false,
             tried_auth: false,
+            cancelling: false,
             queued_prompt: None,
             stderr_tail: Vec::new(),
         }
@@ -189,6 +191,7 @@ impl Actor {
         self.active_slug = None;
         self.pending.clear();
         self.queued_prompt = None;
+        self.cancelling = false;
         self.state = ActorState::Failed;
         let _ = self
             .event_tx
@@ -209,6 +212,7 @@ impl Actor {
         self.active_slug = None;
         self.session_primed = false;
         self.tried_auth = false;
+        self.cancelling = false;
         self.offered_auth_methods.clear();
         self.queued_prompt = initial_prompt;
         self.stderr_tail.clear();
@@ -254,6 +258,7 @@ impl Actor {
         if self.state == ActorState::InTurn
             && let (Some(proc), Some(sid)) = (self.process.as_mut(), self.session_id.as_deref())
         {
+            self.cancelling = true;
             let notif = json!({
                 "jsonrpc": "2.0",
                 "method": "session/cancel",
@@ -267,6 +272,7 @@ impl Actor {
         self.session_id = None;
         self.active_slug = None;
         self.session_primed = false;
+        self.cancelling = false;
         self.state = ActorState::CreatingSession;
 
         let id = self.alloc_id();
@@ -314,6 +320,7 @@ impl Actor {
                     agent_name: self.agent_name.clone(),
                 }));
             } else {
+                self.cancelling = false;
                 self.state = ActorState::InTurn;
                 self.pending.insert(
                     id,
@@ -367,6 +374,9 @@ impl Actor {
                         )));
                     }
                 }
+            }
+            HarnessCommand::SetAutoApprove(enabled) => {
+                self.provider.auto_approve = enabled;
             }
             HarnessCommand::SendPrompt { text, context } => match self.state {
                 ActorState::Disconnected | ActorState::Failed | ActorState::AuthRequired => {
@@ -507,9 +517,11 @@ impl Actor {
         };
 
         if method == "session/request_permission" {
-            // Cancel any permission request arriving while no session is active or belonging to an old session!
+            // Cancel any permission request arriving while no session is active, belonging to an old
+            // session, or after the user requested cancel for the active turn!
             let req_sid = msg.pointer("/params/sessionId").and_then(|v| v.as_str());
-            if self.session_id.is_none() || req_sid != self.session_id.as_deref() {
+            if self.session_id.is_none() || req_sid != self.session_id.as_deref() || self.cancelling
+            {
                 if let Some(proc) = self.process.as_mut() {
                     let _ = proc
                         .send_json(&build_permission_response(request_id, None))
@@ -635,6 +647,7 @@ impl Actor {
                     if self.session_id.as_deref() != Some(session_id.as_str()) {
                         return;
                     }
+                    self.cancelling = false;
                     self.state = ActorState::Idle;
                     let _ = self.event_tx.send(HarnessEvent::Error(message));
                     let _ = self.event_tx.send(HarnessEvent::Status(HarnessStatus::Ready {
@@ -840,6 +853,7 @@ impl Actor {
                     .get("stopReason")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
+                self.cancelling = false;
                 self.state = ActorState::Idle;
                 let _ = self
                     .event_tx
@@ -1210,13 +1224,20 @@ pub fn pick_allow_option(options: &[PermissionOption], always: bool) -> Option<S
                 return false;
             }
             let lower = o.option_id.to_lowercase();
-            if lower.contains("disallow") || lower.contains("deny") || lower.contains("reject") {
+            if lower.contains("disallow")
+                || lower.contains("disapprove")
+                || lower.contains("deny")
+                || lower.contains("reject")
+                || lower.contains("cancel")
+                || lower.contains("refuse")
+                || lower.contains("decline")
+            {
                 return false;
             }
             if always {
                 lower.contains("always")
             } else {
-                lower.contains("allow") || lower.contains("proceed")
+                lower.contains("allow") || lower.contains("proceed") || lower.contains("approve")
             }
         })
         .map(|o| o.option_id.clone())
@@ -1229,8 +1250,17 @@ pub fn pick_reject_option(options: &[PermissionOption]) -> Option<String> {
         .or_else(|| options.iter().find(|o| o.kind.starts_with("reject")))
         .or_else(|| {
             options.iter().find(|o| {
+                if !o.kind.is_empty() && !o.kind.starts_with("reject") {
+                    return false;
+                }
                 let lower = o.option_id.to_lowercase();
-                lower.contains("reject") || lower.contains("deny") || lower.contains("disallow")
+                lower.contains("reject")
+                    || lower.contains("deny")
+                    || lower.contains("disallow")
+                    || lower.contains("disapprove")
+                    || lower.contains("cancel")
+                    || lower.contains("refuse")
+                    || lower.contains("decline")
             })
         })
         .map(|o| o.option_id.clone())
@@ -1284,13 +1314,42 @@ mod tests {
         assert_eq!(pick_allow_option(&opts, true).as_deref(), Some("always"));
         assert_eq!(pick_reject_option(&opts).as_deref(), Some("disallow"));
 
-        // Must NEVER pick "disallow" even if kind is empty
+        // Must NEVER pick "disallow" or "disapprove" even if kind is empty
         let disallow_only = vec![PermissionOption {
             option_id: "disallow".into(),
             name: "Disallow".into(),
             kind: "".into(),
         }];
         assert_eq!(pick_allow_option(&disallow_only, false), None);
+
+        let disapprove_then_approve = vec![
+            PermissionOption {
+                option_id: "disapprove".into(),
+                name: "Disapprove".into(),
+                kind: "".into(),
+            },
+            PermissionOption {
+                option_id: "approve".into(),
+                name: "Approve".into(),
+                kind: "".into(),
+            },
+        ];
+        assert_eq!(
+            pick_allow_option(&disapprove_then_approve, false).as_deref(),
+            Some("approve")
+        );
+        assert_eq!(
+            pick_reject_option(&disapprove_then_approve).as_deref(),
+            Some("disapprove")
+        );
+
+        // pick_reject_option must NEVER pick an option whose kind starts with "allow"
+        let allow_with_cancel_id = vec![PermissionOption {
+            option_id: "allow_cancel_job".into(),
+            name: "Allow cancelling job".into(),
+            kind: "allow_once".into(),
+        }];
+        assert_eq!(pick_reject_option(&allow_with_cancel_id), None);
     }
 
     #[tokio::test]
@@ -1598,5 +1657,233 @@ for raw in sys.stdin:
         }
         handle.send(HarnessCommand::Shutdown);
         assert_eq!(text, "model=openai/gpt-6-astra");
+    }
+
+    #[tokio::test]
+    async fn acp_live_toggle_auto_approve_takes_effect_without_restarting_session() {
+        let script = r#"
+import json, sys
+
+session_count = 0
+turn = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgy"}}}), flush=True)
+    elif method == "session/new":
+        session_count += 1
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":f"s{session_count}"}}), flush=True)
+    elif method == "session/prompt":
+        assert session_count == 1, f"session restarted unexpectedly: {session_count}"
+        turn += 1
+        sid = msg["params"]["sessionId"]
+        perm_id = 100 + turn
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":perm_id,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":sid,
+                "toolCall":{"title":f"Edit turn {turn}","kind":"edit"},
+                "options":[
+                    {"optionId":"allow_once_id","name":"Allow","kind":"allow_once"},
+                    {"optionId":"reject_once_id","name":"Reject","kind":"reject_once"}
+                ]
+            }
+        }), flush=True)
+        resp = json.loads(sys.stdin.readline())
+        assert resp["id"] == perm_id
+        assert resp["result"]["outcome"]["optionId"] == "allow_once_id"
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"turn{turn}-ok"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        let ai_cfg = AiConfig {
+            harness: "mock-acp".to_string(),
+            command: Some("python3".to_string()),
+            args: Some(vec!["-u".to_string(), "-c".to_string(), script.to_string()]),
+            auto_approve: false,
+            ..Default::default()
+        };
+
+        let (handle, mut ev_rx) = spawn_mock_acp(ai_cfg);
+        handle.send(HarnessCommand::Connect);
+        while let Ok(Some((_, ev))) =
+            tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
+        {
+            if matches!(ev, HarnessEvent::Status(HarnessStatus::Ready { .. })) {
+                break;
+            }
+        }
+
+        let ctx = PostContext {
+            slug: "demo".to_string(),
+            path: PathBuf::from("/tmp/demo.md"),
+            frontmatter_schema: "title: string".to_string(),
+            custom_instructions: None,
+        };
+
+        // Turn 1: auto_approve starts false -> must surface PermissionRequest; turn auto_approve ON mid-flight
+        handle.send(HarnessCommand::SendPrompt {
+            text: "First".to_string(),
+            context: ctx.clone(),
+        });
+        let mut saw_perm_t1 = false;
+        while let Ok(Some((_, ev))) =
+            tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
+        {
+            match ev {
+                HarnessEvent::PermissionRequest {
+                    request_id,
+                    options,
+                    ..
+                } => {
+                    saw_perm_t1 = true;
+                    handle.send(HarnessCommand::SetAutoApprove(true));
+                    let chosen = pick_allow_option(&options, false);
+                    handle.send(HarnessCommand::RespondPermission {
+                        request_id,
+                        option_id: chosen,
+                    });
+                }
+                HarnessEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(saw_perm_t1);
+
+        // Turn 2: auto_approve is now true -> must auto-approve silently with zero PermissionRequest events
+        handle.send(HarnessCommand::SendPrompt {
+            text: "Second".to_string(),
+            context: ctx.clone(),
+        });
+        let mut saw_perm_t2 = false;
+        let mut t2_text = String::new();
+        while let Ok(Some((_, ev))) =
+            tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
+        {
+            match ev {
+                HarnessEvent::PermissionRequest { .. } => saw_perm_t2 = true,
+                HarnessEvent::AssistantChunk(c) => t2_text.push_str(&c),
+                HarnessEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(!saw_perm_t2, "Turn 2 should auto-approve silently");
+        assert_eq!(t2_text, "turn2-ok");
+
+        // Turn 3: toggle auto_approve back OFF -> must surface PermissionRequest again on the same session
+        handle.send(HarnessCommand::SetAutoApprove(false));
+        handle.send(HarnessCommand::SendPrompt {
+            text: "Third".to_string(),
+            context: ctx,
+        });
+        let mut saw_perm_t3 = false;
+        while let Ok(Some((_, ev))) =
+            tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
+        {
+            match ev {
+                HarnessEvent::PermissionRequest {
+                    request_id,
+                    options,
+                    ..
+                } => {
+                    saw_perm_t3 = true;
+                    let chosen = pick_allow_option(&options, false);
+                    handle.send(HarnessCommand::RespondPermission {
+                        request_id,
+                        option_id: chosen,
+                    });
+                }
+                HarnessEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        handle.send(HarnessCommand::Shutdown);
+        assert!(saw_perm_t3, "Turn 3 should ask permission again after toggling off");
+    }
+
+    #[tokio::test]
+    async fn acp_cancels_permission_request_after_stop_even_in_auto_mode() {
+        let script = r#"
+import json, sys
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"MockAgy"}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s1"}}), flush=True)
+    elif method == "session/prompt":
+        prompt_id = mid
+        # Emit a chunk so client knows turn is active, then wait for session/cancel
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}), flush=True)
+        cancel_msg = json.loads(sys.stdin.readline())
+        assert cancel_msg.get("method") == "session/cancel"
+        # Now send a late permission request during cancellation -> MUST be cancelled, NOT selected!
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":555,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"s1",
+                "toolCall":{"title":"Late shell cmd","kind":"execute"},
+                "options":[{"optionId":"ok","name":"Allow","kind":"allow_once"}]
+            }
+        }), flush=True)
+        resp = json.loads(sys.stdin.readline())
+        assert resp["id"] == 555
+        assert resp["result"]["outcome"]["outcome"] == "cancelled", f"expected cancelled, got {resp}"
+        print(json.dumps({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"cancelled"}}), flush=True)
+"#;
+        let ai_cfg = AiConfig {
+            harness: "mock-acp".to_string(),
+            command: Some("python3".to_string()),
+            args: Some(vec!["-u".to_string(), "-c".to_string(), script.to_string()]),
+            auto_approve: true,
+            ..Default::default()
+        };
+
+        let (handle, mut ev_rx) = spawn_mock_acp(ai_cfg);
+        handle.send(HarnessCommand::Connect);
+        while let Ok(Some((_, ev))) =
+            tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
+        {
+            if matches!(ev, HarnessEvent::Status(HarnessStatus::Ready { .. })) {
+                break;
+            }
+        }
+
+        handle.send(HarnessCommand::SendPrompt {
+            text: "Run something".to_string(),
+            context: PostContext {
+                slug: "demo".to_string(),
+                path: PathBuf::from("/tmp/demo.md"),
+                frontmatter_schema: "title: string".to_string(),
+                custom_instructions: None,
+            },
+        });
+
+        let mut cancelled_cleanly = false;
+        while let Ok(Some((_, ev))) =
+            tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await
+        {
+            match ev {
+                HarnessEvent::AssistantChunk(_) => {
+                    handle.send(HarnessCommand::Cancel);
+                }
+                HarnessEvent::TurnComplete { stop_reason } => {
+                    assert_eq!(stop_reason.as_deref(), Some("cancelled"));
+                    cancelled_cleanly = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.send(HarnessCommand::Shutdown);
+        assert!(cancelled_cleanly);
     }
 }

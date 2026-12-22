@@ -69,7 +69,7 @@ impl Drop for RunningTurn {
 
 pub async fn run_claude_actor(
     cwd: PathBuf,
-    provider: ResolvedProvider,
+    mut provider: ResolvedProvider,
     mut cmd_rx: mpsc::UnboundedReceiver<HarnessCommand>,
     event_tx: mpsc::UnboundedSender<HarnessEvent>,
 ) {
@@ -209,6 +209,9 @@ pub async fn run_claude_actor(
                         }
                     }
                     HarnessCommand::RespondPermission { .. } => {}
+                    HarnessCommand::SetAutoApprove(enabled) => {
+                        provider.auto_approve = enabled;
+                    }
                     HarnessCommand::SendPrompt { text, context } => {
                         if running.is_some() {
                             let _ = event_tx.send(HarnessEvent::Error(
@@ -852,5 +855,69 @@ sys.stdout.flush()
         handle.send(HarnessCommand::Shutdown);
         assert_eq!(text, "xxxxxxxxEND");
         assert!(!saw_auth_required);
+    }
+
+    #[tokio::test]
+    async fn set_auto_approve_switches_permission_mode_on_next_resumed_turn() {
+        let script = r#"
+import json, sys
+
+args = sys.argv[1:]
+_ = sys.stdin.read()
+mode = args[args.index("--permission-mode") + 1]
+resumed = "--resume" in args
+reply = f"mode={mode};resumed={resumed}"
+print(json.dumps({"type":"system","subtype":"init","session_id":"claude-live-1"}), flush=True)
+print(json.dumps({"type":"result","is_error":False,"stop_reason":"end_turn","session_id":"claude-live-1","result":reply}), flush=True)
+"#;
+        let provider = ResolvedProvider {
+            id: "claude".into(),
+            display_name: "Claude Code".into(),
+            protocol: ProviderProtocol::ClaudeStreamJson,
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            model: None,
+            auth_method: None,
+            auto_approve: false,
+            installed: true,
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = HarnessHandle::spawn(PathBuf::from("/tmp"), provider, 1, tx);
+        let ctx = PostContext {
+            slug: "demo".into(),
+            path: PathBuf::from("/tmp/demo.md"),
+            frontmatter_schema: "title: string".into(),
+            custom_instructions: None,
+        };
+
+        handle.send(HarnessCommand::SendPrompt {
+            text: "t1".into(),
+            context: ctx.clone(),
+        });
+        let mut t1 = String::new();
+        while let Ok(Some((_, ev))) = tokio::time::timeout(Duration::from_secs(4), rx.recv()).await {
+            match ev {
+                HarnessEvent::AssistantChunk(c) => t1.push_str(&c),
+                HarnessEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(t1, "mode=acceptEdits;resumed=False");
+
+        handle.send(HarnessCommand::SetAutoApprove(true));
+        handle.send(HarnessCommand::SendPrompt {
+            text: "t2".into(),
+            context: ctx,
+        });
+        let mut t2 = String::new();
+        while let Ok(Some((_, ev))) = tokio::time::timeout(Duration::from_secs(4), rx.recv()).await {
+            match ev {
+                HarnessEvent::AssistantChunk(c) => t2.push_str(&c),
+                HarnessEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        handle.send(HarnessCommand::Shutdown);
+        assert_eq!(t2, "mode=bypassPermissions;resumed=True");
     }
 }
