@@ -2345,7 +2345,7 @@ impl App {
                 let Some(item) = state.items.get(state.selected).cloned() else {
                     return true;
                 };
-                let content_dir = self.project.content_path();
+                let content_dir = self.project.content_path_matching(item.content_dir.as_deref());
                 match restore_trashed_post(&self.project.root, &content_dir, &item) {
                     Ok(restored_path) => {
                         self.reload_posts(Some(&restored_path));
@@ -2359,6 +2359,7 @@ impl App {
                             .display()
                             .to_string();
                         let hidden_note = if !self.filter_query.is_empty()
+                            && content_dir == self.project.content_path()
                             && self.selected_post().is_none_or(|p| p.path != restored_path)
                         {
                             " (hidden by '/' filter)"
@@ -3232,9 +3233,15 @@ mod tests {
         assert_eq!(slugs(&app), ["two", "ten", "new"]);
         assert_eq!(app.selected_post().unwrap().path, base.join("projects/new.md"));
 
+        // A trashed project goes back to the projects, even when restored from the devlogs.
+        press(&mut app, "dy");
+        assert_eq!(slugs(&app), ["two", "ten"]);
         press(&mut app, "s");
         assert_eq!(slugs(&app), ["hello"]);
         assert_eq!(app.selected_post().unwrap().path, hello);
+        press(&mut app, "Tr");
+        assert_eq!(slugs(&app), ["hello"]);
+        assert!(base.join("projects/new.md").is_file());
         app.quit();
         let _ = fs::remove_dir_all(&base);
     }

@@ -699,6 +699,8 @@ const LEGACY_TITLE_PROBE_BYTES: u64 = 4 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TrashMeta {
+    /// Content folder the post came from, relative to the repository (absent in older sidecars).
+    content_dir: Option<String>,
     original_rel_path: Option<String>,
     slug: String,
     title: String,
@@ -712,6 +714,7 @@ pub struct TrashedPost {
     pub slug: String,
     pub title: String,
     pub trashed_at: String,
+    pub content_dir: Option<PathBuf>,
     pub original_rel_path: Option<PathBuf>,
     pub size_bytes: u64,
     sort_ts_ms: i64,
@@ -870,7 +873,9 @@ pub fn trash_post(
             .with_context(|| format!("Failed to remove {}", post_path.display()))?;
     }
 
+    let content_dir = content_dir.strip_prefix(repo_root).unwrap_or(content_dir);
     let meta = TrashMeta {
+        content_dir: Some(content_dir.to_string_lossy().into_owned()),
         original_rel_path,
         slug: slug.to_string(),
         title: if title.trim().is_empty() { slug } else { title }.to_string(),
@@ -913,20 +918,20 @@ pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec
         let (fallback_ts, fallback_slug, sort_ts_ms, sort_seq) =
             parse_trash_filename(fname, mtime);
 
-        let (slug, title, trashed_at, original_rel_path) = match sidecar {
+        let (slug, title, trashed_at, content_dir, original_rel_path) = match sidecar {
             Some(m) => {
                 let rel = m
                     .original_rel_path
                     .map(PathBuf::from)
                     .filter(|p| is_safe_rel_path(p));
-                (m.slug, m.title, m.trashed_at, rel)
+                (m.slug, m.title, m.trashed_at, m.content_dir.map(PathBuf::from), rel)
             }
             None => {
                 let probe = read_capped_preview(&path, LEGACY_TITLE_PROBE_BYTES);
                 let title =
                     parse_post_str(fallback_slug.clone(), path.clone(), probe, mtime, config)
                         .title();
-                (fallback_slug, title, fallback_ts, None)
+                (fallback_slug, title, fallback_ts, None, None)
             }
         };
 
@@ -937,6 +942,7 @@ pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec
             slug,
             title,
             trashed_at,
+            content_dir,
             original_rel_path,
             size_bytes: file_meta.len(),
             sort_ts_ms,
@@ -1737,6 +1743,7 @@ mod tests {
             slug: "evil".into(),
             title: "Evil".into(),
             trashed_at: String::new(),
+            content_dir: None,
             original_rel_path: None,
             size_bytes: 0,
             sort_ts_ms: 0,

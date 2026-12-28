@@ -516,6 +516,17 @@ impl LoadedProject {
         self.root.join(&self.config.site.content_dir)
     }
 
+    /// The configured content folder matching `dir`, or the one on screen if there is none.
+    pub fn content_path_matching(&self, dir: Option<&Path>) -> PathBuf {
+        let wanted = dir.map(|dir| self.root.join(dir));
+        self.config
+            .collections
+            .iter()
+            .map(|collection| self.root.join(&collection.content_dir))
+            .find(|path| Some(path) == wanted.as_ref())
+            .unwrap_or_else(|| self.content_path())
+    }
+
     /// The post's browser URL, with `{port}` left in until the dev server's port is known.
     pub fn preview_url_for(&self, slug: &str) -> String {
         self.config.preview.url.replace("{slug}", slug)
