@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::mem::swap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -19,12 +20,54 @@ pub struct GalleyConfig {
     pub preview: PreviewConfig,
     #[serde(default)]
     pub ai: AiConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<CollectionConfig>,
+}
+
+impl GalleyConfig {
+    /// Swap the first of `collections` into the top-level settings, which always describe the
+    /// collection on screen, and move the previous one to the back of the list.
+    pub fn next_collection(&mut self) {
+        if self.collections.is_empty() {
+            return;
+        }
+        let mut entry = self.collections.remove(0);
+        swap(&mut entry.name, &mut self.site.label);
+        swap(&mut entry.content_dir, &mut self.site.content_dir);
+        swap(&mut entry.sort_by, &mut self.site.sort_by);
+        swap(&mut entry.sort_desc, &mut self.site.sort_desc);
+        swap(&mut entry.url, &mut self.preview.url);
+        swap(&mut entry.template, &mut self.template.body);
+        swap(&mut entry.fields, &mut self.frontmatter.fields);
+        self.collections.push(entry);
+    }
+}
+
+/// Another content folder (e.g. projects next to a devlog) with its own schema, template and URL.
+/// It shares the site's file extension, frontmatter format and quoting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionConfig {
+    pub name: String,
+    pub content_dir: String,
+    #[serde(default = "default_sort_by")]
+    pub sort_by: String,
+    #[serde(default = "default_true")]
+    pub sort_desc: bool,
+    pub url: String,
+    #[serde(default)]
+    pub template: String,
+    #[serde(default = "default_fields")]
+    pub fields: Vec<FieldSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
     pub name: String,
+    /// What the posts in `content_dir` are called in the sidebar.
+    #[serde(default = "default_label")]
+    pub label: String,
     pub content_dir: String,
     #[serde(default = "default_extension")]
     pub extension: String,
@@ -432,6 +475,10 @@ fn default_extension() -> String {
     "md".to_string()
 }
 
+fn default_label() -> String {
+    "Devlogs".to_string()
+}
+
 fn default_sort_by() -> String {
     "date".to_string()
 }
@@ -469,12 +516,9 @@ impl LoadedProject {
         self.root.join(&self.config.site.content_dir)
     }
 
-    pub fn preview_url_for(&self, slug: &str, port: u16) -> String {
-        self.config
-            .preview
-            .url
-            .replace("{port}", &port.to_string())
-            .replace("{slug}", slug)
+    /// The post's browser URL, with `{port}` left in until the dev server's port is known.
+    pub fn preview_url_for(&self, slug: &str) -> String {
+        self.config.preview.url.replace("{slug}", slug)
     }
 }
 
@@ -525,17 +569,17 @@ pub fn validate_config(config: &GalleyConfig) -> Result<()> {
             config.site.extension
         );
     }
-    let mut seen = BTreeSet::new();
-    for field in &config.frontmatter.fields {
-        if !is_field_name(&field.name) {
-            bail!(
-                "frontmatter field name '{}' must contain only ASCII letters, digits, '_' or '-'",
-                field.name
-            );
+    validate_fields(&config.frontmatter.fields)?;
+    let mut dirs = BTreeSet::from([Path::new(&config.site.content_dir)]);
+    for collection in &config.collections {
+        let name = &collection.name;
+        if name.trim().is_empty() || collection.content_dir.trim().is_empty() {
+            bail!("every [[collections]] entry needs a name and a content_dir");
         }
-        if !seen.insert(&field.name) {
-            bail!("duplicate frontmatter field: {}", field.name);
+        if !dirs.insert(Path::new(&collection.content_dir)) {
+            bail!("collection '{name}' uses the same content_dir as another collection");
         }
+        validate_fields(&collection.fields).with_context(|| format!("in collection '{name}'"))?;
     }
     if let Some(re) = &config.preview.port_regex {
         let compiled =
@@ -544,6 +588,22 @@ pub fn validate_config(config: &GalleyConfig) -> Result<()> {
             bail!(
                 "preview.port_regex must contain a capture group for the port number, e.g. `localhost:(\\d+)`"
             );
+        }
+    }
+    Ok(())
+}
+
+fn validate_fields(fields: &[FieldSpec]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for field in fields {
+        if !is_field_name(&field.name) {
+            bail!(
+                "frontmatter field name '{}' must contain only ASCII letters, digits, '_' or '-'",
+                field.name
+            );
+        }
+        if !seen.insert(&field.name) {
+            bail!("duplicate frontmatter field: {}", field.name);
         }
     }
     Ok(())
@@ -595,6 +655,7 @@ pub fn detect_config(root: &Path) -> GalleyConfig {
     GalleyConfig {
         site: SiteConfig {
             name: site_name,
+            label: default_label(),
             content_dir: content_dir.to_string(),
             extension: extension.to_string(),
             sort_by: default_sort_by(),
@@ -604,6 +665,7 @@ pub fn detect_config(root: &Path) -> GalleyConfig {
         template: TemplateConfig::default(),
         preview: infer_preview(&canonical, content_dir),
         ai: AiConfig::default(),
+        collections: Vec::new(),
     }
 }
 
@@ -1340,6 +1402,37 @@ providers = { claude-code = { model = "opus" } }
         assert_eq!(alias_reloaded.ai.active_provider().model.as_deref(), Some("opus"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collections_rotate_through_the_top_level_settings_and_are_validated() {
+        let mut cfg = detect_config(Path::new("/tmp/nonexistent-site"));
+        cfg.next_collection();
+        assert_eq!(cfg.site.label, "Devlogs");
+
+        let projects: CollectionConfig = toml::from_str(
+            "name = 'Projects'\ncontent_dir = 'projects'\nurl = 'http://localhost:{port}/projects/{slug}'\nfields = [{ name = 'order', kind = 'number' }]",
+        )
+        .unwrap();
+        cfg.collections.push(projects.clone());
+        assert!(validate_config(&cfg).is_ok());
+        let original = toml::to_string(&cfg).unwrap();
+
+        cfg.next_collection();
+        assert_eq!(cfg.site.label, "Projects");
+        assert_eq!(cfg.site.content_dir, "projects");
+        assert_eq!(cfg.preview.url, projects.url);
+        assert_eq!(cfg.frontmatter.fields[0].name, "order");
+        assert_eq!(cfg.collections[0].name, "Devlogs");
+        cfg.next_collection();
+        assert_eq!(toml::to_string(&cfg).unwrap(), original);
+
+        cfg.collections.push(projects);
+        assert!(validate_config(&cfg).is_err(), "duplicate content_dir");
+        cfg.collections.pop();
+        let field = cfg.collections[0].fields[0].clone();
+        cfg.collections[0].fields.push(field);
+        assert!(validate_config(&cfg).is_err(), "duplicate field");
     }
 
     #[test]

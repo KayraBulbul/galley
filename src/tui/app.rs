@@ -456,6 +456,7 @@ pub struct App {
     // Preview server
     pub preview: PreviewServer,
     pub preview_tx: mpsc::UnboundedSender<PreviewEvent>,
+    /// URL to open once the dev server is up (still containing `{port}`) and when it was requested.
     pub pending_browser_open: Option<(String, Instant)>,
 
     // AI Chat (multi-provider harness)
@@ -747,7 +748,7 @@ impl App {
         }
 
         // Only fire browser fallback if the server is STILL starting
-        if let Some((slug, started)) = self.pending_browser_open.clone()
+        if let Some((url, started)) = self.pending_browser_open.clone()
             && started.elapsed() >= Duration::from_secs(4)
         {
             self.pending_browser_open = None;
@@ -755,7 +756,7 @@ impl App {
                 let port = self
                     .preview
                     .active_port(self.project.config.preview.default_port);
-                self.open_post_url(&slug, port);
+                self.open_url(&url, port);
             }
         }
 
@@ -788,8 +789,8 @@ impl App {
                     format!("Preview server running on http://localhost:{port}"),
                     ToastKind::Success,
                 );
-                if let Some((slug, _)) = self.pending_browser_open.take() {
-                    self.open_post_url(&slug, port);
+                if let Some((url, _)) = self.pending_browser_open.take() {
+                    self.open_url(&url, port);
                 }
             }
         }
@@ -1208,6 +1209,7 @@ impl App {
                 None => self.warn_no_post(),
             },
             KeyCode::Char('u') => self.prompt_revert_selected(),
+            KeyCode::Char('s') => self.switch_collection(),
             KeyCode::Char('R') => {
                 self.reload_posts(None);
                 self.set_toast("Reloaded posts from disk", ToastKind::Info);
@@ -2771,14 +2773,14 @@ impl App {
         let Some(post) = self.selected_post() else {
             return self.warn_no_post();
         };
-        let slug = post.slug.clone();
+        let url = self.project.preview_url_for(&post.slug);
 
         match self.preview.status {
             PreviewStatus::Running { port } => {
-                self.open_post_url(&slug, port);
+                self.open_url(&url, port);
             }
             PreviewStatus::Starting => {
-                self.pending_browser_open = Some((slug, Instant::now()));
+                self.pending_browser_open = Some((url, Instant::now()));
                 self.set_toast(
                     "Waiting for dev server port, will open browser...",
                     ToastKind::Info,
@@ -2787,7 +2789,7 @@ impl App {
             PreviewStatus::Stopped | PreviewStatus::Failed(_) => {
                 match self.start_preview() {
                     Ok(()) => {
-                        self.pending_browser_open = Some((slug, Instant::now()));
+                        self.pending_browser_open = Some((url, Instant::now()));
                         self.set_toast(
                             "Starting dev server — browser will open once ready...",
                             ToastKind::Info,
@@ -2799,8 +2801,8 @@ impl App {
         }
     }
 
-    fn open_post_url(&mut self, slug: &str, port: u16) {
-        let url = self.project.preview_url_for(slug, port);
+    fn open_url(&mut self, url: &str, port: u16) {
+        let url = url.replace("{port}", &port.to_string());
         match open_in_browser(&url) {
             Ok(()) => self.set_toast(format!("Opened {url}"), ToastKind::Success),
             Err(err) => self.set_toast(err.to_string(), ToastKind::Error),
@@ -2812,23 +2814,27 @@ impl App {
             return;
         };
         self.reload_post_by_path(&path);
-        if let Some(post) = self.posts.iter().find(|p| p.path == path) {
-            let slug = post.slug.clone();
-            let current_raw = post.raw.clone();
-            if let Some(stack) = self.snapshots.get_mut(&path)
-                && let Some(top) = stack.last_mut()
-            {
-                if current_raw != top.before_raw {
-                    top.after_raw = Some(current_raw);
-                    if notify_on_change {
-                        self.set_toast(
-                            format!("AI updated {slug} — press [v] for diff or [u] to revert"),
-                            ToastKind::Success,
-                        );
-                    }
-                } else {
-                    stack.pop();
+        // The user may have switched to another collection while the AI was working.
+        let current = match self.posts.iter().find(|p| p.path == path) {
+            Some(post) => Some((post.slug.clone(), post.raw.clone())),
+            None => fs::read_to_string(&path)
+                .ok()
+                .map(|raw| (path.file_stem().unwrap_or_default().to_string_lossy().into(), raw)),
+        };
+        if let Some((slug, current_raw)) = current
+            && let Some(stack) = self.snapshots.get_mut(&path)
+            && let Some(top) = stack.last_mut()
+        {
+            if current_raw != top.before_raw {
+                top.after_raw = Some(current_raw);
+                if notify_on_change {
+                    self.set_toast(
+                        format!("AI updated {slug} — press [v] for diff or [u] to revert"),
+                        ToastKind::Success,
+                    );
                 }
+            } else {
+                stack.pop();
             }
         }
     }
@@ -2908,6 +2914,22 @@ impl App {
             }
             Err(err) => self.set_toast(err.to_string(), ToastKind::Error),
         }
+    }
+
+    /// Show the next collection from `galley.toml` (e.g. go from devlogs to projects).
+    fn switch_collection(&mut self) {
+        if self.project.config.collections.is_empty() {
+            self.set_toast("No other [[collections]] in galley.toml", ToastKind::Info);
+            return;
+        }
+        self.project.config.next_collection();
+        self.posts.clear();
+        self.filtered_indices.clear();
+        self.filter_query.clear();
+        self.selected_idx = 0;
+        self.list_state = ListState::default();
+        self.preview_scroll = 0;
+        self.reload_posts(None);
     }
 
     fn select_post(&mut self, target: usize) {
@@ -3129,6 +3151,92 @@ mod tests {
         }
 
         app.quit();
+    }
+
+    /// A site with one devlog and two projects, whose sort order is numeric.
+    fn two_collection_app(name: &str) -> (App, PathBuf) {
+        let base = std::env::temp_dir().join(format!("galley-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for (path, raw) in [
+            ("posts/hello.md", "---\ntitle: Hello\ndate: 2026-01-01\n---\n\nHi\n"),
+            ("projects/ten.md", "---\ntitle: Ten\ntechnologies: Go\norder: 10\n---\n\nT\n"),
+            ("projects/two.md", "---\ntitle: Two\ntechnologies: Rust\norder: 2\n---\n\nT\n"),
+        ] {
+            let path = base.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, raw).unwrap();
+        }
+        let mut config = detect_config(&base);
+        config.collections = vec![
+            toml::from_str(
+                r#"
+                name = "Projects"
+                content_dir = "projects"
+                sort_by = "order"
+                sort_desc = false
+                url = "http://localhost:{port}/projects/{slug}"
+                fields = [
+                    { name = "title", required = true },
+                    { name = "technologies", kind = "list" },
+                    { name = "order", kind = "number" },
+                ]
+                "#,
+            )
+            .unwrap(),
+        ];
+        let project = LoadedProject {
+            root: base.clone(),
+            config_path: base.join("galley.toml"),
+            config,
+        };
+        let (ptx, _) = mpsc::unbounded_channel();
+        let (htx, _) = mpsc::unbounded_channel();
+        let (gtx, _) = mpsc::unbounded_channel();
+        (App::new(project, ptx, htx, gtx).unwrap(), base)
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+    }
+
+    fn slugs(app: &App) -> Vec<&str> {
+        app.posts.iter().map(|p| p.slug.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn switching_collections_changes_the_list_schema_url_and_new_post_folder() {
+        let (mut app, base) = two_collection_app("switch");
+        assert_eq!(slugs(&app), ["hello"]);
+
+        // An AI turn that ends after its post left the screen still records what the AI changed.
+        let hello = base.join("posts/hello.md");
+        let before_raw = app.posts[0].raw.clone();
+        app.snapshots.insert(
+            hello.clone(),
+            vec![PostSnapshot { before_raw, after_raw: None }],
+        );
+        app.active_turn_path = Some(hello.clone());
+
+        press(&mut app, "s");
+        assert_eq!(slugs(&app), ["two", "ten"]);
+        assert_eq!(app.posts[0].tags(), ["Rust"]);
+        assert_eq!(app.project.preview_url_for("two"), "http://localhost:{port}/projects/two");
+        fs::write(&hello, "---\ntitle: Hello\n---\n\nEdited\n").unwrap();
+        app.finalize_active_snapshot(true);
+        assert!(app.snapshots[&hello][0].after_raw.as_deref().unwrap().contains("Edited"));
+
+        press(&mut app, "nNew");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(slugs(&app), ["two", "ten", "new"]);
+        assert_eq!(app.selected_post().unwrap().path, base.join("projects/new.md"));
+
+        press(&mut app, "s");
+        assert_eq!(slugs(&app), ["hello"]);
+        assert_eq!(app.selected_post().unwrap().path, hello);
+        app.quit();
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

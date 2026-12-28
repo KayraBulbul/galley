@@ -103,10 +103,12 @@ impl Post {
         self.field_str("description")
     }
 
+    /// The post's `tags` or `categories`, or else its first list field (e.g. `technologies`).
     pub fn tags(&self) -> Vec<String> {
         self.fields
             .iter()
             .find(|(k, _)| k == "tags" || k == "categories")
+            .or_else(|| self.fields.iter().find(|(_, v)| matches!(v, FieldValue::List(_))))
             .map(|(_, v)| v.as_list())
             .unwrap_or_default()
     }
