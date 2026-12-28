@@ -92,7 +92,7 @@ struct CliActor<T> {
     err_tx: UnboundedSender<(u64, String)>,
 
     session_id: Option<String>,
-    active_slug: Option<String>,
+    active_path: Option<PathBuf>,
     running: Option<RunningTurn<T>>,
     next_turn_id: u64,
     stderr_tail: Vec<String>,
@@ -113,7 +113,7 @@ pub async fn run_cli_actor<T: CliTurn>(
         out_tx,
         err_tx,
         session_id: None,
-        active_slug: None,
+        active_path: None,
         running: None,
         next_turn_id: 1,
         stderr_tail: Vec::new(),
@@ -168,7 +168,7 @@ impl<T: CliTurn> CliActor<T> {
                     self.events.turn_complete(None);
                 }
                 self.session_id = None;
-                self.active_slug = None;
+                self.active_path = None;
                 self.events.ready();
             }
             HarnessCommand::Cancel => {
@@ -194,9 +194,9 @@ impl<T: CliTurn> CliActor<T> {
             return;
         }
 
-        if self.active_slug.as_ref() != Some(&context.slug) {
+        if self.active_path.as_ref() != Some(&context.path) {
             self.session_id = None;
-            self.active_slug = Some(context.slug.clone());
+            self.active_path = Some(context.path.clone());
         }
         let prompt = if self.session_id.is_none() {
             build_contextual_prompt(&text, &context)

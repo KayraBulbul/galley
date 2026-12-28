@@ -252,21 +252,30 @@ print(json.dumps({"type":"result","is_error":False,"stop_reason":"end_turn","ses
         assert_eq!(t1_text, "First turn ok");
         assert!(saw_tool_done);
 
-        // Turn 2 (must pass --resume claude-sess-42)
-        handle.send(HarnessCommand::SendPrompt {
-            text: "Now fix conclusion".into(),
-            context: ctx,
-        });
-        let mut t2_text = String::new();
-        while let Ok(Some((_, ev))) = tokio::time::timeout(Duration::from_secs(4), rx.recv()).await {
-            match ev {
-                HarnessEvent::AssistantChunk(c) => t2_text.push_str(&c),
-                HarnessEvent::TurnComplete { .. } => break,
-                _ => {}
+        // Turn 2 must pass --resume claude-sess-42. Turn 3 is about another file with the same slug
+        // (e.g. a project named like a devlog), so it must start a new session.
+        let other = PostContext {
+            path: PathBuf::from("/tmp/projects/demo.md"),
+            ..ctx.clone()
+        };
+        for (context, expected) in [(ctx, "Second turn ok"), (other, "First turn ok")] {
+            handle.send(HarnessCommand::SendPrompt {
+                text: "Now fix conclusion".into(),
+                context,
+            });
+            let mut reply = String::new();
+            while let Ok(Some((_, ev))) =
+                tokio::time::timeout(Duration::from_secs(4), rx.recv()).await
+            {
+                match ev {
+                    HarnessEvent::AssistantChunk(c) => reply.push_str(&c),
+                    HarnessEvent::TurnComplete { .. } => break,
+                    _ => {}
+                }
             }
+            assert_eq!(reply, expected);
         }
         handle.send(HarnessCommand::Shutdown);
-        assert_eq!(t2_text, "Second turn ok");
     }
 
     #[tokio::test]
