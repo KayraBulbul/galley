@@ -90,6 +90,7 @@ pub enum FieldKind {
     #[default]
     String,
     Date,
+    Number,
     List,
     Bool,
 }

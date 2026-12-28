@@ -78,8 +78,12 @@ impl Post {
         self.fields.iter().find(|(k, _)| k == name).map(|(_, v)| v)
     }
 
+    fn field_display(&self, name: &str) -> Cow<'_, str> {
+        self.field(name).map(FieldValue::display).unwrap_or_default()
+    }
+
     pub fn field_str(&self, name: &str) -> String {
-        self.field(name).map(FieldValue::as_display_string).unwrap_or_default()
+        self.field_display(name).into_owned()
     }
 
     pub fn title(&self) -> String {
@@ -267,12 +271,21 @@ fn derive_slug_from_path(content_dir: &Path, file_path: &Path) -> String {
 pub fn sort_posts(posts: &mut [Post], config: &GalleyConfig) {
     let key = &config.site.sort_by;
     let desc = config.site.sort_desc;
+    let numeric = config
+        .frontmatter
+        .fields
+        .iter()
+        .any(|f| f.name == *key && f.kind == FieldKind::Number);
     posts.sort_by(|a, b| {
-        let ord = a
-            .field(key)
-            .map(FieldValue::display)
-            .unwrap_or_default()
-            .cmp(&b.field(key).map(FieldValue::display).unwrap_or_default())
+        let (a_val, b_val) = (a.field_display(key), b.field_display(key));
+        let by_value = if numeric {
+            // Posts without a number count as the largest.
+            let number = |val: &str| parse_number(val).unwrap_or(f64::INFINITY);
+            number(&a_val).total_cmp(&number(&b_val))
+        } else {
+            a_val.cmp(&b_val)
+        };
+        let ord = by_value
             .then_with(|| a.slug.cmp(&b.slug))
             .then_with(|| a.path.cmp(&b.path));
         if desc { ord.reverse() } else { ord }
@@ -426,6 +439,11 @@ fn patch_toml_frontmatter(
                     && let Ok(dt) = trimmed.parse::<toml_edit::Datetime>()
                 {
                     TomlValue::from(dt)
+                } else if spec.kind == FieldKind::Number
+                    && !doc.get(key).is_some_and(Item::is_str)
+                    && let Some(n) = parse_number(trimmed)
+                {
+                    trimmed.parse::<i64>().map_or(TomlValue::from(n), TomlValue::from)
                 } else {
                     TomlValue::from(trimmed)
                 }
@@ -528,7 +546,7 @@ fn is_yaml_continuation_line(line: &str, allow_flush_list: bool) -> bool {
 
 fn format_yaml_field_line(spec: &FieldSpec, val: &FieldValue, quote_mode: QuoteMode) -> String {
     let value = match val {
-        FieldValue::Text(s) if spec.kind == FieldKind::Date => {
+        FieldValue::Text(s) if matches!(spec.kind, FieldKind::Date | FieldKind::Number) => {
             s.trim().replace(['\r', '\n'], " ")
         }
         FieldValue::Text(s) => format_yaml_scalar(s.trim(), quote_mode),
@@ -1247,7 +1265,7 @@ pub fn render_template(config: &GalleyConfig, title: &str, slug: &str, date: &st
 
 pub fn empty_field_value(kind: FieldKind) -> FieldValue {
     match kind {
-        FieldKind::String | FieldKind::Date => FieldValue::Text(String::new()),
+        FieldKind::String | FieldKind::Date | FieldKind::Number => FieldValue::Text(String::new()),
         FieldKind::List => FieldValue::List(Vec::new()),
         FieldKind::Bool => FieldValue::Bool(false),
     }
@@ -1257,10 +1275,17 @@ pub fn default_field_value(spec: &FieldSpec) -> FieldValue {
     let default = spec.default.as_deref().unwrap_or_default();
     match spec.kind {
         FieldKind::Date if default == "today" => FieldValue::Text(today_iso()),
-        FieldKind::Date | FieldKind::String => FieldValue::Text(default.to_string()),
+        FieldKind::Date | FieldKind::String | FieldKind::Number => {
+            FieldValue::Text(default.to_string())
+        }
         FieldKind::List => FieldValue::List(parse_csv_list(default)),
         FieldKind::Bool => FieldValue::Bool(default == "true"),
     }
+}
+
+/// Parse a finite number, rejecting the `inf` and `nan` spellings Rust also accepts.
+pub fn parse_number(s: &str) -> Option<f64> {
+    s.trim().parse().ok().filter(|n: &f64| n.is_finite())
 }
 
 pub fn today_iso() -> String {
@@ -1431,7 +1456,9 @@ fn parse_yaml_fields<'a>(fm: &str, specs: &'a [FieldSpec]) -> ParsedFields<'a> {
         .filter_map(|spec| {
             let raw_val = raw_values.get(spec.name.as_str())?;
             let val = match spec.kind {
-                FieldKind::String | FieldKind::Date => FieldValue::Text(unquote(raw_val)),
+                FieldKind::String | FieldKind::Date | FieldKind::Number => {
+                    FieldValue::Text(unquote(raw_val))
+                }
                 FieldKind::Bool => FieldValue::Bool(raw_val.eq_ignore_ascii_case("true")),
                 FieldKind::List => FieldValue::List(parse_list_value(raw_val)),
             };
@@ -1449,7 +1476,7 @@ fn yaml_value_to_field(val: &YamlValue, kind: FieldKind) -> FieldValue {
         }
         (FieldKind::List, YamlValue::String(s)) => FieldValue::List(parse_csv_list(s)),
         (FieldKind::Bool | FieldKind::List, _) | (_, YamlValue::Null) => empty_field_value(kind),
-        (FieldKind::String | FieldKind::Date, _) => {
+        (FieldKind::String | FieldKind::Date | FieldKind::Number, _) => {
             let text = yaml_scalar_to_string(val)
                 .or_else(|| serde_yaml_ng::to_string(val).ok())
                 .unwrap_or_default();
@@ -1591,6 +1618,43 @@ mod tests {
         cfg.frontmatter.quote_strings = QuoteMode::Never;
         let never_out = serialize_post_surgical(Some(&orig), &updated, None, &cfg).unwrap();
         assert!(never_out.contains("title: Rust: a story\n"));
+    }
+
+    #[test]
+    fn number_fields_sort_numerically_and_stay_unquoted() {
+        let mut cfg = detect_config(Path::new("/tmp/none"));
+        cfg.frontmatter.fields.push(FieldSpec {
+            name: "order".into(),
+            kind: FieldKind::Number,
+            required: false,
+            default: None,
+            style: ListStyle::Csv,
+        });
+        cfg.site.sort_by = "order".into();
+        cfg.site.sort_desc = false;
+        let parse = |slug: &str, raw: &str| {
+            parse_post_str(slug.into(), PathBuf::from(slug), raw, None, &cfg)
+        };
+
+        let mut posts = vec![
+            parse("none", "---\ntitle: None\n---\n"),
+            parse("ten", "---\norder: 10\n---\n"),
+            parse("two", "---\norder: 2\n---\n"),
+        ];
+        sort_posts(&mut posts, &cfg);
+        let slugs: Vec<&str> = posts.iter().map(|p| p.slug.as_str()).collect();
+        assert_eq!(slugs, ["two", "ten", "none"]);
+
+        for (raw, expected) in [
+            ("---\norder: 2\n---\n", "order: 11\n"),
+            ("+++\norder = 2\n+++\n", "order = 11\n"),
+        ] {
+            let orig = parse("p", raw);
+            let mut updated = orig.clone();
+            updated.fields.last_mut().unwrap().1 = FieldValue::Text("11".into());
+            let out = serialize_post_surgical(Some(&orig), &updated, None, &cfg).unwrap();
+            assert!(out.contains(expected), "{out}");
+        }
     }
 
     #[test]
