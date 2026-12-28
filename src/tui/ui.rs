@@ -359,8 +359,9 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
 fn draw_posts_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == FocusPane::Posts && app.inline_editor.is_none();
 
+    let label = sanitize_single_line(&app.project.config.site.label);
     let mut title_spans = vec![Span::styled(
-        format!(" Devlogs ({}/{}) ", app.filtered_indices.len(), app.posts.len()),
+        format!(" {label} ({}/{}) ", app.filtered_indices.len(), app.posts.len()),
         title_style(focused),
     )];
 
@@ -372,6 +373,11 @@ fn draw_posts_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
             format!(" /{q_short} "),
             theme::pill(Mocha::PEACH),
         ));
+    } else {
+        for other in &app.project.config.collections {
+            let name = sanitize_single_line(&other.name);
+            title_spans.push(Span::styled(format!("· {name} "), theme::muted()));
+        }
     }
 
     let block = pane(Line::from(title_spans), focused);
@@ -380,9 +386,9 @@ fn draw_posts_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     if app.filtered_indices.is_empty() {
         let empty_msg = if app.posts.is_empty() {
-            "No devlogs yet.\nPress [n] to create one."
+            format!("No {} yet.\nPress [n] to create one.", label.to_lowercase())
         } else {
-            "No matching devlogs.\nPress [Esc] to clear filter."
+            format!("No matching {}.\nPress [Esc] to clear filter.", label.to_lowercase())
         };
         frame.render_widget(
             Paragraph::new(empty_msg)
@@ -626,7 +632,7 @@ fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
     let Some(post) = app.selected_post() else {
         app.max_preview_scroll.set(0);
         frame.render_widget(
-            Paragraph::new("Select or create a devlog ([n]) to preview it here.")
+            Paragraph::new("Select or create a post ([n]) to preview it here.")
                 .style(theme::muted())
                 .wrap(Wrap { trim: true }),
             inner,
@@ -660,29 +666,24 @@ fn draw_preview_pane(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     // Rendered mode: dynamically sized frontmatter card + dedicated 1-row divider + width-aware Markdown body
-    let date = post.date();
+    let separator = Span::styled("  ·  ", theme::fg(Mocha::SURFACE2));
+    let mut facts = Vec::new();
+    if post.fields.iter().any(|(name, _)| name == "date") {
+        let date = Some(post.date()).filter(|d| !d.is_empty());
+        let date = date.unwrap_or_else(|| "No date".to_string());
+        facts.extend([Span::styled(date, theme::fg(Mocha::SAPPHIRE)), separator.clone()]);
+    }
+    facts.extend([
+        Span::styled(format!("{} words", post.word_count()), theme::fg(Mocha::OVERLAY1)),
+        separator,
+        Span::styled(format!("/{}", post.slug), theme::fg(Mocha::OVERLAY1)),
+    ]);
     let mut meta_lines = vec![
         Line::from(Span::styled(
             sanitize_single_line(&post.title()),
             theme::bold(Mocha::MAUVE),
         )),
-        Line::from(vec![
-            Span::styled(
-                if date.is_empty() {
-                    "No date".to_string()
-                } else {
-                    date
-                },
-                theme::fg(Mocha::SAPPHIRE),
-            ),
-            Span::styled("  ·  ", theme::fg(Mocha::SURFACE2)),
-            Span::styled(
-                format!("{} words", post.word_count()),
-                theme::fg(Mocha::OVERLAY1),
-            ),
-            Span::styled("  ·  ", theme::fg(Mocha::SURFACE2)),
-            Span::styled(format!("/{}", post.slug), theme::fg(Mocha::OVERLAY1)),
-        ]),
+        Line::from(facts),
     ];
 
     let description = post.description();
@@ -1008,8 +1009,10 @@ fn draw_form_modal(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, popup);
 
     let title = match form.mode {
-        FormMode::NewPost => " New Devlog ",
-        FormMode::EditMetadata => " Edit Frontmatter ",
+        FormMode::NewPost => {
+            format!(" New in {} ", sanitize_single_line(&app.project.config.site.label))
+        }
+        FormMode::EditMetadata => " Edit Frontmatter ".to_string(),
     };
 
     let block = panel(
@@ -2213,8 +2216,9 @@ fn draw_help_modal(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
         ("j / k / ↑ / ↓", "Move selection or scroll preview"),
         ("PgUp / PgDn / g / G", "Page scroll / jump top or bottom"),
         ("Ctrl+d / Ctrl+u", "Scroll preview down / up faster"),
-        ("Tab / Shift+Tab", "Cycle pane focus (Devlogs → Preview → AI)"),
-        ("/  (Esc to clear)", "Filter devlogs in bottom bar (↑↓ selects live)"),
+        ("Tab / Shift+Tab", "Cycle pane focus (Posts → Preview → AI)"),
+        ("s", "Switch collection (e.g. Devlogs → Projects)"),
+        ("/  (Esc to clear)", "Filter posts in bottom bar (↑↓ selects live)"),
         ("Mouse wheel / click", "Scroll pane under cursor / click to focus"),
         ("", ""),
         ("Writing & Metadata", ""),
@@ -2327,7 +2331,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let in_chat = app.focus == FocusPane::Chat && app.chat_open;
-    let keys: Vec<(&str, &str)> = if app.inline_editor.is_some() {
+    let mut keys: Vec<(&str, &str)> = if app.inline_editor.is_some() {
         vec![
             ("^S", "save"),
             ("Esc", "cancel"),
@@ -2362,6 +2366,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("e", "edit"),
             ("m", "meta"),
             ("/", "find"),
+            ("s", "switch"),
             ("o", "web"),
             ("c", "git"),
             ("T", "trash"),
@@ -2370,6 +2375,10 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("q", "quit"),
         ]
     };
+
+    if app.project.config.collections.is_empty() {
+        keys.retain(|(key, _)| *key != "s");
+    }
 
     let (left_area, toast_area) = if let Some(toast) = &app.toast {
         let toast_w = (toast.text.width() + 3).min((area.width as usize) * 55 / 100);

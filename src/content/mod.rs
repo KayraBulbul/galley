@@ -78,8 +78,12 @@ impl Post {
         self.fields.iter().find(|(k, _)| k == name).map(|(_, v)| v)
     }
 
+    fn field_display(&self, name: &str) -> Cow<'_, str> {
+        self.field(name).map(FieldValue::display).unwrap_or_default()
+    }
+
     pub fn field_str(&self, name: &str) -> String {
-        self.field(name).map(FieldValue::as_display_string).unwrap_or_default()
+        self.field_display(name).into_owned()
     }
 
     pub fn title(&self) -> String {
@@ -99,10 +103,12 @@ impl Post {
         self.field_str("description")
     }
 
+    /// The post's `tags` or `categories`, or else its first list field (e.g. `technologies`).
     pub fn tags(&self) -> Vec<String> {
         self.fields
             .iter()
             .find(|(k, _)| k == "tags" || k == "categories")
+            .or_else(|| self.fields.iter().find(|(_, v)| matches!(v, FieldValue::List(_))))
             .map(|(_, v)| v.as_list())
             .unwrap_or_default()
     }
@@ -267,12 +273,22 @@ fn derive_slug_from_path(content_dir: &Path, file_path: &Path) -> String {
 pub fn sort_posts(posts: &mut [Post], config: &GalleyConfig) {
     let key = &config.site.sort_by;
     let desc = config.site.sort_desc;
+    let numeric = config
+        .frontmatter
+        .fields
+        .iter()
+        .any(|f| f.name == *key && f.kind == FieldKind::Number);
     posts.sort_by(|a, b| {
-        let ord = a
-            .field(key)
-            .map(FieldValue::display)
-            .unwrap_or_default()
-            .cmp(&b.field(key).map(FieldValue::display).unwrap_or_default())
+        let (a_val, b_val) = (a.field_display(key), b.field_display(key));
+        let by_value = if numeric {
+            // Posts without a number go last in either direction.
+            let missing = if desc { f64::NEG_INFINITY } else { f64::INFINITY };
+            let number = |val: &str| parse_number(val).unwrap_or(missing);
+            number(&a_val).total_cmp(&number(&b_val))
+        } else {
+            a_val.cmp(&b_val)
+        };
+        let ord = by_value
             .then_with(|| a.slug.cmp(&b.slug))
             .then_with(|| a.path.cmp(&b.path));
         if desc { ord.reverse() } else { ord }
@@ -418,6 +434,11 @@ fn patch_toml_frontmatter(
 
     for (spec, val) in changed_fields {
         let key = spec.name.as_str();
+        // TOML has no empty number, and `""` would turn the field into a string for good.
+        if spec.kind == FieldKind::Number && val.is_effectively_empty() {
+            doc.remove(key);
+            continue;
+        }
         let value = match val {
             FieldValue::Text(s) => {
                 let trimmed = s.trim();
@@ -426,6 +447,11 @@ fn patch_toml_frontmatter(
                     && let Ok(dt) = trimmed.parse::<toml_edit::Datetime>()
                 {
                     TomlValue::from(dt)
+                } else if spec.kind == FieldKind::Number
+                    && !doc.get(key).is_some_and(Item::is_str)
+                    && let Some(n) = parse_number(trimmed)
+                {
+                    trimmed.parse::<i64>().map_or(TomlValue::from(n), TomlValue::from)
                 } else {
                     TomlValue::from(trimmed)
                 }
@@ -449,8 +475,11 @@ fn patch_yaml_frontmatter(
     let mut lines: Vec<Cow<str>> = existing.lines().map(Cow::from).collect();
 
     for (spec, val) in changed_fields {
-        // Replaces the first top-level occurrence; any duplicate occurrences are dropped
-        let mut replacement = Some(Cow::from(format_yaml_field_line(spec, val, quote_mode)));
+        // Replaces the first top-level occurrence; any duplicate occurrences are dropped,
+        // and a cleared number is removed, as an empty one would read as null.
+        let cleared = spec.kind == FieldKind::Number && val.is_effectively_empty();
+        let mut replacement =
+            (!cleared).then(|| Cow::from(format_yaml_field_line(spec, val, quote_mode)));
         let mut patched = Vec::with_capacity(lines.len() + 1);
         let mut i = 0;
         while i < lines.len() {
@@ -528,7 +557,7 @@ fn is_yaml_continuation_line(line: &str, allow_flush_list: bool) -> bool {
 
 fn format_yaml_field_line(spec: &FieldSpec, val: &FieldValue, quote_mode: QuoteMode) -> String {
     let value = match val {
-        FieldValue::Text(s) if spec.kind == FieldKind::Date => {
+        FieldValue::Text(s) if matches!(spec.kind, FieldKind::Date | FieldKind::Number) => {
             s.trim().replace(['\r', '\n'], " ")
         }
         FieldValue::Text(s) => format_yaml_scalar(s.trim(), quote_mode),
@@ -679,6 +708,8 @@ const LEGACY_TITLE_PROBE_BYTES: u64 = 4 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TrashMeta {
+    /// Content folder the post came from, relative to the repository (absent in older sidecars).
+    content_dir: Option<String>,
     original_rel_path: Option<String>,
     slug: String,
     title: String,
@@ -692,6 +723,7 @@ pub struct TrashedPost {
     pub slug: String,
     pub title: String,
     pub trashed_at: String,
+    pub content_dir: Option<PathBuf>,
     pub original_rel_path: Option<PathBuf>,
     pub size_bytes: u64,
     sort_ts_ms: i64,
@@ -850,7 +882,9 @@ pub fn trash_post(
             .with_context(|| format!("Failed to remove {}", post_path.display()))?;
     }
 
+    let content_dir = content_dir.strip_prefix(repo_root).unwrap_or(content_dir);
     let meta = TrashMeta {
+        content_dir: Some(content_dir.to_string_lossy().into_owned()),
         original_rel_path,
         slug: slug.to_string(),
         title: if title.trim().is_empty() { slug } else { title }.to_string(),
@@ -893,20 +927,20 @@ pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec
         let (fallback_ts, fallback_slug, sort_ts_ms, sort_seq) =
             parse_trash_filename(fname, mtime);
 
-        let (slug, title, trashed_at, original_rel_path) = match sidecar {
+        let (slug, title, trashed_at, content_dir, original_rel_path) = match sidecar {
             Some(m) => {
                 let rel = m
                     .original_rel_path
                     .map(PathBuf::from)
                     .filter(|p| is_safe_rel_path(p));
-                (m.slug, m.title, m.trashed_at, rel)
+                (m.slug, m.title, m.trashed_at, m.content_dir.map(PathBuf::from), rel)
             }
             None => {
                 let probe = read_capped_preview(&path, LEGACY_TITLE_PROBE_BYTES);
                 let title =
                     parse_post_str(fallback_slug.clone(), path.clone(), probe, mtime, config)
                         .title();
-                (fallback_slug, title, fallback_ts, None)
+                (fallback_slug, title, fallback_ts, None, None)
             }
         };
 
@@ -917,6 +951,7 @@ pub fn list_trashed_posts(repo_root: &Path, config: &GalleyConfig) -> Result<Vec
             slug,
             title,
             trashed_at,
+            content_dir,
             original_rel_path,
             size_bytes: file_meta.len(),
             sort_ts_ms,
@@ -1247,7 +1282,7 @@ pub fn render_template(config: &GalleyConfig, title: &str, slug: &str, date: &st
 
 pub fn empty_field_value(kind: FieldKind) -> FieldValue {
     match kind {
-        FieldKind::String | FieldKind::Date => FieldValue::Text(String::new()),
+        FieldKind::String | FieldKind::Date | FieldKind::Number => FieldValue::Text(String::new()),
         FieldKind::List => FieldValue::List(Vec::new()),
         FieldKind::Bool => FieldValue::Bool(false),
     }
@@ -1257,10 +1292,17 @@ pub fn default_field_value(spec: &FieldSpec) -> FieldValue {
     let default = spec.default.as_deref().unwrap_or_default();
     match spec.kind {
         FieldKind::Date if default == "today" => FieldValue::Text(today_iso()),
-        FieldKind::Date | FieldKind::String => FieldValue::Text(default.to_string()),
+        FieldKind::Date | FieldKind::String | FieldKind::Number => {
+            FieldValue::Text(default.to_string())
+        }
         FieldKind::List => FieldValue::List(parse_csv_list(default)),
         FieldKind::Bool => FieldValue::Bool(default == "true"),
     }
+}
+
+/// Parse a finite number, rejecting the `inf` and `nan` spellings Rust also accepts.
+pub fn parse_number(s: &str) -> Option<f64> {
+    s.trim().parse().ok().filter(|n: &f64| n.is_finite())
 }
 
 pub fn today_iso() -> String {
@@ -1373,6 +1415,12 @@ fn parse_toml_fields<'a>(fm: &str, specs: &'a [FieldSpec]) -> ParsedFields<'a> {
                 (FieldKind::Date, Some(TomlValue::Datetime(dt))) => {
                     FieldValue::Text(dt.value().to_string())
                 }
+                (FieldKind::Number, Some(TomlValue::Integer(n))) => {
+                    FieldValue::Text(n.value().to_string())
+                }
+                (FieldKind::Number, Some(TomlValue::Float(n))) => {
+                    FieldValue::Text(n.value().to_string())
+                }
                 (_, Some(TomlValue::String(s))) => FieldValue::Text(s.value().to_string()),
                 (_, Some(other)) => FieldValue::Text(other.to_string().trim().to_string()),
                 _ => empty_field_value(spec.kind),
@@ -1431,7 +1479,9 @@ fn parse_yaml_fields<'a>(fm: &str, specs: &'a [FieldSpec]) -> ParsedFields<'a> {
         .filter_map(|spec| {
             let raw_val = raw_values.get(spec.name.as_str())?;
             let val = match spec.kind {
-                FieldKind::String | FieldKind::Date => FieldValue::Text(unquote(raw_val)),
+                FieldKind::String | FieldKind::Date | FieldKind::Number => {
+                    FieldValue::Text(unquote(raw_val))
+                }
                 FieldKind::Bool => FieldValue::Bool(raw_val.eq_ignore_ascii_case("true")),
                 FieldKind::List => FieldValue::List(parse_list_value(raw_val)),
             };
@@ -1449,7 +1499,7 @@ fn yaml_value_to_field(val: &YamlValue, kind: FieldKind) -> FieldValue {
         }
         (FieldKind::List, YamlValue::String(s)) => FieldValue::List(parse_csv_list(s)),
         (FieldKind::Bool | FieldKind::List, _) | (_, YamlValue::Null) => empty_field_value(kind),
-        (FieldKind::String | FieldKind::Date, _) => {
+        (FieldKind::String | FieldKind::Date | FieldKind::Number, _) => {
             let text = yaml_scalar_to_string(val)
                 .or_else(|| serde_yaml_ng::to_string(val).ok())
                 .unwrap_or_default();
@@ -1594,6 +1644,51 @@ mod tests {
     }
 
     #[test]
+    fn number_fields_sort_numerically_and_stay_unquoted() {
+        let mut cfg = detect_config(Path::new("/tmp/none"));
+        cfg.frontmatter.fields.push(FieldSpec {
+            name: "order".into(),
+            kind: FieldKind::Number,
+            required: false,
+            default: None,
+            style: ListStyle::Csv,
+        });
+        cfg.site.sort_by = "order".into();
+        cfg.site.sort_desc = false;
+        let parse = |slug: &str, raw: &str| {
+            parse_post_str(slug.into(), PathBuf::from(slug), raw, None, &cfg)
+        };
+
+        let mut posts = vec![
+            parse("none", "---\ntitle: None\n---\n"),
+            parse("ten", "---\norder: 10\n---\n"),
+            parse("two", "---\norder: 2\n---\n"),
+        ];
+        sort_posts(&mut posts, &cfg);
+        let slugs: Vec<&str> = posts.iter().map(|p| p.slug.as_str()).collect();
+        assert_eq!(slugs, ["two", "ten", "none"]);
+        let mut descending = cfg.clone();
+        descending.site.sort_desc = true;
+        sort_posts(&mut posts, &descending);
+        let slugs: Vec<&str> = posts.iter().map(|p| p.slug.as_str()).collect();
+        assert_eq!(slugs, ["ten", "two", "none"]);
+
+        for (raw, value, expected) in [
+            ("---\norder: 2\n---\n", "11", "order: 11\n"),
+            ("+++\norder = 2 # second\n+++\n", "11", "order = 11\n"),
+            ("---\norder: 2\n---\n", "", "---\n---\n"),
+            ("+++\norder = 2\n+++\n", "", "+++\n+++\n"),
+        ] {
+            let orig = parse("p", raw);
+            assert_eq!(orig.field_str("order"), "2");
+            let mut updated = orig.clone();
+            updated.fields.last_mut().unwrap().1 = FieldValue::Text(value.into());
+            let out = serialize_post_surgical(Some(&orig), &updated, None, &cfg).unwrap();
+            assert!(out.contains(expected), "{out}");
+        }
+    }
+
+    #[test]
     fn computes_unified_diff_hunks() {
         let lines = compute_diff_hunks("hello\nworld\n", "hello\ngalley\n");
         assert!(lines.iter().any(|l| l.tag == DiffTag::HunkHeader));
@@ -1671,6 +1766,7 @@ mod tests {
             slug: "evil".into(),
             title: "Evil".into(),
             trashed_at: String::new(),
+            content_dir: None,
             original_rel_path: None,
             size_bytes: 0,
             sort_ts_ms: 0,

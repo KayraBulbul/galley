@@ -7,6 +7,7 @@ A keyboard-first Rust TUI publishing studio for local Markdown blogs and devlogs
 ## Features
 
 - **Config-driven for static sites.** Supports YAML (`---`) and TOML (`+++`) frontmatter, flat files, nested folders, and page bundles (`slug/index.md`) via `galley.toml`.
+- **Several collections per site.** Keep devlogs and projects (or notes, talks and so on) in one `galley.toml`, each with its own folder, schema, template and preview URL, and press `s` to switch between them.
 - **Surgical frontmatter round-tripping.** Edits only the schema keys you change, preserving comments, nested tables or mappings, custom fields, and key order.
 - **Auto-detecting `galley init`.** Inspects your repository to detect content directories, frontmatter fields, quoting style, dev server command, port, and routes.
 - **Browse, search, and edit all devlogs.** Filterable sidebar, rendered and raw Markdown preview (headings, code blocks, tables, blockquotes, lists, links, task lists), **inline TUI editor (`i`)**, **`$EDITOR` handoff (`e`)**, and a **Trash manager (`T`)** to preview, restore, or permanently delete trashed posts from `.galley/trash/`.
@@ -32,6 +33,31 @@ galley --provider claude --model sonnet
 galley --provider codex --model o4-mini
 galley --auto
 ```
+
+### Collections
+
+`galley init` sets up one content folder. To edit another one, such as the projects on a portfolio, add a `[[collections]]` entry to `galley.toml` and press `s` to switch:
+
+```toml
+[site]
+label = "Devlogs" # name of the main collection in the sidebar
+
+[[collections]]
+name = "Projects"
+content_dir = "src/content/projects"
+sort_by = "order"
+sort_desc = false
+url = "http://localhost:{port}/projects/{slug}"
+template = "## What I built\n"
+fields = [
+  { name = "title", required = true },
+  { name = "technologies", kind = "list" },
+  { name = "featured", kind = "bool", default = "false" },
+  { name = "order", kind = "number" },
+]
+```
+
+Field kinds are `string` (the default), `date`, `number`, `list` and `bool`. Collections share the site's file extension, frontmatter format, quoting, dev server and AI settings. Git Publish pre-selects changes in the collection you are viewing, and restoring from the trash puts a file back in the collection it came from. `galley new` always creates in the main collection.
 
 ### AI provider setup
 
@@ -79,8 +105,9 @@ Galley's Auto mode (`auto_approve = true`) means full auto-approval (distinct fr
 | --- | --- |
 | `j` / `k` / `↑` / `↓` | Move selection or scroll preview |
 | `PgUp` / `PgDn` / `g` | Page scroll preview or jump to top |
-| `Tab` / `Shift+Tab` | Cycle focus across Devlogs, Preview, and AI |
-| `/` | Filter devlogs by title, slug, or tag |
+| `Tab` / `Shift+Tab` | Cycle focus across Posts, Preview, and AI |
+| `s` | Switch to the next collection |
+| `/` | Filter posts by title, slug, or tag |
 | `n` | New post (schema form and starter template) |
 | `m` | Edit frontmatter metadata (`Ctrl+s` save, `Ctrl+e` save and open `$EDITOR`) |
 | `i` | Edit post inline inside Galley (`Ctrl+s` save, `Esc` cancel) |

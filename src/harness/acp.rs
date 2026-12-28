@@ -101,7 +101,7 @@ struct Actor {
     offered_auth_methods: Vec<(String, Option<String>)>,
     session_id: Option<String>,
     /// `None` means the newly created session is unbound and ready to bind to the first post prompted.
-    active_slug: Option<String>,
+    active_path: Option<PathBuf>,
     session_primed: bool,
     tried_auth: bool,
     /// Set from a cancel request until its turn ends; late permission requests are then refused.
@@ -131,7 +131,7 @@ impl Actor {
             pending: HashMap::new(),
             offered_auth_methods: Vec::new(),
             session_id: None,
-            active_slug: None,
+            active_path: None,
             session_primed: false,
             tried_auth: false,
             cancelling: false,
@@ -196,7 +196,7 @@ impl Actor {
         self.conn_gen = self.conn_gen.wrapping_add(1);
         self.stop_process().await;
         self.session_id = None;
-        self.active_slug = None;
+        self.active_path = None;
         self.pending.clear();
         self.queued_prompt = None;
         self.cancelling = false;
@@ -210,7 +210,7 @@ impl Actor {
         self.conn_gen = self.conn_gen.wrapping_add(1);
         self.pending.clear();
         self.session_id = None;
-        self.active_slug = None;
+        self.active_path = None;
         self.session_primed = false;
         self.tried_auth = false;
         self.cancelling = false;
@@ -274,7 +274,7 @@ impl Actor {
 
     async fn start_new_session(&mut self, pending_prompt: Option<QueuedPrompt>) {
         self.session_id = None;
-        self.active_slug = None;
+        self.active_path = None;
         self.session_primed = false;
         self.cancelling = false;
         self.state = ActorState::CreatingSession;
@@ -309,7 +309,7 @@ impl Actor {
             self.session_primed = true;
             build_contextual_prompt(&text, &ctx)
         };
-        self.active_slug = Some(ctx.slug);
+        self.active_path = Some(ctx.path);
 
         let params = json!({
             "sessionId": session_id,
@@ -383,9 +383,9 @@ impl Actor {
                 ActorState::Idle => {
                     let can_reuse = self.session_id.is_some()
                         && self
-                            .active_slug
+                            .active_path
                             .as_ref()
-                            .is_none_or(|slug| *slug == context.slug);
+                            .is_none_or(|path| *path == context.path);
                     if can_reuse {
                         self.dispatch_prompt_on_current_session(text, context).await;
                     } else {

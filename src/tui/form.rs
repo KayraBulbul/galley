@@ -5,7 +5,9 @@ use std::time::SystemTime;
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 
 use crate::config::{FieldKind, FieldSpec, GalleyConfig};
-use crate::content::{FieldValue, Post, default_field_value, parse_csv_list, slugify};
+use crate::content::{
+    FieldValue, Post, default_field_value, parse_csv_list, parse_number, slugify,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormMode {
@@ -288,39 +290,23 @@ impl PostForm {
             if self.mode == FormMode::EditMetadata && !field.dirty {
                 continue;
             }
-            match field.spec.kind {
-                FieldKind::List => {
-                    if field.spec.required && parse_csv_list(&field.value).is_empty() {
-                        let msg = format!("'{}' requires at least one item", field.spec.name);
-                        self.focused = idx;
-                        self.error = Some(msg.clone());
-                        return Err(msg);
-                    }
-                }
-                FieldKind::Date => {
-                    let trimmed = field.value.trim();
-                    if field.spec.required && trimmed.is_empty() {
-                        let msg = format!("'{}' is required", field.spec.name);
-                        self.focused = idx;
-                        self.error = Some(msg.clone());
-                        return Err(msg);
-                    }
-                    if !trimmed.is_empty() && !is_valid_date_or_datetime(trimmed) {
-                        let msg = format!("'{}' must be YYYY-MM-DD or RFC 3339", field.spec.name);
-                        self.focused = idx;
-                        self.error = Some(msg.clone());
-                        return Err(msg);
-                    }
-                }
-                FieldKind::String => {
-                    if field.spec.required && field.value.trim().is_empty() {
-                        let msg = format!("'{}' is required", field.spec.name);
-                        self.focused = idx;
-                        self.error = Some(msg.clone());
-                        return Err(msg);
-                    }
-                }
-                FieldKind::Bool => {}
+            let trimmed = field.value.trim();
+            let required = field.spec.required;
+            let problem = match field.spec.kind {
+                FieldKind::Bool => None,
+                FieldKind::List => (required && parse_csv_list(trimmed).is_empty())
+                    .then_some("requires at least one item"),
+                _ if trimmed.is_empty() => required.then_some("is required"),
+                FieldKind::Date => (!is_valid_date_or_datetime(trimmed))
+                    .then_some("must be YYYY-MM-DD or RFC 3339"),
+                FieldKind::Number => parse_number(trimmed).is_none().then_some("must be a number"),
+                FieldKind::String => None,
+            };
+            if let Some(problem) = problem {
+                let msg = format!("'{}' {problem}", field.spec.name);
+                self.focused = idx;
+                self.error = Some(msg.clone());
+                return Err(msg);
             }
         }
         Ok(())
@@ -331,7 +317,7 @@ impl PostForm {
             .iter()
             .map(|f| {
                 let val = match f.spec.kind {
-                    FieldKind::String | FieldKind::Date => {
+                    FieldKind::String | FieldKind::Date | FieldKind::Number => {
                         FieldValue::Text(f.value.trim().to_string())
                     }
                     FieldKind::Bool => FieldValue::Bool(f.bool_val),
@@ -388,5 +374,11 @@ mod tests {
 
         form.fields[3].value = "rust".into();
         assert!(form.validate().is_ok());
+
+        form.fields[2].spec.kind = FieldKind::Number;
+        for (value, valid) in [("", true), ("12", true), ("1.5", true), ("first", false), ("inf", false)] {
+            form.fields[2].value = value.into();
+            assert_eq!(form.validate().is_ok(), valid, "{value:?}");
+        }
     }
 }
