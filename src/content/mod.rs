@@ -281,8 +281,9 @@ pub fn sort_posts(posts: &mut [Post], config: &GalleyConfig) {
     posts.sort_by(|a, b| {
         let (a_val, b_val) = (a.field_display(key), b.field_display(key));
         let by_value = if numeric {
-            // Posts without a number count as the largest.
-            let number = |val: &str| parse_number(val).unwrap_or(f64::INFINITY);
+            // Posts without a number go last in either direction.
+            let missing = if desc { f64::NEG_INFINITY } else { f64::INFINITY };
+            let number = |val: &str| parse_number(val).unwrap_or(missing);
             number(&a_val).total_cmp(&number(&b_val))
         } else {
             a_val.cmp(&b_val)
@@ -433,6 +434,11 @@ fn patch_toml_frontmatter(
 
     for (spec, val) in changed_fields {
         let key = spec.name.as_str();
+        // TOML has no empty number, and `""` would turn the field into a string for good.
+        if spec.kind == FieldKind::Number && val.is_effectively_empty() {
+            doc.remove(key);
+            continue;
+        }
         let value = match val {
             FieldValue::Text(s) => {
                 let trimmed = s.trim();
@@ -1406,6 +1412,12 @@ fn parse_toml_fields<'a>(fm: &str, specs: &'a [FieldSpec]) -> ParsedFields<'a> {
                 (FieldKind::Date, Some(TomlValue::Datetime(dt))) => {
                     FieldValue::Text(dt.value().to_string())
                 }
+                (FieldKind::Number, Some(TomlValue::Integer(n))) => {
+                    FieldValue::Text(n.value().to_string())
+                }
+                (FieldKind::Number, Some(TomlValue::Float(n))) => {
+                    FieldValue::Text(n.value().to_string())
+                }
                 (_, Some(TomlValue::String(s))) => FieldValue::Text(s.value().to_string()),
                 (_, Some(other)) => FieldValue::Text(other.to_string().trim().to_string()),
                 _ => empty_field_value(spec.kind),
@@ -1652,14 +1664,21 @@ mod tests {
         sort_posts(&mut posts, &cfg);
         let slugs: Vec<&str> = posts.iter().map(|p| p.slug.as_str()).collect();
         assert_eq!(slugs, ["two", "ten", "none"]);
+        let mut descending = cfg.clone();
+        descending.site.sort_desc = true;
+        sort_posts(&mut posts, &descending);
+        let slugs: Vec<&str> = posts.iter().map(|p| p.slug.as_str()).collect();
+        assert_eq!(slugs, ["ten", "two", "none"]);
 
-        for (raw, expected) in [
-            ("---\norder: 2\n---\n", "order: 11\n"),
-            ("+++\norder = 2\n+++\n", "order = 11\n"),
+        for (raw, value, expected) in [
+            ("---\norder: 2\n---\n", "11", "order: 11\n"),
+            ("+++\norder = 2 # second\n+++\n", "11", "order = 11\n"),
+            ("+++\norder = 2\n+++\n", "", "+++\n+++\n"),
         ] {
             let orig = parse("p", raw);
+            assert_eq!(orig.field_str("order"), "2");
             let mut updated = orig.clone();
-            updated.fields.last_mut().unwrap().1 = FieldValue::Text("11".into());
+            updated.fields.last_mut().unwrap().1 = FieldValue::Text(value.into());
             let out = serialize_post_surgical(Some(&orig), &updated, None, &cfg).unwrap();
             assert!(out.contains(expected), "{out}");
         }
