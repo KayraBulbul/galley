@@ -309,6 +309,7 @@ pub fn suggest_commit_message(files: &[GitChangedFile], content_rel_prefix: Opti
         // A plural folder name such as `projects` says what the files are.
         let noun = content_rel_prefix
             .and_then(|prefix| prefix.rsplit('/').next())
+            .map(|dir| dir.trim_start_matches('_'))
             .filter(|dir| dir.ends_with('s'))
             .unwrap_or("posts");
         format!("publish: update {} {noun}", checked.len())

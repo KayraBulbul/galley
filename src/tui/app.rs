@@ -1209,7 +1209,9 @@ impl App {
                 None => self.warn_no_post(),
             },
             KeyCode::Char('u') => self.prompt_revert_selected(),
-            KeyCode::Char('s') => self.switch_collection(),
+            KeyCode::Char('s') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.switch_collection();
+            }
             KeyCode::Char('R') => {
                 self.reload_posts(None);
                 self.set_toast("Reloaded posts from disk", ToastKind::Info);
@@ -2817,22 +2819,23 @@ impl App {
         self.reload_post_by_path(&path);
         // The user may have switched to another collection while the AI was working.
         let current = match self.posts.iter().find(|p| p.path == path) {
-            Some(post) => Some((post.slug.clone(), post.raw.clone())),
-            None => fs::read_to_string(&path)
-                .ok()
-                .map(|raw| (path.file_stem().unwrap_or_default().to_string_lossy().into(), raw)),
+            Some(post) => Some((
+                format!("AI updated {} — press [v] for diff or [u] to revert", post.slug),
+                post.raw.clone(),
+            )),
+            None => fs::read_to_string(&path).ok().map(|raw| {
+                let rel = path.strip_prefix(&self.project.root).unwrap_or(&path);
+                (format!("AI updated {}", rel.display()), raw)
+            }),
         };
-        if let Some((slug, current_raw)) = current
+        if let Some((message, current_raw)) = current
             && let Some(stack) = self.snapshots.get_mut(&path)
             && let Some(top) = stack.last_mut()
         {
             if current_raw != top.before_raw {
                 top.after_raw = Some(current_raw);
                 if notify_on_change {
-                    self.set_toast(
-                        format!("AI updated {slug} — press [v] for diff or [u] to revert"),
-                        ToastKind::Success,
-                    );
+                    self.set_toast(message, ToastKind::Success);
                 }
             } else {
                 stack.pop();
@@ -2921,6 +2924,11 @@ impl App {
     fn switch_collection(&mut self) {
         if self.project.config.collections.is_empty() {
             self.set_toast("No other [[collections]] in galley.toml", ToastKind::Info);
+            return;
+        }
+        // The running commit reports back with the files of the collection it was started from.
+        if self.git_action_busy.is_some() {
+            self.set_toast("Wait for git to finish before switching", ToastKind::Warning);
             return;
         }
         self.project.config.next_collection();
@@ -3219,6 +3227,12 @@ mod tests {
             vec![PostSnapshot { before_raw, after_raw: None }],
         );
         app.active_turn_path = Some(hello.clone());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        app.git_action_busy = Some("Committing...".into());
+        press(&mut app, "s");
+        assert_eq!(slugs(&app), ["hello"]);
+        app.git_action_busy = None;
 
         press(&mut app, "s");
         assert_eq!(slugs(&app), ["two", "ten"]);
