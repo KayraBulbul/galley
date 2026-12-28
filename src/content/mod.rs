@@ -475,8 +475,11 @@ fn patch_yaml_frontmatter(
     let mut lines: Vec<Cow<str>> = existing.lines().map(Cow::from).collect();
 
     for (spec, val) in changed_fields {
-        // Replaces the first top-level occurrence; any duplicate occurrences are dropped
-        let mut replacement = Some(Cow::from(format_yaml_field_line(spec, val, quote_mode)));
+        // Replaces the first top-level occurrence; any duplicate occurrences are dropped,
+        // and a cleared number is removed, as an empty one would read as null.
+        let cleared = spec.kind == FieldKind::Number && val.is_effectively_empty();
+        let mut replacement =
+            (!cleared).then(|| Cow::from(format_yaml_field_line(spec, val, quote_mode)));
         let mut patched = Vec::with_capacity(lines.len() + 1);
         let mut i = 0;
         while i < lines.len() {
@@ -1673,6 +1676,7 @@ mod tests {
         for (raw, value, expected) in [
             ("---\norder: 2\n---\n", "11", "order: 11\n"),
             ("+++\norder = 2 # second\n+++\n", "11", "order = 11\n"),
+            ("---\norder: 2\n---\n", "", "---\n---\n"),
             ("+++\norder = 2\n+++\n", "", "+++\n+++\n"),
         ] {
             let orig = parse("p", raw);
